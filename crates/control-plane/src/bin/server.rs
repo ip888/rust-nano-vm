@@ -137,6 +137,25 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let addr =
         std::env::var("NANOVM_CONTROL_PLANE_ADDR").unwrap_or_else(|_| "127.0.0.1:8080".to_string());
 
+    // Every configured persistent directory must be writable before we
+    // open the audit log, stores or accept traffic; `/readyz` re-checks them at runtime.
+    let readiness = readiness_from_env()?;
+    if let Err(failures) = readiness.prepare() {
+        for f in &failures {
+            tracing::error!(dir = %f.dir.display(), reason = %f.reason, "persistent path not usable");
+        }
+        return Err(format!(
+            "{} configured persistent path(s) are not writable: {}",
+            failures.len(),
+            failures
+                .iter()
+                .map(|f| f.to_string())
+                .collect::<Vec<_>>()
+                .join("; ")
+        )
+        .into());
+    }
+
     let tokens = Arc::new(ApiTokens::from_env());
     if tokens.is_empty() {
         warn!(
@@ -161,6 +180,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let audit = AuditLog::from_env();
     if let Some(path) = audit.path() {
         info!(path = %path.display(), "audit log appender enabled");
+    } else if std::env::var("NANOVM_AUDIT_LOG").is_ok_and(|v| !v.trim().is_empty()) {
+        return Err("NANOVM_AUDIT_LOG is set but the audit file cannot be opened".into());
     }
     if !audit.is_disabled() && tokens.is_empty() {
         warn!(
@@ -217,25 +238,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         None => audit,
     };
-
-    // Every configured persistent directory must be writable before we
-    // open stores or accept traffic; `/readyz` re-checks them at runtime.
-    let readiness = readiness_from_env()?;
-    if let Err(failures) = readiness.prepare() {
-        for f in &failures {
-            tracing::error!(dir = %f.dir.display(), reason = %f.reason, "persistent path not usable");
-        }
-        return Err(format!(
-            "{} configured persistent path(s) are not writable: {}",
-            failures.len(),
-            failures
-                .iter()
-                .map(|f| f.to_string())
-                .collect::<Vec<_>>()
-                .join("; ")
-        )
-        .into());
-    }
 
     let (hypervisor, backend_label) = build_hypervisor()?;
     let warm_pool = WarmPool::from_env(Arc::clone(&hypervisor));

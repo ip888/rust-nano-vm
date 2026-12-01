@@ -107,7 +107,9 @@ fn probe_dir(dir: &Path) -> Result<(), ReadinessFailure> {
     if !meta.is_dir() {
         return Err(fail("not a directory".into()));
     }
-    let probe = dir.join(format!(".nanovm-ready-{}", std::process::id()));
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let probe = dir.join(format!(".nanovm-ready-{}-{seq}", std::process::id()));
     std::fs::write(&probe, b"ok").map_err(|e| fail(format!("not writable: {e}")))?;
     std::fs::remove_file(&probe).map_err(|e| fail(format!("probe cleanup: {e}")))?;
     Ok(())
@@ -116,6 +118,23 @@ fn probe_dir(dir: &Path) -> Result<(), ReadinessFailure> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn concurrent_checks_do_not_collide() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut r = Readiness::new();
+        r.require_dir(tmp.path());
+        let r = std::sync::Arc::new(r);
+        let handles: Vec<_> = (0..8)
+            .map(|_| {
+                let r = r.clone();
+                std::thread::spawn(move || (0..200).all(|_| r.check().is_ok()))
+            })
+            .collect();
+        for h in handles {
+            assert!(h.join().unwrap());
+        }
+    }
 
     #[test]
     fn empty_is_ready() {

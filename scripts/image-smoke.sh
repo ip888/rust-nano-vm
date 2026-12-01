@@ -39,7 +39,10 @@ wait_for /readyz 200 || fail "/readyz never returned 200"
     || fail "/v1/health must require auth"
 curl -sf -H 'Authorization: Bearer secret' "http://127.0.0.1:$PORT/v1/health" | grep -q '"ok"' \
     || fail "/v1/health with token failed"
-[[ -d "$STATE/audit" ]] || fail "audit directory was not created on the state volume"
+curl -sf -X POST -H 'Authorization: Bearer secret' -H 'Content-Type: application/json' \
+    -d '{}' "http://127.0.0.1:$PORT/v1/vms" >/dev/null || fail "POST /v1/vms failed"
+sleep 1
+[[ -s "$STATE/audit/audit.jsonl" ]] || fail "no audit record written to the state volume"
 
 echo "== restart keeps the state volume =="
 docker restart "$NAME" >/dev/null

@@ -75,8 +75,12 @@ added via `extraEnv` / `extraEnvFrom`.
 ## Upgrade and rollback
 
 ```sh
-# Back up state first (PVC is retained, but snapshot anyway)
-kubectl -n nanovm exec deploy/nanovm -- tar -C /var/lib/nanovm -cf - . > nanovm-state.tar
+# 1. Quiesce: stop writers so SQLite, journal and token files are consistent
+kubectl -n nanovm scale deploy/nanovm --replicas=0
+# 2. Archive the retained PVC from a helper pod (mount claim nanovm-state at /state)
+#    e.g. tar -C /state -cf /backup/nanovm-state.tar .
+# 3. Resume
+kubectl -n nanovm scale deploy/nanovm --replicas=1
 
 helm upgrade nanovm deploy/helm/nanovm -n nanovm --reuse-values --set image.tag=<new> --wait
 helm history nanovm -n nanovm
@@ -87,7 +91,7 @@ Because the strategy is `Recreate`, there is a short downtime on each rollout;
 `/readyz` gates traffic until state directories are writable again. Recovery
 semantics for VMs across restarts are described in
 [restart-recovery.md](restart-recovery.md). If a rollback must also revert state
-written by a newer version, restore the tarball taken above.
+written by a newer version, restore the quiesced archive taken above (again with the deployment scaled to 0).
 
 ## Troubleshooting
 
