@@ -978,17 +978,35 @@ async fn destroy_vm(
     state.ownership.require_vm_access(vm_id, &org)?;
     let lifecycle = state.lifecycle_operation(vm_id);
     let _guard = lifecycle.lock_owned().await;
-    state.deactivate_endpoints(vm_id);
-    if let Err(error) = state.hypervisor.destroy(vm_id) {
-        state.reactivate_endpoints(vm_id);
-        return Err(error.into());
-    }
-    state.forget_endpoint_state(vm_id);
-    state.ownership.forget_vm(vm_id);
     if let Some(recovery) = state.recovery_store() {
         recovery
-            .forget_vm(vm_id)
+            .begin_vm_delete(vm_id)
             .map_err(|error| ApiError::InternalDyn(error.to_string()))?;
+    }
+    state.deactivate_endpoints(vm_id);
+    match state.hypervisor.destroy(vm_id) {
+        Ok(()) => {}
+        Err(vm_core::VmError::UnknownVm(_)) if state.recovery_store().is_some() => {}
+        Err(error) => {
+            state.reactivate_endpoints(vm_id);
+            return Err(error.into());
+        }
+    }
+    state.forget_endpoint_state(vm_id);
+    if let Some(recovery) = state.recovery_store() {
+        recovery
+            .mark_vm_delete_done(vm_id)
+            .map_err(|error| ApiError::InternalDyn(error.to_string()))?;
+        state
+            .ownership
+            .try_forget_vm(vm_id)
+            .map_err(|error| ApiError::InternalDyn(error.to_string()))?;
+        if let Err(error) = recovery.finalize_vm_delete(vm_id) {
+            let _ = state.ownership.try_record_vm(vm_id, &org);
+            return Err(ApiError::InternalDyn(error.to_string()));
+        }
+    } else {
+        state.ownership.forget_vm(vm_id);
     }
     Ok(StatusCode::NO_CONTENT)
 }
@@ -1401,16 +1419,34 @@ async fn delete_snapshot(
     state.ownership.require_snapshot_access(snap_id, &org)?;
     let operation = state.snapshot_operation(snap_id);
     let _guard = operation.lock_owned().await;
+    if let Some(recovery) = state.recovery_store() {
+        recovery
+            .begin_snapshot_delete(snap_id)
+            .map_err(|error| ApiError::InternalDyn(error.to_string()))?;
+    }
     // Drain warm children FIRST so their parent doesn't disappear out
     // from under them. Drain is idempotent — safe even if the snapshot
     // turns out to be unknown to the hypervisor.
     state.warm_pool.drain(snap_id);
-    state.hypervisor.delete_snapshot(snap_id)?;
-    state.ownership.forget_snapshot(snap_id);
+    match state.hypervisor.delete_snapshot(snap_id) {
+        Ok(()) => {}
+        Err(vm_core::VmError::UnknownSnapshot(_)) if state.recovery_store().is_some() => {}
+        Err(error) => return Err(error.into()),
+    }
     if let Some(recovery) = state.recovery_store() {
         recovery
-            .forget_snapshot(snap_id)
+            .mark_snapshot_delete_done(snap_id)
             .map_err(|error| ApiError::InternalDyn(error.to_string()))?;
+        state
+            .ownership
+            .try_forget_snapshot(snap_id)
+            .map_err(|error| ApiError::InternalDyn(error.to_string()))?;
+        if let Err(error) = recovery.finalize_snapshot_delete(snap_id) {
+            let _ = state.ownership.try_record_snapshot(snap_id, &org);
+            return Err(ApiError::InternalDyn(error.to_string()));
+        }
+    } else {
+        state.ownership.forget_snapshot(snap_id);
     }
     Ok(StatusCode::NO_CONTENT)
 }

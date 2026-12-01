@@ -213,11 +213,16 @@ fn adopted_snapshot_survives_original_worker_destroy() {
     ));
     fleet.destroy(vm.id).expect("destroy original worker");
     assert!(fleet.list_vms().unwrap().is_empty());
+    assert!(
+        fleet.list_snapshots().unwrap().contains(&original),
+        "source VM snapshots must survive worker destruction"
+    );
 
     let restored = fleet.restore(adopted).expect("restore adopted snapshot");
     assert_eq!(fleet.list_vms().unwrap().len(), 1);
     fleet.destroy(restored.id).expect("destroy restored");
     fleet.delete_snapshot(adopted).expect("delete adopted");
+    fleet.delete_snapshot(original).expect("delete promoted");
     assert!(fleet.list_snapshots().unwrap().is_empty());
 }
 

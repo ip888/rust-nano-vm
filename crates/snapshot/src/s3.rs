@@ -17,12 +17,15 @@
 //! ### Object layout
 //!
 //! ```text
-//! s3://<bucket>/<prefix>/snap-<id>/manifest.json
-//! s3://<bucket>/<prefix>/snap-<id>/memory.cow
-//! s3://<bucket>/<prefix>/snap-<id>/<backend-sidecar>
+//! s3://<bucket>/<prefix>/.staging/snap-<id>/<attempt>/manifest.json
+//! s3://<bucket>/<prefix>/.staging/snap-<id>/<attempt>/memory.cow
+//! s3://<bucket>/<prefix>/.staging/snap-<id>/<attempt>/<backend-sidecar>
+//! s3://<bucket>/<prefix>/snap-<id>/.complete
 //! ```
 //!
-//! When `prefix` is empty the keys collapse to `snap-<id>/...`.
+//! `.complete` contains the selected staging prefix. Listings, conflict
+//! checks, reads, and deletes ignore staging attempts until that marker is
+//! durably present, so a process crash cannot publish a partial artifact set.
 //!
 //! ### Threading model
 //!
@@ -38,7 +41,10 @@
 
 use std::fs;
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::{
+    atomic::{AtomicU64, Ordering},
+    Mutex,
+};
 
 use aws_config::BehaviorVersion;
 use aws_sdk_s3::primitives::ByteStream;
@@ -54,6 +60,8 @@ use crate::Manifest;
 /// — used by MinIO / R2 / Wasabi / etc. Empty / unset means "use the
 /// SDK default" (AWS regional endpoint).
 pub const ENV_ENDPOINT: &str = "NANOVM_S3_ENDPOINT";
+const COMPLETION_MARKER: &str = ".complete";
+static STAGING_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 /// [`SnapshotStore`] backed by an S3-compatible object store.
 pub struct S3SnapshotStore {
@@ -134,11 +142,6 @@ impl S3SnapshotStore {
         })
     }
 
-    /// Build the S3 key for the manifest of `snap_id`.
-    fn manifest_key(&self, snap_id: SnapshotIdNum) -> String {
-        self.join_key(&format!("snap-{snap_id}/manifest.json"))
-    }
-
     /// Build the S3 key for `relative` (e.g. `"snap-42/memory.cow"`)
     /// under this store's prefix. Handles the empty-prefix case so
     /// keys never start with `/`.
@@ -150,10 +153,126 @@ impl S3SnapshotStore {
         }
     }
 
-    /// Build the key prefix for `snap_id`'s sub-directory (used by
-    /// list enumeration + delete).
-    fn snap_prefix(&self, snap_id: SnapshotIdNum) -> String {
-        self.join_key(&format!("snap-{snap_id}/"))
+    fn completion_key(&self, snap_id: SnapshotIdNum) -> String {
+        self.join_key(&format!("snap-{snap_id}/{COMPLETION_MARKER}"))
+    }
+
+    fn staging_prefix(&self, snap_id: SnapshotIdNum) -> String {
+        let timestamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let sequence = STAGING_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        self.join_key(&format!(
+            ".staging/snap-{snap_id}/{}-{timestamp}-{sequence}/",
+            std::process::id()
+        ))
+    }
+
+    fn committed_id_from_marker(&self, key: &str) -> Option<SnapshotIdNum> {
+        let base = if self.prefix.is_empty() {
+            String::new()
+        } else {
+            format!("{}/", self.prefix)
+        };
+        let relative = key.strip_prefix(&base)?;
+        let remainder = relative.strip_prefix("snap-")?;
+        let (id, marker) = remainder.split_once('/')?;
+        if marker == COMPLETION_MARKER {
+            id.parse().ok()
+        } else {
+            None
+        }
+    }
+
+    async fn committed_prefix(&self, snap_id: SnapshotIdNum) -> Result<String, StoreError> {
+        let marker = self
+            .client
+            .get_object()
+            .bucket(&self.bucket)
+            .key(self.completion_key(snap_id))
+            .send()
+            .await;
+        let marker = match marker {
+            Ok(marker) => marker,
+            Err(error) if is_no_such_key(&error) => return Err(StoreError::NotFound(snap_id)),
+            Err(error) => return Err(sdk_to_store_err("get snapshot commit marker", error)),
+        };
+        let bytes = marker
+            .body
+            .collect()
+            .await
+            .map_err(|error| StoreError::Network(format!("commit marker body: {error}")))?
+            .into_bytes();
+        let prefix = String::from_utf8(bytes.to_vec()).map_err(|_| {
+            StoreError::Network(format!(
+                "snapshot {snap_id} commit marker is not valid UTF-8"
+            ))
+        })?;
+        if prefix.is_empty() || !prefix.ends_with('/') {
+            return Err(StoreError::Network(format!(
+                "snapshot {snap_id} commit marker contains an invalid staging prefix"
+            )));
+        }
+        let expected_base = self.join_key(&format!(".staging/snap-{snap_id}/"));
+        if !prefix.starts_with(&expected_base) {
+            return Err(StoreError::Network(format!(
+                "snapshot {snap_id} commit marker points outside its staging namespace"
+            )));
+        }
+        Ok(prefix)
+    }
+
+    fn delete_prefix(&self, prefix: &str) -> Result<(), StoreError> {
+        self.runtime.block_on(async {
+            let mut continuation: Option<String> = None;
+            loop {
+                let mut request = self
+                    .client
+                    .list_objects_v2()
+                    .bucket(&self.bucket)
+                    .prefix(prefix);
+                if let Some(token) = continuation {
+                    request = request.continuation_token(token);
+                }
+                let listed = request
+                    .send()
+                    .await
+                    .map_err(|e| sdk_to_store_err("list snapshot objects for delete", e))?;
+                let mut delete = aws_sdk_s3::types::Delete::builder();
+                let mut has_objects = false;
+                for object in listed.contents() {
+                    let Some(key) = object.key() else {
+                        continue;
+                    };
+                    has_objects = true;
+                    delete = delete.objects(
+                        aws_sdk_s3::types::ObjectIdentifier::builder()
+                            .key(key)
+                            .build()
+                            .map_err(|e| StoreError::Network(format!("oid build: {e}")))?,
+                    );
+                }
+                if has_objects {
+                    self.client
+                        .delete_objects()
+                        .bucket(&self.bucket)
+                        .delete(
+                            delete
+                                .build()
+                                .map_err(|e| StoreError::Network(format!("delete build: {e}")))?,
+                        )
+                        .send()
+                        .await
+                        .map_err(|e| sdk_to_store_err("delete snapshot objects", e))?;
+                }
+                continuation = listed.next_continuation_token().map(str::to_owned);
+                if continuation.is_none() {
+                    break;
+                }
+            }
+            Ok(())
+        })
     }
 }
 
@@ -166,7 +285,6 @@ impl SnapshotStore for S3SnapshotStore {
         let mut manifest = Manifest::read_from_dir(src_dir)?;
         manifest.snapshot_id = snap_id;
         let manifest_bytes = manifest.to_json_pretty()?;
-        let manifest_key = self.manifest_key(snap_id);
         let mut artifacts = Vec::new();
         for entry in fs::read_dir(src_dir)? {
             let entry = entry?;
@@ -177,33 +295,35 @@ impl SnapshotStore for S3SnapshotStore {
             }
             artifacts.push(entry);
         }
-        let snapshot_prefix = self.snap_prefix(snap_id);
+        let completion_key = self.completion_key(snap_id);
         let existing = self
             .runtime
             .block_on(async {
                 self.client
-                    .list_objects_v2()
+                    .get_object()
                     .bucket(&self.bucket)
-                    .prefix(&snapshot_prefix)
-                    .max_keys(1)
+                    .key(&completion_key)
                     .send()
                     .await
             })
-            .map_err(|e| sdk_to_store_err("check snapshot key", e))?;
-        if !existing.contents().is_empty() || !existing.common_prefixes().is_empty() {
+            .map(|_| true)
+            .or_else(|error| {
+                if is_no_such_key(&error) {
+                    Ok(false)
+                } else {
+                    Err(sdk_to_store_err("check snapshot commit marker", error))
+                }
+            })?;
+        if existing {
             return Err(StoreError::Conflict(snap_id));
         }
 
-        let published = self.runtime.block_on(async {
-            // Manifest is small; ship as a single PutObject from
-            // memory. Backing file may be hundreds of MiB; stream
-            // it from disk via `ByteStream::from_path`. The SDK
-            // handles multipart upload internally for objects
-            // above the 5 MiB threshold.
+        let staging_prefix = self.staging_prefix(snap_id);
+        let uploaded = self.runtime.block_on(async {
             self.client
                 .put_object()
                 .bucket(&self.bucket)
-                .key(&manifest_key)
+                .key(format!("{staging_prefix}{}", Manifest::FILE_NAME))
                 .body(ByteStream::from(manifest_bytes))
                 .content_type("application/json")
                 .send()
@@ -218,7 +338,7 @@ impl SnapshotStore for S3SnapshotStore {
                 self.client
                     .put_object()
                     .bucket(&self.bucket)
-                    .key(self.join_key(&format!("snap-{snap_id}/{file_name}")))
+                    .key(format!("{staging_prefix}{file_name}"))
                     .body(body)
                     .content_type("application/octet-stream")
                     .send()
@@ -227,22 +347,54 @@ impl SnapshotStore for S3SnapshotStore {
             }
             Ok::<_, StoreError>(())
         });
-        match published {
-            Ok(()) => Ok(()),
-            Err(error) => {
-                let _ = self.delete(snap_id);
-                Err(error)
+        if let Err(error) = uploaded {
+            let _ = self.delete_prefix(&staging_prefix);
+            return Err(error);
+        }
+
+        let commit_result = self.runtime.block_on(async {
+            self.client
+                .put_object()
+                .bucket(&self.bucket)
+                .key(&completion_key)
+                .body(ByteStream::from(staging_prefix.as_bytes().to_vec()))
+                .content_type("text/plain")
+                .send()
+                .await
+                .map_err(|e| sdk_to_store_err("publish snapshot commit marker", e))
+        });
+        if let Err(error) = commit_result {
+            let marker = self.runtime.block_on(async {
+                self.client
+                    .get_object()
+                    .bucket(&self.bucket)
+                    .key(&completion_key)
+                    .send()
+                    .await
+            });
+            match marker {
+                Ok(_) => return Ok(()),
+                Err(check) if is_no_such_key(&check) => {
+                    let _ = self.delete_prefix(&staging_prefix);
+                    return Err(error);
+                }
+                Err(check) => {
+                    return Err(sdk_to_store_err(
+                        "verify snapshot commit marker after publish error",
+                        check,
+                    ));
+                }
             }
         }
+        Ok(())
     }
 
     fn get(&self, snap_id: SnapshotIdNum, dst_dir: &Path) -> Result<(), StoreError> {
         fs::create_dir_all(dst_dir)?;
-        let manifest_key = self.manifest_key(snap_id);
-        let snapshot_prefix = self.snap_prefix(snap_id);
 
         self.runtime.block_on(async {
-            // 1. Pull manifest
+            let snapshot_prefix = self.committed_prefix(snap_id).await?;
+            let manifest_key = format!("{snapshot_prefix}{}", Manifest::FILE_NAME);
             let manifest_resp = match self
                 .client
                 .get_object()
@@ -252,10 +404,12 @@ impl SnapshotStore for S3SnapshotStore {
                 .await
             {
                 Ok(r) => r,
-                Err(err) if is_no_such_key(&err) => {
-                    return Err(StoreError::NotFound(snap_id));
+                Err(err) => {
+                    return Err(sdk_to_store_err(
+                        "get manifest from committed staging prefix",
+                        err,
+                    ));
                 }
-                Err(err) => return Err(sdk_to_store_err("get manifest", err)),
             };
             let manifest_bytes = manifest_resp
                 .body
@@ -334,19 +488,13 @@ impl SnapshotStore for S3SnapshotStore {
 
         self.runtime.block_on(async {
             let mut ids = Vec::new();
-            // Use delimiter "/" so S3 collapses everything under
-            // each snap-<id>/ into a single CommonPrefix — that's
-            // O(snapshots) listings rather than O(objects).
             let mut continuation: Option<String> = None;
             loop {
                 let mut req = self
                     .client
                     .list_objects_v2()
                     .bucket(&self.bucket)
-                    .delimiter("/");
-                if !prefix.is_empty() {
-                    req = req.prefix(&prefix);
-                }
+                    .prefix(prefix.clone());
                 if let Some(token) = continuation {
                     req = req.continuation_token(token);
                 }
@@ -354,16 +502,12 @@ impl SnapshotStore for S3SnapshotStore {
                     .send()
                     .await
                     .map_err(|e| sdk_to_store_err("list snapshots", e))?;
-                for cp in resp.common_prefixes() {
-                    let Some(p) = cp.prefix() else { continue };
-                    // p is e.g. "prod/snap-42/" or "snap-42/"
-                    if let Some(rest) = p.strip_prefix(&prefix) {
-                        let id_part = rest.trim_end_matches('/');
-                        if let Some(num) = id_part.strip_prefix("snap-") {
-                            if let Ok(id) = num.parse::<u64>() {
-                                ids.push(id);
-                            }
-                        }
+                for object in resp.contents() {
+                    if let Some(id) = object
+                        .key()
+                        .and_then(|key| self.committed_id_from_marker(key))
+                    {
+                        ids.push(id);
                     }
                 }
                 continuation = resp.next_continuation_token().map(|s| s.to_string());
@@ -372,60 +516,32 @@ impl SnapshotStore for S3SnapshotStore {
                 }
             }
             ids.sort_unstable();
+            ids.dedup();
             Ok(ids)
         })
     }
 
     fn delete(&self, snap_id: SnapshotIdNum) -> Result<(), StoreError> {
-        let prefix = self.snap_prefix(snap_id);
-
-        self.runtime.block_on(async {
-            // Enumerate everything under the snap-<id>/ prefix (we
-            // enumerate every manifest, backing, and backend sidecar
-            // artifact, then delete them in one batch.
-            let resp = self
-                .client
-                .list_objects_v2()
-                .bucket(&self.bucket)
-                .prefix(&prefix)
-                .send()
-                .await
-                .map_err(|e| sdk_to_store_err("list for delete", e))?;
-            let mut to_delete = Vec::new();
-            for obj in resp.contents() {
-                if let Some(k) = obj.key() {
-                    to_delete.push(k.to_string());
-                }
-            }
-            if to_delete.is_empty() {
-                // Idempotent: nothing there, that's a success.
-                return Ok(());
-            }
-            // delete_objects takes up to 1000 keys; we never have
-            // anywhere near that, but cap defensively.
-            for chunk in to_delete.chunks(1000) {
-                let mut delete = aws_sdk_s3::types::Delete::builder();
-                for key in chunk {
-                    delete = delete.objects(
-                        aws_sdk_s3::types::ObjectIdentifier::builder()
-                            .key(key)
-                            .build()
-                            .map_err(|e| StoreError::Network(format!("oid build: {e}")))?,
-                    );
-                }
-                let delete = delete
-                    .build()
-                    .map_err(|e| StoreError::Network(format!("delete build: {e}")))?;
+        let _publication = self
+            .publication
+            .lock()
+            .map_err(|_| StoreError::Network("snapshot publication lock poisoned".to_owned()))?;
+        let prefix = match self.runtime.block_on(self.committed_prefix(snap_id)) {
+            Ok(prefix) => prefix,
+            Err(StoreError::NotFound(_)) => return Ok(()),
+            Err(error) => return Err(error),
+        };
+        self.runtime
+            .block_on(async {
                 self.client
-                    .delete_objects()
+                    .delete_object()
                     .bucket(&self.bucket)
-                    .delete(delete)
+                    .key(self.completion_key(snap_id))
                     .send()
                     .await
-                    .map_err(|e| sdk_to_store_err("delete objects", e))?;
-            }
-            Ok(())
-        })
+            })
+            .map_err(|e| sdk_to_store_err("delete snapshot commit marker", e))?;
+        self.delete_prefix(&prefix)
     }
 
     fn display(&self) -> String {
@@ -510,19 +626,31 @@ mod tests {
     #[test]
     fn key_layout_without_prefix() {
         let store = S3SnapshotStore::from_uri("s3://b").unwrap();
-        assert_eq!(store.manifest_key(42), "snap-42/manifest.json");
-        assert_eq!(store.snap_prefix(42), "snap-42/");
+        assert_eq!(store.completion_key(42), "snap-42/.complete");
         assert_eq!(store.join_key("snap-42/memory.cow"), "snap-42/memory.cow");
     }
 
     #[test]
     fn key_layout_with_prefix() {
         let store = S3SnapshotStore::from_uri("s3://b/prod/eu-west-1").unwrap();
+        assert_eq!(store.completion_key(42), "prod/eu-west-1/snap-42/.complete");
+    }
+
+    #[test]
+    fn only_completion_markers_publish_snapshot_ids() {
+        let store = S3SnapshotStore::from_uri("s3://b/prod").unwrap();
         assert_eq!(
-            store.manifest_key(42),
-            "prod/eu-west-1/snap-42/manifest.json"
+            store.committed_id_from_marker("prod/snap-42/.complete"),
+            Some(42)
         );
-        assert_eq!(store.snap_prefix(42), "prod/eu-west-1/snap-42/");
+        assert_eq!(
+            store.committed_id_from_marker("prod/.staging/snap-42/pid/manifest.json"),
+            None
+        );
+        assert_eq!(
+            store.committed_id_from_marker("prod/snap-42/manifest.json"),
+            None
+        );
     }
 
     #[test]

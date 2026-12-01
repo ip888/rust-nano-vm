@@ -28,14 +28,9 @@
 //!
 //! - Filesystem backend: `<store-root>` is a host path; the blobs are
 //!   files.
-//! - S3 backend: `<store-root>` is a bucket + optional prefix; the
-//!   blobs are S3 objects with those keys.
-//!
-//! That symmetry is intentional. An operator can pull a snapshot
-//! out of S3 with the AWS CLI, copy it locally, and `restore` from
-//! the filesystem store with no format change. Conversely, a local
-//! snapshot directory can be `aws s3 cp --recursive ...` into a
-//! bucket and immediately be served by the S3 store.
+//! - S3 backend: artifacts are uploaded under an uncommitted staging prefix;
+//!   a completion marker publishes that attempt without exposing partial
+//!   uploads.
 //!
 //! ### Configuration via URI
 //!
@@ -56,6 +51,10 @@
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::{
+    atomic::{AtomicU64, Ordering},
+    Arc, Mutex,
+};
 
 use thiserror::Error;
 
@@ -156,19 +155,48 @@ pub trait SnapshotStore: Send + Sync + std::fmt::Debug {
 #[derive(Debug, Clone)]
 pub struct FsSnapshotStore {
     root: PathBuf,
+    publication: Arc<Mutex<()>>,
 }
+
+static FS_STAGING_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 impl FsSnapshotStore {
     /// Construct with the given root directory. The directory is
     /// created on first `put`; we don't `mkdir` here because callers
     /// may want to validate the path before writing anything.
     pub fn new(root: impl Into<PathBuf>) -> Self {
-        Self { root: root.into() }
+        Self {
+            root: root.into(),
+            publication: Arc::new(Mutex::new(())),
+        }
     }
 
     /// Path of the per-snapshot directory inside this store.
     fn snap_dir(&self, snap_id: SnapshotIdNum) -> PathBuf {
         self.root.join(format!("snap-{snap_id}"))
+    }
+
+    fn staging_dir(&self, snap_id: SnapshotIdNum) -> Result<PathBuf, StoreError> {
+        for _ in 0..1024 {
+            let sequence = FS_STAGING_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+            let path = self.root.join(format!(
+                ".snap-{snap_id}.stage-{}-{}-{sequence}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_nanos()
+            ));
+            match fs::create_dir(&path) {
+                Ok(()) => return Ok(path),
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Err(StoreError::Io(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "could not allocate a unique filesystem snapshot staging directory",
+        )))
     }
 }
 
@@ -189,21 +217,22 @@ pub(crate) fn validate_downloaded_snapshot(
 
 impl SnapshotStore for FsSnapshotStore {
     fn put(&self, snap_id: SnapshotIdNum, src_dir: &Path) -> Result<(), StoreError> {
+        let _publication = self
+            .publication
+            .lock()
+            .map_err(|_| StoreError::Io(io::Error::other("snapshot publication lock poisoned")))?;
         let dst = self.snap_dir(snap_id);
         // Read manifest first so we know which backing file to copy.
         let mut manifest = Manifest::read_from_dir(src_dir)?;
         manifest.snapshot_id = snap_id;
         fs::create_dir_all(self.root.as_path())?;
-        match fs::create_dir(&dst) {
-            Ok(()) => {}
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-                return Err(StoreError::Conflict(snap_id));
-            }
-            Err(error) => return Err(error.into()),
+        if dst.exists() {
+            return Err(StoreError::Conflict(snap_id));
         }
+        let staging = self.staging_dir(snap_id)?;
 
         let result = (|| -> Result<(), StoreError> {
-            manifest.write_to_dir(&dst)?;
+            manifest.write_to_dir(&staging)?;
             for entry in fs::read_dir(src_dir)? {
                 let entry = entry?;
                 if !entry.file_type()?.is_file()
@@ -211,12 +240,29 @@ impl SnapshotStore for FsSnapshotStore {
                 {
                     continue;
                 }
-                fs::copy(entry.path(), dst.join(entry.file_name()))?;
+                fs::copy(entry.path(), staging.join(entry.file_name()))?;
+            }
+            for entry in fs::read_dir(&staging)? {
+                let entry = entry?;
+                if entry.file_type()?.is_file() {
+                    fs::File::open(entry.path())?.sync_all()?;
+                }
+            }
+            fs::File::open(&staging)?.sync_all()?;
+            fs::rename(&staging, &dst).map_err(|error| {
+                if error.kind() == io::ErrorKind::AlreadyExists {
+                    StoreError::Conflict(snap_id)
+                } else {
+                    error.into()
+                }
+            })?;
+            if let Ok(root) = fs::File::open(&self.root) {
+                root.sync_all()?;
             }
             Ok(())
         })();
         if result.is_err() {
-            let _ = fs::remove_dir_all(&dst);
+            let _ = fs::remove_dir_all(&staging);
         }
         result
     }
@@ -513,6 +559,29 @@ mod tests {
 
         let error = store.put(4, &src).unwrap_err();
         assert!(matches!(error, StoreError::Conflict(4)), "got {error:?}");
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&src);
+    }
+
+    #[test]
+    fn fs_store_ignores_and_retries_incomplete_staging_directory() {
+        let root = tmp_dir("staging-retry");
+        fs::create_dir_all(&root).unwrap();
+        let abandoned = root.join(".snap-22.stage-dead-pid-0");
+        fs::create_dir_all(&abandoned).unwrap();
+        fs::write(abandoned.join("manifest.json"), b"{partial").unwrap();
+
+        let store = FsSnapshotStore::new(&root);
+        assert_eq!(store.list().unwrap(), Vec::<u64>::new());
+        let src = tmp_dir("staging-retry-src");
+        make_src_snapshot(&src, 21);
+        store.put(22, &src).unwrap();
+
+        assert_eq!(store.list().unwrap(), vec![22]);
+        assert!(
+            abandoned.exists(),
+            "staging cleanup must not remove foreign data"
+        );
         let _ = fs::remove_dir_all(&root);
         let _ = fs::remove_dir_all(&src);
     }

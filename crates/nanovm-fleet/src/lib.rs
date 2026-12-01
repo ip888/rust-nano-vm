@@ -547,6 +547,62 @@ impl ProcessFleet {
             .map_err(|e| VmError::Backend(format!("ipc: {e}")))?;
         Ok(resp)
     }
+
+    fn preserve_snapshots_before_vm_destroy(
+        &self,
+        owner: VmId,
+        source: &WorkerSlot,
+    ) -> VmResult<()> {
+        let routes: Vec<_> = self
+            .snapshot_owner
+            .read()
+            .expect("snapshot owner lock")
+            .iter()
+            .filter(|(_, route)| route.owner_vm == owner)
+            .map(|(public_id, route)| (*public_id, route.worker_id))
+            .collect();
+        if routes.is_empty() {
+            return Ok(());
+        }
+
+        let keeper_id = VmId(self.next_vm_id.fetch_add(1, Ordering::Relaxed));
+        let keeper = self.spawn_worker(keeper_id)?;
+        let mut adopted = Vec::with_capacity(routes.len());
+        for (public_id, worker_id) in routes {
+            let exported =
+                self.dispatch_to_slot(source, Request::SnapshotExportDir { id: worker_id })?;
+            let dir = unwrap_response(exported, |response| match response {
+                Response::OptPath { path } => Ok(path),
+                other => Err(other),
+            })?
+            .ok_or_else(|| {
+                VmError::Backend(format!(
+                    "snapshot {public_id} cannot be preserved across VM destruction"
+                ))
+            })?;
+            let response = self.dispatch_to_slot(&keeper, Request::SnapshotAdopt { dir })?;
+            let local_id = unwrap_response(response, |response| match response {
+                Response::Snapshot { id } => Ok(id),
+                other => Err(other),
+            })?;
+            adopted.push((public_id, local_id));
+        }
+
+        self.workers
+            .write()
+            .expect("workers lock")
+            .insert(keeper_id, keeper);
+        let mut snapshots = self.snapshot_owner.write().expect("snapshot owner lock");
+        for (public_id, local_id) in adopted {
+            if let Some(route) = snapshots.get_mut(&public_id) {
+                *route = SnapshotRoute {
+                    owner_vm: keeper_id,
+                    worker_id: local_id,
+                };
+            }
+        }
+        Ok(())
+    }
 }
 
 static NEXT_SNAPSHOT_NAMESPACE: AtomicU64 = AtomicU64::new(1);
@@ -849,6 +905,7 @@ impl Hypervisor for ProcessFleet {
         if slot.lock().expect("worker lock").worker_vm_id.is_none() {
             return Err(VmError::UnknownVm(id));
         }
+        self.preserve_snapshots_before_vm_destroy(id, &slot)?;
         // Cooperative shutdown — best-effort. The Worker's Drop
         // SIGKILLs if this doesn't land in time. Translate to the
         // worker-internal id before asking it to destroy.
@@ -859,8 +916,7 @@ impl Hypervisor for ProcessFleet {
         let _ = self.dispatch_to_slot(&slot, Request::Shutdown);
         self.workers.write().expect("workers lock").remove(&id);
         // The Arc may live on briefly in a concurrent caller; the
-        // Drop on the last reference cleans up. forget any
-        // snapshots this VM owned — they go away with the worker.
+        // Drop on the last reference cleans up the source worker.
         self.snapshot_owner
             .write()
             .expect("snapshot owner lock")

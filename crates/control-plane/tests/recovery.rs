@@ -138,3 +138,32 @@ async fn control_plane_restart_recreates_vms_snapshots_and_ownership() {
     assert_eq!(status, StatusCode::OK, "body: {snapshots}");
     assert_eq!(snapshots["snapshots"].as_array().unwrap().len(), 1);
 }
+
+#[tokio::test]
+async fn completed_vm_deletion_is_not_resurrected_after_restart() {
+    let temp = tempfile::tempdir().unwrap();
+    let state_path = temp.path().join("state.json");
+    let first_store = Arc::new(RecoveryStore::open(&state_path).unwrap());
+    let first =
+        app(AppState::new(Arc::new(MockHypervisor::new())).with_recovery_store(first_store));
+
+    let (status, vm) = send(
+        first.clone(),
+        Method::POST,
+        "/v1/vms",
+        Some(json!({"memory_mib": 192})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "body: {vm}");
+    let id = vm["id"].as_u64().unwrap();
+    let (status, body) = send(first, Method::DELETE, &format!("/v1/vms/{id}"), None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "body: {body}");
+
+    let state = AppState::new(Arc::new(MockHypervisor::new()))
+        .with_recovery_store(Arc::new(RecoveryStore::open(&state_path).unwrap()));
+    let report = state.reconcile_restart().unwrap();
+    assert_eq!(report.outcomes.len(), 0);
+    let (status, vms) = send(app(state), Method::GET, "/v1/vms", None).await;
+    assert_eq!(status, StatusCode::OK, "body: {vms}");
+    assert!(vms["vms"].as_array().unwrap().is_empty());
+}

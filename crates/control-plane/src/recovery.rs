@@ -25,7 +25,7 @@ use crate::routes::AppState;
 /// data volume. Multi-replica coordination is deliberately out of scope.
 pub const ENV_STATE_PATH: &str = "NANOVM_RECOVERY_STATE_PATH";
 
-const STATE_VERSION: u32 = 2;
+const STATE_VERSION: u32 = 3;
 static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -65,6 +65,8 @@ struct VmIntent {
     owner: String,
     desired_state: DesiredVmState,
     origin: VmOrigin,
+    #[serde(default)]
+    deletion: Option<DeletionIntent>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -77,6 +79,18 @@ struct SnapshotIntent {
     /// Id used as the durable-store key. `None` means this local snapshot was
     /// never exported and therefore cannot be rebuilt after a process exit.
     durable_store_id: Option<u64>,
+    #[serde(default)]
+    deletion: Option<DeletionIntent>,
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+struct DeletionIntent {
+    backend_done: bool,
+}
+
+struct PendingDeletions {
+    vms: Vec<(VmId, bool)>,
+    snapshots: Vec<(SnapshotId, bool)>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -190,6 +204,7 @@ impl RecoveryStore {
                     owner: owner.as_str().to_owned(),
                     desired_state: state.into(),
                     origin: VmOrigin::Cold { config },
+                    deletion: None,
                 },
             );
             Ok(())
@@ -223,6 +238,7 @@ impl RecoveryStore {
                     owner: owner.as_str().to_owned(),
                     desired_state: state.into(),
                     origin: VmOrigin::Snapshot { snapshot_intent },
+                    deletion: None,
                 },
             );
             Ok(())
@@ -238,7 +254,35 @@ impl RecoveryStore {
         })
     }
 
-    pub(crate) fn forget_vm(&self, id: VmId) -> Result<(), RecoveryError> {
+    pub(crate) fn begin_vm_delete(&self, id: VmId) -> Result<(), RecoveryError> {
+        self.mutate(|file| {
+            let intent = file
+                .vms
+                .values_mut()
+                .find(|intent| intent.runtime_id == Some(id.0))
+                .ok_or_else(|| {
+                    RecoveryError::Invalid(format!("VM {id} has no durable recovery intent"))
+                })?;
+            intent.deletion.get_or_insert_with(DeletionIntent::default);
+            Ok(())
+        })
+    }
+
+    pub(crate) fn mark_vm_delete_done(&self, id: VmId) -> Result<(), RecoveryError> {
+        self.mutate(|file| {
+            let intent = file
+                .vms
+                .values_mut()
+                .find(|intent| intent.runtime_id == Some(id.0))
+                .ok_or_else(|| {
+                    RecoveryError::Invalid(format!("VM {id} has no durable recovery intent"))
+                })?;
+            intent.deletion = Some(DeletionIntent { backend_done: true });
+            Ok(())
+        })
+    }
+
+    pub(crate) fn finalize_vm_delete(&self, id: VmId) -> Result<(), RecoveryError> {
         self.mutate(|file| {
             file.vms.retain(|_, intent| intent.runtime_id != Some(id.0));
             let retained: HashSet<String> = file
@@ -269,6 +313,7 @@ impl RecoveryStore {
                     owner: owner.as_str().to_owned(),
                     public: true,
                     durable_store_id: None,
+                    deletion: None,
                 },
             );
             Ok(())
@@ -292,7 +337,35 @@ impl RecoveryStore {
         })
     }
 
-    pub(crate) fn forget_snapshot(&self, id: SnapshotId) -> Result<(), RecoveryError> {
+    pub(crate) fn begin_snapshot_delete(&self, id: SnapshotId) -> Result<(), RecoveryError> {
+        self.mutate(|file| {
+            let intent = file
+                .snapshots
+                .values_mut()
+                .find(|intent| intent.runtime_id == Some(id.0))
+                .ok_or_else(|| {
+                    RecoveryError::Invalid(format!("snapshot {id} has no durable recovery intent"))
+                })?;
+            intent.deletion.get_or_insert_with(DeletionIntent::default);
+            Ok(())
+        })
+    }
+
+    pub(crate) fn mark_snapshot_delete_done(&self, id: SnapshotId) -> Result<(), RecoveryError> {
+        self.mutate(|file| {
+            let intent = file
+                .snapshots
+                .values_mut()
+                .find(|intent| intent.runtime_id == Some(id.0))
+                .ok_or_else(|| {
+                    RecoveryError::Invalid(format!("snapshot {id} has no durable recovery intent"))
+                })?;
+            intent.deletion = Some(DeletionIntent { backend_done: true });
+            Ok(())
+        })
+    }
+
+    pub(crate) fn finalize_snapshot_delete(&self, id: SnapshotId) -> Result<(), RecoveryError> {
         self.mutate(|file| {
             let Some(intent_id) = file
                 .snapshots
@@ -315,6 +388,7 @@ impl RecoveryStore {
                     .expect("snapshot intent found above");
                 intent.runtime_id = None;
                 intent.public = false;
+                intent.deletion = None;
             } else {
                 file.snapshots.remove(&intent_id);
             }
@@ -345,6 +419,31 @@ impl RecoveryStore {
         *state = recovered;
         Ok(())
     }
+
+    fn pending_deletions(&self) -> Result<PendingDeletions, RecoveryError> {
+        let state = self.state.lock().map_err(|_| RecoveryError::Poisoned)?;
+        let vms = state
+            .vms
+            .values()
+            .filter_map(|intent| {
+                Some((
+                    VmId(intent.runtime_id?),
+                    intent.deletion.as_ref()?.backend_done,
+                ))
+            })
+            .collect();
+        let snapshots = state
+            .snapshots
+            .values()
+            .filter_map(|intent| {
+                Some((
+                    SnapshotId(intent.runtime_id?),
+                    intent.deletion.as_ref()?.backend_done,
+                ))
+            })
+            .collect();
+        Ok(PendingDeletions { vms, snapshots })
+    }
 }
 
 fn allocate_intent_id(state: &mut RecoveryState, kind: &str) -> String {
@@ -354,23 +453,20 @@ fn allocate_intent_id(state: &mut RecoveryState, kind: &str) -> String {
 }
 
 fn persist(path: &Path, state: &RecoveryState) -> Result<(), RecoveryError> {
+    persist_with_counter(path, state, &TEMP_SEQUENCE)
+}
+
+fn persist_with_counter(
+    path: &Path,
+    state: &RecoveryState,
+    counter: &AtomicU64,
+) -> Result<(), RecoveryError> {
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(parent)?;
-    let sequence = TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
-    let temp_path = parent.join(format!(
-        ".{}.{}.{}.tmp",
-        path.file_name().unwrap_or_default().to_string_lossy(),
-        std::process::id(),
-        sequence
-    ));
     let bytes = serde_json::to_vec_pretty(state)
         .map_err(|error| RecoveryError::Invalid(error.to_string()))?;
-
+    let (temp_path, mut file) = open_unique_temp_file(path, counter)?;
     let result: Result<(), RecoveryError> = (|| {
-        let mut file = OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .open(&temp_path)?;
         file.write_all(&bytes)?;
         file.write_all(b"\n")?;
         file.sync_all()?;
@@ -384,6 +480,35 @@ fn persist(path: &Path, state: &RecoveryState) -> Result<(), RecoveryError> {
         let _ = fs::remove_file(&temp_path);
     }
     result
+}
+
+fn open_unique_temp_file(
+    path: &Path,
+    counter: &AtomicU64,
+) -> Result<(std::path::PathBuf, fs::File), RecoveryError> {
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    for _ in 0..1024 {
+        let sequence = counter.fetch_add(1, Ordering::Relaxed);
+        let temp_path = parent.join(format!(
+            ".{}.{}.{}.tmp",
+            path.file_name().unwrap_or_default().to_string_lossy(),
+            std::process::id(),
+            sequence
+        ));
+        match OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&temp_path)
+        {
+            Ok(file) => return Ok((temp_path, file)),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Err(RecoveryError::Io(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "could not allocate a unique recovery journal temporary file",
+    )))
 }
 
 /// Resource class included in a recovery report.
@@ -460,6 +585,7 @@ pub(crate) fn reconcile(
     state: &AppState,
     store: &RecoveryStore,
 ) -> Result<RecoveryReport, RecoveryError> {
+    replay_pending_deletions(state, store)?;
     let loaded = store
         .state
         .lock()
@@ -751,6 +877,47 @@ pub(crate) fn reconcile(
     Ok(report)
 }
 
+fn replay_pending_deletions(state: &AppState, store: &RecoveryStore) -> Result<(), RecoveryError> {
+    let pending = store.pending_deletions()?;
+    for (id, backend_done) in pending.vms {
+        if !backend_done {
+            match state.hypervisor().destroy(id) {
+                Ok(()) | Err(vm_core::VmError::UnknownVm(_)) => {}
+                Err(error) => {
+                    return Err(RecoveryError::Invalid(format!(
+                        "VM {id} deletion retry failed: {error}"
+                    )));
+                }
+            }
+            store.mark_vm_delete_done(id)?;
+        }
+        state
+            .ownership()
+            .try_forget_vm(id)
+            .map_err(|error| RecoveryError::Invalid(error.to_string()))?;
+        store.finalize_vm_delete(id)?;
+    }
+    for (id, backend_done) in pending.snapshots {
+        if !backend_done {
+            match state.hypervisor().delete_snapshot(id) {
+                Ok(()) | Err(vm_core::VmError::UnknownSnapshot(_)) => {}
+                Err(error) => {
+                    return Err(RecoveryError::Invalid(format!(
+                        "snapshot {id} deletion retry failed: {error}"
+                    )));
+                }
+            }
+            store.mark_snapshot_delete_done(id)?;
+        }
+        state
+            .ownership()
+            .try_forget_snapshot(id)
+            .map_err(|error| RecoveryError::Invalid(error.to_string()))?;
+        store.finalize_snapshot_delete(id)?;
+    }
+    Ok(())
+}
+
 fn recover_desired_state(
     state: &AppState,
     mut handle: VmHandle,
@@ -857,6 +1024,22 @@ mod tests {
                 .durable_store_id,
             Some(101)
         );
+    }
+
+    #[test]
+    fn journal_persist_retries_stale_pid_sequence_file() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("state.json");
+        let counter = AtomicU64::new(0);
+        let stale = temp
+            .path()
+            .join(format!(".state.json.{}.0.tmp", std::process::id()));
+        fs::write(&stale, b"stale previous attempt").unwrap();
+
+        persist_with_counter(&path, &RecoveryState::default(), &counter).unwrap();
+
+        assert!(path.exists());
+        assert_eq!(fs::read(&stale).unwrap(), b"stale previous attempt");
     }
 
     #[test]
@@ -1007,7 +1190,9 @@ mod tests {
         store
             .record_snapshot_vm(VmId(5), SnapshotId(9), VmState::Running, &owner)
             .unwrap();
-        store.forget_snapshot(SnapshotId(9)).unwrap();
+        store.begin_snapshot_delete(SnapshotId(9)).unwrap();
+        store.mark_snapshot_delete_done(SnapshotId(9)).unwrap();
+        store.finalize_snapshot_delete(SnapshotId(9)).unwrap();
 
         let state = store.state.lock().unwrap();
         let snapshot = state.snapshots.values().next().unwrap();
@@ -1041,6 +1226,86 @@ mod tests {
         let report = state.reconcile_restart().unwrap();
         let recovered_id = VmId(report.outcomes[0].current_id.unwrap());
         assert_eq!(hypervisor.state(recovered_id).unwrap(), VmState::Stopped);
+    }
+
+    #[test]
+    fn deletion_checkpoint_survives_reopen_and_retries() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("state.json");
+        let store = RecoveryStore::open(&path).unwrap();
+        store
+            .record_cold_vm(
+                VmId(31),
+                VmConfig::default(),
+                VmState::Running,
+                &OrgId::default_org(),
+            )
+            .unwrap();
+        store.begin_vm_delete(VmId(31)).unwrap();
+        drop(store);
+
+        let reopened = RecoveryStore::open(&path).unwrap();
+        assert_eq!(
+            reopened.pending_deletions().unwrap().vms,
+            vec![(VmId(31), false)]
+        );
+        reopened.mark_vm_delete_done(VmId(31)).unwrap();
+        assert_eq!(
+            reopened.pending_deletions().unwrap().vms,
+            vec![(VmId(31), true)]
+        );
+        reopened.finalize_vm_delete(VmId(31)).unwrap();
+        assert!(reopened.pending_deletions().unwrap().vms.is_empty());
+    }
+
+    #[test]
+    fn snapshot_deletion_checkpoint_survives_reopen() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("state.json");
+        let store = RecoveryStore::open(&path).unwrap();
+        store
+            .record_snapshot(SnapshotId(55), &OrgId::default_org())
+            .unwrap();
+        store.begin_snapshot_delete(SnapshotId(55)).unwrap();
+        drop(store);
+
+        let reopened = RecoveryStore::open(&path).unwrap();
+        assert_eq!(
+            reopened.pending_deletions().unwrap().snapshots,
+            vec![(SnapshotId(55), false)]
+        );
+        reopened.mark_snapshot_delete_done(SnapshotId(55)).unwrap();
+        reopened.finalize_snapshot_delete(SnapshotId(55)).unwrap();
+        assert!(reopened.pending_deletions().unwrap().snapshots.is_empty());
+    }
+
+    #[test]
+    fn recovery_replays_deletion_after_backend_already_gone() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = Arc::new(RecoveryStore::open(temp.path().join("state.json")).unwrap());
+        let owner = OrgId::new("acme");
+        store
+            .record_cold_vm(VmId(41), VmConfig::default(), VmState::Running, &owner)
+            .unwrap();
+        store.begin_vm_delete(VmId(41)).unwrap();
+        let hypervisor: Arc<dyn Hypervisor> = Arc::new(vm_mock::MockHypervisor::new());
+        let ownership = Arc::new(crate::OwnershipMap::default());
+        ownership.record_vm(VmId(41), owner);
+        let state = AppState::new(hypervisor)
+            .with_ownership_map(ownership.clone())
+            .with_recovery_store(store.clone());
+
+        let report = state.reconcile_restart().unwrap();
+
+        assert_eq!(report.outcomes.len(), 0);
+        assert!(matches!(
+            state.hypervisor().state(VmId(41)),
+            Err(vm_core::VmError::UnknownVm(_))
+        ));
+        assert!(store.pending_deletions().unwrap().vms.is_empty());
+        assert!(ownership
+            .require_vm_access(VmId(41), &OrgId::new("acme"))
+            .is_err());
     }
 
     fn outcome(previous_id: u64, decision: RecoveryDecision) -> RecoveryOutcome {
