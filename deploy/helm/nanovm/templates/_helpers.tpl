@@ -57,3 +57,39 @@ mounts theirs.
 {{- include "nanovm.fullname" . -}}-tokens
 {{- end -}}
 {{- end -}}
+
+{{/*
+Render-time validation. Included once from the Deployment so bad values
+fail `helm lint/template/install` instead of producing a pod that
+crash-loops or, worse, silently runs a different backend than intended.
+*/}}
+{{- define "nanovm.validate" -}}
+{{- $backend := .Values.config.backend | default "mock" -}}
+{{- if not (has $backend (list "mock" "fleet")) -}}
+{{- fail (printf "config.backend=%q is not supported; use \"mock\" or \"fleet\"" $backend) -}}
+{{- end -}}
+{{- if and .Values.kvm.enabled (gt (int .Values.kvm.devicePluginRequest) 0) -}}
+{{- fail "kvm.enabled and kvm.devicePluginRequest are mutually exclusive — pick exactly one" -}}
+{{- end -}}
+{{- if eq $backend "fleet" -}}
+{{- if not (or .Values.kvm.enabled (gt (int .Values.kvm.devicePluginRequest) 0)) -}}
+{{- fail "config.backend=fleet needs /dev/kvm: set kvm.enabled=true or kvm.devicePluginRequest>=1" -}}
+{{- end -}}
+{{- if not .Values.config.fleet.prerequisitesConfirmed -}}
+{{- fail "config.backend=fleet is opt-in: confirm /dev/kvm nodes, a delegated cgroup tree and a writable persistent volume exist (docs/production-runbook.md), then set config.fleet.prerequisitesConfirmed=true" -}}
+{{- end -}}
+{{- end -}}
+{{- if and .Values.persistence.enabled (gt (int .Values.replicaCount) 1) -}}
+{{- fail "persistence.enabled supports exactly one replica (ReadWriteOnce state, single-writer recovery journal); set replicaCount=1" -}}
+{{- end -}}
+{{- if and .Values.persistence.existingClaim (not .Values.persistence.enabled) -}}
+{{- fail "persistence.existingClaim is set but persistence.enabled=false" -}}
+{{- end -}}
+{{- end -}}
+
+{{/*
+Name of the PVC backing /var/lib/nanovm.
+*/}}
+{{- define "nanovm.claimName" -}}
+{{- default (printf "%s-state" (include "nanovm.fullname" .)) .Values.persistence.existingClaim -}}
+{{- end -}}

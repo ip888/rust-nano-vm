@@ -86,6 +86,35 @@ jobs:
       - name: Run stage 4 gate
         run: bash scripts/soak-failure-gate.sh
 
+  production-gate:
+    name: production image and helm gate
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install toolchain
+        run: rustup show
+      - uses: azure/setup-helm@v4
+        with:
+          version: v3.16.4
+      - name: Static + chart gate
+        run: REQUIRE_HELM=1 bash scripts/production-gate.sh
+      - name: Build KVM image (no push)
+        run: docker build -f Dockerfile.kvm -t nanovm-kvm:smoke .
+      - name: Image smoke test
+        run: bash scripts/image-smoke.sh nanovm-kvm:smoke
+      - name: Create kind cluster
+        uses: helm/kind-action@v1
+      - name: Helm install (mock backend) and rollout
+        run: |
+          kind load docker-image nanovm-kvm:smoke --name chart-testing
+          helm install nanovm deploy/helm/nanovm \
+            --set image.repository=nanovm-kvm --set image.tag=smoke \
+            --set image.pullPolicy=Never \
+            --set config.apiTokens=ci:token \
+            --wait --timeout 3m
+          helm upgrade nanovm deploy/helm/nanovm --reuse-values --set resources.limits.memory=1Gi --wait --timeout 3m
+          helm rollback nanovm 1 --wait --timeout 3m
+
   deny:
     name: cargo-deny
     runs-on: ubuntu-latest

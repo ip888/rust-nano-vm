@@ -34,11 +34,8 @@ stack requires a beefier rootfs, either by:
 ```
 
 Writes `/some/target/dir/{vmlinux,rootfs.ext4}`. Fails loudly on a
-network error. SHA-256 verification is enforced when
-`KERNEL_SHA`/`ROOTFS_SHA` are pinned; today they're `SKIP` (bootstrap
-posture) and the script warns + continues. Pin real digests before
-treating the resulting image as production-hardened — see "Refreshing
-the pins" below.
+network error or SHA-256 mismatch: `KERNEL_SHA`/`ROOTFS_SHA` are pinned
+(see "Refreshing the pins" below).
 
 `Dockerfile.kvm` runs it during the builder stage; nothing needs to
 be done on the host manually.
@@ -52,8 +49,7 @@ change the SHA-256. To lock in the current contents:
 1. Run `./fetch.sh /tmp/kvm-images` locally.
 2. `sha256sum /tmp/kvm-images/*` — copy the two hex strings.
 3. Edit `fetch.sh`, replace the `KERNEL_SHA` / `ROOTFS_SHA` constants
-   (currently set to `SKIP` so the initial bootstrap can pin them),
-   bump `SCHEMA_VERSION` so a stale Docker layer cache rebuilds.
+   and bump `SCHEMA_VERSION` so a stale Docker layer cache rebuilds.
 
 The pinned SHAs let CI catch a silently-mutated upstream. A checksum
 mismatch is treated as a build failure, not a warning.
