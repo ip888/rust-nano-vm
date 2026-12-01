@@ -188,17 +188,23 @@ pub(crate) async fn import_snapshot(
     let store_for_task = store.clone();
     let target_for_task = target_dir.clone();
     let src_snap_id = req.snapshot_id;
-    tokio::task::spawn_blocking(move || store_for_task.get(src_snap_id, &target_for_task))
-        .await
-        .map_err(|e| ApiError::InternalDyn(format!("import task panicked: {e}")))?
-        .map_err(|e| store_err_to_api(e, &display_uri))?;
+    let (download, import_guard) = tokio::task::spawn_blocking(move || {
+        let result = store_for_task.get(src_snap_id, &target_for_task);
+        (result, import_guard)
+    })
+    .await
+    .map_err(|e| ApiError::InternalDyn(format!("import task panicked: {e}")))?;
+    download.map_err(|e| store_err_to_api(e, &display_uri))?;
 
     let hv = state.hypervisor().clone();
     let target_dir_for_adopt = target_dir.clone();
-    let local_id = tokio::task::spawn_blocking(move || hv.snapshot_adopt(&target_dir_for_adopt))
-        .await
-        .map_err(|e| ApiError::InternalDyn(format!("adopt task panicked: {e}")))?
-        .map_err(ApiError::from)?;
+    let (adopted, import_guard) = tokio::task::spawn_blocking(move || {
+        let result = hv.snapshot_adopt(&target_dir_for_adopt);
+        (result, import_guard)
+    })
+    .await
+    .map_err(|e| ApiError::InternalDyn(format!("adopt task panicked: {e}")))?;
+    let local_id = adopted.map_err(ApiError::from)?;
 
     // Record ownership so the importing org sees the snapshot in
     // `/v1/snapshots` lists and can `restore` / `fork` / `delete` it.

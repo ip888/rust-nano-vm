@@ -350,6 +350,20 @@ fn process_thread_count() -> usize {
 
 #[test]
 fn repeated_worker_lifecycle_does_not_leak_fds_sockets_or_threads() {
+    const CHILD_ENV: &str = "NANOVM_FLEET_LEAK_TEST_CHILD";
+    if std::env::var_os(CHILD_ENV).is_none() {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("--exact")
+            .arg("repeated_worker_lifecycle_does_not_leak_fds_sockets_or_threads")
+            .arg("--nocapture")
+            .arg("--test-threads=1")
+            .env(CHILD_ENV, "1")
+            .status()
+            .expect("run isolated fleet leak test");
+        assert!(status.success(), "isolated fleet leak test failed");
+        return;
+    }
+
     let dir = tempfile::tempdir().unwrap();
     let fleet = make_fleet(dir.path());
     let fd_baseline = process_fd_count();

@@ -127,7 +127,7 @@ async fn repeated_create_snapshot_restore_delete_soak_is_stable() {
     assert_eq!(hypervisor.snapshot_count(), 0);
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn concurrent_creates_restores_and_deletes_leave_consistent_state() {
     let hypervisor = Arc::new(MockHypervisor::new());
     let state: Arc<dyn Hypervisor> = hypervisor.clone();
@@ -189,10 +189,27 @@ async fn concurrent_creates_restores_and_deletes_leave_consistent_state() {
 
     let delete_path = format!("/v1/snapshots/{snapshot_id}");
     let restore_path = format!("/v1/snapshots/{snapshot_id}/restore");
-    let delete_snapshot = send(api.clone(), Method::DELETE, &delete_path, None);
-    let restore_race = send(api, Method::POST, &restore_path, None);
-    let ((delete_status, delete_body), (restore_status, restore_body)) =
-        tokio::join!(delete_snapshot, restore_race);
+    let start = Arc::new(tokio::sync::Barrier::new(3));
+    let delete_task = {
+        let api = api.clone();
+        let delete_path = delete_path.clone();
+        let start = start.clone();
+        tokio::spawn(async move {
+            start.wait().await;
+            send(api, Method::DELETE, &delete_path, None).await
+        })
+    };
+    let restore_task = {
+        let start = start.clone();
+        tokio::spawn(async move {
+            start.wait().await;
+            send(api, Method::POST, &restore_path, None).await
+        })
+    };
+    start.wait().await;
+    let (delete_result, restore_result) = tokio::join!(delete_task, restore_task);
+    let (delete_status, delete_body) = delete_result.unwrap();
+    let (restore_status, restore_body) = restore_result.unwrap();
     assert_eq!(
         delete_status,
         StatusCode::NO_CONTENT,

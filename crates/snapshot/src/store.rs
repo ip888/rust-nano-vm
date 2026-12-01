@@ -656,6 +656,7 @@ mod tests {
         let _ = fs::remove_dir_all(&src);
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn fs_store_cleans_abandoned_stage_from_dead_process() {
         let root = tmp_dir("abandoned-stage");
