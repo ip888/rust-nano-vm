@@ -81,7 +81,14 @@ pub fn dispatch(hv: &Arc<dyn Hypervisor>, req: Request) -> Response {
             Err(e) => (&e).into(),
         },
         Request::Start { id } => match hv.start(id) {
-            Ok(()) => Response::Empty,
+            Ok(()) => match hv.list_vms() {
+                Ok(handles) => handles
+                    .into_iter()
+                    .find(|handle| handle.id == id)
+                    .map(Response::VmHandle)
+                    .unwrap_or_else(|| (&vm_core::VmError::UnknownVm(id)).into()),
+                Err(e) => (&e).into(),
+            },
             Err(e) => (&e).into(),
         },
         Request::Stop { id } => match hv.stop(id) {
@@ -185,7 +192,7 @@ mod tests {
         };
         assert!(matches!(
             dispatch(&hv, Request::Start { id }),
-            Response::Empty
+            Response::VmHandle(_)
         ));
         assert!(matches!(
             dispatch(&hv, Request::Stop { id }),
