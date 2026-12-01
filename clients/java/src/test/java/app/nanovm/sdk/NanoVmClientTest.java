@@ -160,7 +160,7 @@ final class NanoVmClientTest {
                                     "{\"id\":1,\"display\":\"vm-1\",\"state\":\"created\"}");
                         });
         NanoVmClient client = client(Duration.ofSeconds(5));
-        CompletableFuture<VmStatus> future = client.getVmAsync(1);
+        CompletableFuture<byte[]> future = client.readFileAsync(1, "/tmp/file");
         assertTrue(entered.await(2, TimeUnit.SECONDS));
         assertTrue(future.cancel(true));
 
@@ -189,6 +189,13 @@ final class NanoVmClientTest {
         NanoVmException error = assertThrows(NanoVmException.class, () -> client.getVm(1));
         assertTrue(error.isTransportError());
         assertTrue(error.getMessage().contains("timed out"));
+
+        var completion =
+                assertThrows(
+                        java.util.concurrent.CompletionException.class,
+                        () -> client(Duration.ofMillis(50)).getVmAsync(1).join());
+        assertTrue(completion.getCause() instanceof NanoVmException);
+        assertTrue(((NanoVmException) completion.getCause()).isTransportError());
     }
 
     @Test

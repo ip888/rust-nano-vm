@@ -22,6 +22,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
+import java.util.function.Function;
 
 /**
  * Java client for the NanoVM control-plane REST API.
@@ -184,12 +185,13 @@ public final class NanoVmClient implements AutoCloseable {
     public CompletableFuture<byte[]> readFileAsync(long vmId, String path) {
         String encoded =
                 URLEncoder.encode(Objects.requireNonNull(path, "path"), StandardCharsets.UTF_8);
-        return jsonAsync(
+        return mapAsync(
+                jsonAsync(
                         "GET",
                         "/v1/vms/" + vmId + "/files?path=" + encoded,
                         null,
-                        FileReadBody.class)
-                .thenApply(FileReadBody::content);
+                        FileReadBody.class),
+                FileReadBody::content);
     }
 
     public long writeFile(long vmId, String path, byte[] content) {
@@ -199,8 +201,9 @@ public final class NanoVmClient implements AutoCloseable {
     public CompletableFuture<Long> writeFileAsync(long vmId, String path, byte[] content) {
         FileWriteBody request =
                 new FileWriteBody(Objects.requireNonNull(path, "path"), content, 0644);
-        return jsonAsync("POST", "/v1/vms/" + vmId + "/files", request, FileWrittenBody.class)
-                .thenApply(FileWrittenBody::bytes);
+        return mapAsync(
+                jsonAsync("POST", "/v1/vms/" + vmId + "/files", request, FileWrittenBody.class),
+                FileWrittenBody::bytes);
     }
 
     public long writeFile(long vmId, String path, byte[] content, int mode) {
@@ -211,8 +214,9 @@ public final class NanoVmClient implements AutoCloseable {
             long vmId, String path, byte[] content, int mode) {
         FileWriteBody request =
                 new FileWriteBody(Objects.requireNonNull(path, "path"), content, mode);
-        return jsonAsync("POST", "/v1/vms/" + vmId + "/files", request, FileWrittenBody.class)
-                .thenApply(FileWrittenBody::bytes);
+        return mapAsync(
+                jsonAsync("POST", "/v1/vms/" + vmId + "/files", request, FileWrittenBody.class),
+                FileWrittenBody::bytes);
     }
 
     public Health health() {
@@ -313,27 +317,7 @@ public final class NanoVmClient implements AutoCloseable {
             HttpRequest httpRequest =
                     requestBuilder(path, method, body, request != null, "application/json", true)
                             .build();
-            CompletableFuture<HttpResponse<byte[]>> response = sendAsync(httpRequest);
-            CompletableFuture<T> decoded = new CompletableFuture<>();
-            response.whenComplete(
-                    (value, error) -> {
-                        if (error != null) {
-                            decoded.completeExceptionally(unwrap(error));
-                        } else {
-                            try {
-                                decoded.complete(decode(value, responseType));
-                            } catch (RuntimeException decodeError) {
-                                decoded.completeExceptionally(decodeError);
-                            }
-                        }
-                    });
-            decoded.whenComplete(
-                    (ignored, error) -> {
-                        if (decoded.isCancelled()) {
-                            response.cancel(true);
-                        }
-                    });
-            return track(decoded);
+            return mapAsync(sendAsync(httpRequest), response -> decode(response, responseType));
         } catch (JsonProcessingException error) {
             return CompletableFuture.failedFuture(
                     new NanoVmException("cannot serialize request: " + error.getMessage(), error));
@@ -378,7 +362,7 @@ public final class NanoVmClient implements AutoCloseable {
         transport.whenComplete(
                 (value, error) -> {
                     if (error != null) {
-                        response.completeExceptionally(unwrap(error));
+                        response.completeExceptionally(normalizeAsyncError(error));
                     } else {
                         try {
                             response.complete(validateStatus(value));
@@ -445,7 +429,43 @@ public final class NanoVmClient implements AutoCloseable {
     private <T> CompletableFuture<T> track(CompletableFuture<T> future) {
         inFlight.add(future);
         future.whenComplete((ignored, error) -> inFlight.remove(future));
+        if (closed) {
+            future.cancel(true);
+        }
         return future;
+    }
+
+    private <I, O> CompletableFuture<O> mapAsync(
+            CompletableFuture<I> source, Function<? super I, ? extends O> mapper) {
+        CompletableFuture<O> mapped = new CompletableFuture<>();
+        source.whenComplete(
+                (value, error) -> {
+                    if (error != null) {
+                        mapped.completeExceptionally(unwrap(error));
+                    } else {
+                        try {
+                            mapped.complete(mapper.apply(value));
+                        } catch (RuntimeException mappingError) {
+                            mapped.completeExceptionally(mappingError);
+                        }
+                    }
+                });
+        mapped.whenComplete(
+                (ignored, error) -> {
+                    if (mapped.isCancelled()) {
+                        source.cancel(true);
+                    }
+                });
+        return track(mapped);
+    }
+
+    private static Throwable normalizeAsyncError(Throwable error) {
+        Throwable cause = unwrap(error);
+        if (cause instanceof NanoVmException
+                || cause instanceof java.util.concurrent.CancellationException) {
+            return cause;
+        }
+        return new NanoVmException(cause.getMessage(), cause);
     }
 
     private static <T> T await(CompletableFuture<T> future) {
