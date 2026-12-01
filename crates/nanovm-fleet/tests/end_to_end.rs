@@ -300,3 +300,103 @@ fn fleet_drop_kills_lingering_workers() {
         socket.display()
     );
 }
+
+#[test]
+fn crashed_worker_is_reaped_and_all_routes_are_evicted() {
+    let dir = tempfile::tempdir().unwrap();
+    let fleet = make_fleet(dir.path());
+    let vm = fleet.create_vm(&VmConfig::default()).expect("create_vm");
+    let snapshot = fleet.snapshot(vm.id).expect("snapshot");
+    let pid = fleet.worker_pid(vm.id).expect("worker pid");
+
+    let status = std::process::Command::new("kill")
+        .arg("-KILL")
+        .arg(pid.to_string())
+        .status()
+        .expect("invoke kill");
+    assert!(status.success());
+    std::thread::sleep(Duration::from_millis(100));
+
+    let error = fleet
+        .state(vm.id)
+        .expect_err("crashed worker state must fail");
+    assert!(matches!(error, vm_core::VmError::Backend(_)));
+    assert_eq!(fleet.worker_count(), 0);
+    assert_eq!(fleet.snapshot_route_count(), 0);
+    assert!(fleet.list_vms().unwrap().is_empty());
+    assert!(fleet.list_snapshots().unwrap().is_empty());
+    assert!(
+        !Path::new(&format!("/proc/{pid}")).exists(),
+        "crashed worker {pid} was not reaped"
+    );
+    let socket = dir
+        .path()
+        .join("sockets")
+        .join(format!("vm-{}.sock", vm.id.0));
+    assert!(!socket.exists(), "crashed worker socket leaked");
+    assert!(matches!(
+        fleet.delete_snapshot(snapshot),
+        Err(vm_core::VmError::UnknownSnapshot(id)) if id == snapshot
+    ));
+}
+
+fn process_fd_count() -> usize {
+    fs::read_dir("/proc/self/fd").unwrap().count()
+}
+
+fn process_thread_count() -> usize {
+    fs::read_dir("/proc/self/task").unwrap().count()
+}
+
+#[test]
+fn repeated_worker_lifecycle_does_not_leak_fds_sockets_or_threads() {
+    let dir = tempfile::tempdir().unwrap();
+    let fleet = make_fleet(dir.path());
+    let fd_baseline = process_fd_count();
+    let thread_baseline = process_thread_count();
+
+    for _ in 0..40 {
+        let vm = fleet.create_vm(&VmConfig::default()).expect("create_vm");
+        fleet.destroy(vm.id).expect("destroy");
+    }
+
+    assert_eq!(fleet.worker_count(), 0);
+    assert_eq!(
+        fs::read_dir(dir.path().join("sockets"))
+            .unwrap()
+            .filter_map(Result::ok)
+            .count(),
+        0,
+        "worker sockets leaked"
+    );
+    assert!(
+        process_fd_count() <= fd_baseline + 2,
+        "fd leak: baseline={fd_baseline}, current={}",
+        process_fd_count()
+    );
+    assert!(
+        process_thread_count() <= thread_baseline + 2,
+        "thread leak: baseline={thread_baseline}, current={}",
+        process_thread_count()
+    );
+}
+
+#[test]
+fn repeated_cross_worker_restore_remains_stable() {
+    let dir = tempfile::tempdir().unwrap();
+    let fleet = make_fleet(dir.path());
+    let vm = fleet.create_vm(&VmConfig::default()).expect("create_vm");
+    fleet.start(vm.id).expect("start");
+    let snapshot = fleet.snapshot(vm.id).expect("snapshot");
+
+    for _ in 0..16 {
+        let restored = fleet.restore(snapshot).expect("restore");
+        assert_ne!(restored.id, vm.id);
+        fleet.destroy(restored.id).expect("destroy restored");
+    }
+
+    fleet.destroy(vm.id).expect("destroy source");
+    fleet.delete_snapshot(snapshot).expect("delete snapshot");
+    assert_eq!(fleet.worker_count(), 0);
+    assert_eq!(fleet.snapshot_route_count(), 0);
+}

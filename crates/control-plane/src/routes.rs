@@ -279,6 +279,13 @@ impl AppState {
             .clone()
     }
 
+    fn forget_snapshot_operation(&self, id: SnapshotId) {
+        self.snapshot_operations
+            .lock()
+            .expect("snapshot operations mutex poisoned")
+            .remove(&id);
+    }
+
     fn endpoint_for_request(
         &self,
         id: VmId,
@@ -696,9 +703,18 @@ async fn create_vm(
     state.ownership.record_vm(handle.id, org.clone());
     state.record_endpoints(&handle);
     if let Some(recovery) = state.recovery_store() {
-        recovery
-            .record_cold_vm(handle.id, cfg, handle.state, &org)
-            .map_err(|error| ApiError::InternalDyn(error.to_string()))?;
+        if let Err(error) = recovery.record_cold_vm(handle.id, cfg, handle.state, &org) {
+            return Err(match state.hypervisor.destroy(handle.id) {
+                Ok(()) => {
+                    state.forget_endpoint_state(handle.id);
+                    state.ownership.forget_vm(handle.id);
+                    ApiError::InternalDyn(error.to_string())
+                }
+                Err(rollback) => ApiError::InternalDyn(format!(
+                    "recovery journal write failed: {error}; VM cleanup also failed: {rollback}"
+                )),
+            });
+        }
     }
     Ok((StatusCode::CREATED, Json(handle.into())))
 }
@@ -1029,13 +1045,9 @@ async fn snapshot_vm(
         serde_json::from_slice::<SnapshotRequest>(&body)
             .map_err(|e| ApiError::Bad(format!("snapshot body: {e}")))?
     };
+    let lifecycle = state.lifecycle_operation(vm_id);
+    let _guard = lifecycle.lock_owned().await;
     let snap = state.hypervisor.snapshot(vm_id)?;
-    state.ownership.record_snapshot(snap, org.clone());
-    if let Some(recovery) = state.recovery_store() {
-        recovery
-            .record_snapshot(snap, &org)
-            .map_err(|error| ApiError::InternalDyn(error.to_string()))?;
-    }
     let mut dto: SnapshotDto = snap.into();
     if let Some(dir) = req.to_dir {
         // Pull the captured geometry from the backend, render it as a
@@ -1050,10 +1062,30 @@ async fn snapshot_vm(
             meta.vcpu_count,
         );
         manifest.kernel_cmdline = meta.kernel_cmdline;
-        manifest
-            .write_to_dir(&dir)
-            .map_err(|e| vm_core::VmError::Backend(format!("snapshot persist: {e}")))?;
+        if let Err(error) = manifest.write_to_dir(&dir) {
+            return Err(match state.hypervisor.delete_snapshot(snap) {
+                Ok(()) => vm_core::VmError::Backend(format!("snapshot persist: {error}")).into(),
+                Err(rollback) => ApiError::InternalDyn(format!(
+                    "snapshot persist failed: {error}; snapshot cleanup also failed: {rollback}"
+                )),
+            });
+        }
         dto.dir = Some(dir);
+    }
+    state.ownership.record_snapshot(snap, org.clone());
+    if let Some(recovery) = state.recovery_store() {
+        if let Err(error) = recovery.record_snapshot(snap, &org) {
+            return Err(match state.hypervisor.delete_snapshot(snap) {
+                Ok(()) => {
+                    state.ownership.forget_snapshot(snap);
+                    ApiError::InternalDyn(error.to_string())
+                }
+                Err(rollback) => ApiError::InternalDyn(format!(
+                    "recovery journal write failed: {error}; snapshot cleanup also failed: \
+                     {rollback}"
+                )),
+            });
+        }
     }
     Ok((StatusCode::CREATED, Json(dto)))
 }
@@ -1072,9 +1104,19 @@ async fn restore_snapshot(
     state.ownership.record_vm(handle.id, org.clone());
     state.record_endpoints(&handle);
     if let Some(recovery) = state.recovery_store() {
-        recovery
-            .record_snapshot_vm(handle.id, snap_id, handle.state, &org)
-            .map_err(|error| ApiError::InternalDyn(error.to_string()))?;
+        if let Err(error) = recovery.record_snapshot_vm(handle.id, snap_id, handle.state, &org) {
+            return Err(match state.hypervisor.destroy(handle.id) {
+                Ok(()) => {
+                    state.forget_endpoint_state(handle.id);
+                    state.ownership.forget_vm(handle.id);
+                    ApiError::InternalDyn(error.to_string())
+                }
+                Err(rollback) => ApiError::InternalDyn(format!(
+                    "recovery journal write failed: {error}; restored VM cleanup also failed: \
+                     {rollback}"
+                )),
+            });
+        }
     }
     Ok((StatusCode::CREATED, Json(handle.into())))
 }
@@ -1153,9 +1195,18 @@ async fn fork_snapshot(
     state.ownership.record_vm(handle.id, org.clone());
     state.record_endpoints(&handle);
     if let Some(recovery) = state.recovery_store() {
-        recovery
-            .record_snapshot_vm(handle.id, snap_id, handle.state, &org)
-            .map_err(|error| ApiError::InternalDyn(error.to_string()))?;
+        if let Err(error) = recovery.record_snapshot_vm(handle.id, snap_id, handle.state, &org) {
+            return Err(match state.hypervisor.destroy(handle.id) {
+                Ok(()) => {
+                    state.forget_endpoint_state(handle.id);
+                    state.ownership.forget_vm(handle.id);
+                    ApiError::InternalDyn(error.to_string())
+                }
+                Err(rollback) => ApiError::InternalDyn(format!(
+                    "recovery journal write failed: {error}; fork cleanup also failed: {rollback}"
+                )),
+            });
+        }
     }
     let fork_ms = started.elapsed().as_millis() as u64;
 
@@ -1448,6 +1499,7 @@ async fn delete_snapshot(
     } else {
         state.ownership.forget_snapshot(snap_id);
     }
+    state.forget_snapshot_operation(snap_id);
     Ok(StatusCode::NO_CONTENT)
 }
 

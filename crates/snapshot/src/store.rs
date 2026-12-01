@@ -199,6 +199,45 @@ impl FsSnapshotStore {
             "could not allocate a unique filesystem snapshot staging directory",
         )))
     }
+
+    fn cleanup_abandoned_stages(&self) -> Result<(), StoreError> {
+        if !self.root.exists() {
+            return Ok(());
+        }
+        for entry in fs::read_dir(&self.root)? {
+            let entry = entry?;
+            if !entry.file_type()?.is_dir() {
+                continue;
+            }
+            let name = entry.file_name();
+            let Some(owner_pid) = staging_owner_pid(&name.to_string_lossy()) else {
+                continue;
+            };
+            if owner_pid == std::process::id() || process_is_alive(owner_pid) {
+                continue;
+            }
+            fs::remove_dir_all(entry.path())?;
+        }
+        Ok(())
+    }
+}
+
+fn staging_owner_pid(name: &str) -> Option<u32> {
+    let (_, suffix) = name.split_once(".stage-")?;
+    let (pid, _) = suffix.split_once('-')?;
+    pid.parse().ok()
+}
+
+fn process_is_alive(pid: u32) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        Path::new("/proc").join(pid.to_string()).exists()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = pid;
+        true
+    }
 }
 
 pub(crate) fn validate_downloaded_snapshot(
@@ -218,60 +257,12 @@ pub(crate) fn validate_downloaded_snapshot(
 
 impl SnapshotStore for FsSnapshotStore {
     fn put(&self, snap_id: SnapshotIdNum, src_dir: &Path) -> Result<(), StoreError> {
-        let _publication = self
-            .publication
-            .lock()
-            .map_err(|_| StoreError::Io(io::Error::other("snapshot publication lock poisoned")))?;
-        let dst = self.snap_dir(snap_id);
-        // Read manifest first so we know which backing file to copy.
-        let mut manifest = Manifest::read_from_dir(src_dir)?;
-        manifest.snapshot_id = snap_id;
-        fs::create_dir_all(self.root.as_path())?;
-        if dst.exists() {
-            return Err(StoreError::Conflict(snap_id));
-        }
-        let staging = self.staging_dir(snap_id)?;
-
-        let result = (|| -> Result<(), StoreError> {
-            manifest.write_to_dir(&staging)?;
-            for entry in fs::read_dir(src_dir)? {
-                let entry = entry?;
-                if !entry.file_type()?.is_file()
-                    || entry.file_name() == std::ffi::OsStr::new(Manifest::FILE_NAME)
-                {
-                    continue;
-                }
-                fs::copy(entry.path(), staging.join(entry.file_name()))?;
-            }
-            fs::write(staging.join(FS_COMPLETION_MARKER), b"nanovm-snapshot-v1\n")?;
-            for entry in fs::read_dir(&staging)? {
-                let entry = entry?;
-                if entry.file_type()?.is_file() {
-                    fs::File::open(entry.path())?.sync_all()?;
-                }
-            }
-            fs::File::open(&staging)?.sync_all()?;
-            fs::rename(&staging, &dst).map_err(|error| {
-                if error.kind() == io::ErrorKind::AlreadyExists {
-                    StoreError::Conflict(snap_id)
-                } else {
-                    error.into()
-                }
-            })?;
-            if let Ok(root) = fs::File::open(&self.root) {
-                root.sync_all()?;
-            }
-            Ok(())
-        })();
-        if result.is_err() {
-            let _ = fs::remove_dir_all(&staging);
-        }
-        result
+        self.put_with(snap_id, src_dir, |_| Ok(()))
     }
 
     fn get(&self, snap_id: SnapshotIdNum, dst_dir: &Path) -> Result<(), StoreError> {
         let src = self.snap_dir(snap_id);
-        if !src.exists() {
+        if !src.exists() || !is_committed_snapshot_dir(&src) {
             return Err(StoreError::NotFound(snap_id));
         }
         fs::create_dir_all(dst_dir)?;
@@ -297,13 +288,14 @@ impl SnapshotStore for FsSnapshotStore {
     }
 
     fn list(&self) -> Result<Vec<SnapshotIdNum>, StoreError> {
+        self.cleanup_abandoned_stages()?;
         if !self.root.exists() {
             return Ok(Vec::new());
         }
         let mut ids = Vec::new();
         for entry in fs::read_dir(&self.root)? {
             let entry = entry?;
-            if !entry.file_type()?.is_dir() {
+            if !entry.file_type()?.is_dir() || !is_committed_snapshot_dir(&entry.path()) {
                 continue;
             }
             let name = entry.file_name();
@@ -329,6 +321,78 @@ impl SnapshotStore for FsSnapshotStore {
 
     fn display(&self) -> String {
         format!("file://{}", self.root.display())
+    }
+}
+
+fn is_committed_snapshot_dir(dir: &Path) -> bool {
+    dir.join(FS_COMPLETION_MARKER).is_file() || Manifest::read_from_dir(dir).is_ok()
+}
+
+impl FsSnapshotStore {
+    fn put_with(
+        &self,
+        snap_id: SnapshotIdNum,
+        src_dir: &Path,
+        before_publish: impl FnOnce(&Path) -> Result<(), StoreError>,
+    ) -> Result<(), StoreError> {
+        let _publication = self
+            .publication
+            .lock()
+            .map_err(|_| StoreError::Io(io::Error::other("snapshot publication lock poisoned")))?;
+        self.cleanup_abandoned_stages()?;
+        let dst = self.snap_dir(snap_id);
+        // Read manifest first so we know which backing file to copy.
+        let mut manifest = Manifest::read_from_dir(src_dir)?;
+        manifest.snapshot_id = snap_id;
+        fs::create_dir_all(self.root.as_path())?;
+        if dst.exists() {
+            if is_committed_snapshot_dir(&dst) {
+                return Err(StoreError::Conflict(snap_id));
+            }
+            if dst.is_dir() {
+                fs::remove_dir_all(&dst)?;
+            } else {
+                return Err(StoreError::Conflict(snap_id));
+            }
+        }
+        let staging = self.staging_dir(snap_id)?;
+
+        let result = (|| -> Result<(), StoreError> {
+            manifest.write_to_dir(&staging)?;
+            for entry in fs::read_dir(src_dir)? {
+                let entry = entry?;
+                if !entry.file_type()?.is_file()
+                    || entry.file_name() == std::ffi::OsStr::new(Manifest::FILE_NAME)
+                {
+                    continue;
+                }
+                fs::copy(entry.path(), staging.join(entry.file_name()))?;
+            }
+            before_publish(&staging)?;
+            fs::write(staging.join(FS_COMPLETION_MARKER), b"nanovm-snapshot-v1\n")?;
+            for entry in fs::read_dir(&staging)? {
+                let entry = entry?;
+                if entry.file_type()?.is_file() {
+                    fs::File::open(entry.path())?.sync_all()?;
+                }
+            }
+            fs::File::open(&staging)?.sync_all()?;
+            fs::rename(&staging, &dst).map_err(|error| {
+                if error.kind() == io::ErrorKind::AlreadyExists {
+                    StoreError::Conflict(snap_id)
+                } else {
+                    error.into()
+                }
+            })?;
+            if let Ok(root) = fs::File::open(&self.root) {
+                root.sync_all()?;
+            }
+            Ok(())
+        })();
+        if result.is_err() {
+            let _ = fs::remove_dir_all(&staging);
+        }
+        result
     }
 }
 
@@ -590,6 +654,111 @@ mod tests {
         );
         let _ = fs::remove_dir_all(&root);
         let _ = fs::remove_dir_all(&src);
+    }
+
+    #[test]
+    fn fs_store_cleans_abandoned_stage_from_dead_process() {
+        let root = tmp_dir("abandoned-stage");
+        fs::create_dir_all(&root).unwrap();
+        let abandoned = root.join(".snap-23.stage-4294967294-1-1");
+        fs::create_dir_all(&abandoned).unwrap();
+        fs::write(abandoned.join("memory.cow"), b"partial").unwrap();
+
+        assert_eq!(
+            FsSnapshotStore::new(&root).list().unwrap(),
+            Vec::<u64>::new()
+        );
+        assert!(!abandoned.exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn fs_store_interrupted_publish_leaves_no_public_or_staging_artifact() {
+        let root = tmp_dir("interrupted");
+        let src = tmp_dir("interrupted-src");
+        make_src_snapshot(&src, 24);
+        let store = FsSnapshotStore::new(&root);
+
+        let error = store
+            .put_with(24, &src, |staging| {
+                assert!(staging.join(Manifest::FILE_NAME).is_file());
+                Err(StoreError::Io(io::Error::other(
+                    "injected upload interruption",
+                )))
+            })
+            .unwrap_err();
+        assert!(matches!(error, StoreError::Io(_)));
+        assert_eq!(store.list().unwrap(), Vec::<u64>::new());
+        assert!(
+            fs::read_dir(&root).unwrap().all(|entry| entry.is_ok()
+                && !entry
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with('.')),
+            "failed upload left a staging directory"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&src);
+    }
+
+    #[test]
+    fn fs_store_ignores_and_replaces_stale_uncommitted_final_directory() {
+        let root = tmp_dir("stale-final");
+        let stale = root.join("snap-77");
+        fs::create_dir_all(&stale).unwrap();
+        fs::write(stale.join(Manifest::FILE_NAME), b"{partial").unwrap();
+        fs::write(stale.join("memory.cow"), b"partial").unwrap();
+
+        let store = FsSnapshotStore::new(&root);
+        assert!(store.list().unwrap().is_empty());
+        let dst = tmp_dir("stale-final-dst");
+        assert!(matches!(
+            store.get(77, &dst).unwrap_err(),
+            StoreError::NotFound(77)
+        ));
+
+        let src = tmp_dir("stale-final-src");
+        make_src_snapshot(&src, 77);
+        store.put(77, &src).unwrap();
+        assert_eq!(store.list().unwrap(), vec![77]);
+        assert_eq!(
+            Manifest::read_from_dir(&root.join("snap-77"))
+                .unwrap()
+                .snapshot_id,
+            77
+        );
+
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&src);
+        let _ = fs::remove_dir_all(&dst);
+    }
+
+    #[test]
+    fn fs_store_repeated_put_get_delete_is_stable() {
+        let root = tmp_dir("repeated");
+        let src = tmp_dir("repeated-src");
+        let dst = tmp_dir("repeated-dst");
+        let store = FsSnapshotStore::new(&root);
+
+        for id in 0..25 {
+            let snapshot_id = 10_000 + id;
+            make_src_snapshot(&src, snapshot_id);
+            store.put(snapshot_id, &src).unwrap();
+            let target = dst.join(snapshot_id.to_string());
+            store.get(snapshot_id, &target).unwrap();
+            assert_eq!(
+                Manifest::read_from_dir(&target).unwrap().snapshot_id,
+                snapshot_id
+            );
+            store.delete(snapshot_id).unwrap();
+            assert!(store.list().unwrap().is_empty());
+        }
+
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&src);
+        let _ = fs::remove_dir_all(&dst);
     }
 
     #[test]

@@ -175,6 +175,10 @@ crates/
 cargo build --workspace
 cargo test  --workspace
 
+# Repeatable restart, worker-crash, artifact-failure, leak, and concurrency gate.
+# Runs real-KVM fork/restore soak only when /dev/kvm is present.
+bash scripts/soak-failure-gate.sh
+
 # Real KVM backend — Linux + /dev/kvm required.
 cargo build --features kvm -p nanovm-vmm-child
 cargo test  --features kvm -p vm-kvm

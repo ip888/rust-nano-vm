@@ -369,6 +369,33 @@ impl ProcessFleet {
         self.warm_pool.lock().expect("warm pool lock").len()
     }
 
+    /// Number of worker slots currently tracked by the fleet.
+    #[doc(hidden)]
+    pub fn worker_count(&self) -> usize {
+        self.workers.read().expect("workers lock").len()
+    }
+
+    /// Number of public snapshot routes currently tracked by the fleet.
+    #[doc(hidden)]
+    pub fn snapshot_route_count(&self) -> usize {
+        self.snapshot_owner
+            .read()
+            .expect("snapshot owner lock")
+            .len()
+    }
+
+    /// Worker PID for a live VM, when the orchestrator still tracks it.
+    #[doc(hidden)]
+    pub fn worker_pid(&self, id: VmId) -> Option<u32> {
+        self.worker_for(id)
+            .ok()?
+            .lock()
+            .expect("worker lock")
+            .child
+            .as_ref()
+            .map(Child::id)
+    }
+
     /// Spawn a jailer subprocess for a new VM, wait for the
     /// worker's socket to appear, and return the open Worker slot
     /// after a successful `Ping` handshake.
@@ -546,11 +573,38 @@ impl ProcessFleet {
             .stream
             .as_mut()
             .ok_or_else(|| VmError::Backend("worker stream already closed".into()))?;
-        let resp = self
-            .runtime
-            .block_on(roundtrip_on(stream, req))
-            .map_err(|e| VmError::Backend(format!("ipc: {e}")))?;
-        Ok(resp)
+        match self.runtime.block_on(roundtrip_on(stream, req)) {
+            Ok(resp) => Ok(resp),
+            Err(error) => {
+                guard.force_kill();
+                drop(guard);
+                self.evict_dead_slot(slot);
+                Err(VmError::Backend(format!("ipc: {error}")))
+            }
+        }
+    }
+
+    fn evict_dead_slot(&self, dead: &WorkerSlot) {
+        let owners: Vec<VmId> = self
+            .workers
+            .read()
+            .expect("workers lock")
+            .iter()
+            .filter_map(|(id, slot)| Arc::ptr_eq(slot, dead).then_some(*id))
+            .collect();
+        if owners.is_empty() {
+            return;
+        }
+        {
+            let mut workers = self.workers.write().expect("workers lock");
+            for id in &owners {
+                workers.remove(id);
+            }
+        }
+        self.snapshot_owner
+            .write()
+            .expect("snapshot owner lock")
+            .retain(|_, route| !owners.contains(&route.owner_vm));
     }
 
     fn preserve_snapshots_before_vm_destroy(
@@ -964,8 +1018,16 @@ impl Hypervisor for ProcessFleet {
             if !is_vm_worker {
                 continue;
             }
-            let state = self.state(id).unwrap_or(VmState::Created);
-            let slot = self.worker_for(id)?;
+            let state = match self.state(id) {
+                Ok(state) => state,
+                Err(VmError::UnknownVm(_)) => continue,
+                Err(error) => return Err(error),
+            };
+            let slot = match self.worker_for(id) {
+                Ok(slot) => slot,
+                Err(VmError::UnknownVm(_)) => continue,
+                Err(error) => return Err(error),
+            };
             let endpoints = slot.lock().expect("worker lock").endpoints.clone();
             handles.push(VmHandle {
                 id,
