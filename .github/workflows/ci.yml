@@ -67,6 +67,25 @@ jobs:
       # The `kvm` feature is NOT exercised in CI — GitHub runners don't
       # expose /dev/kvm. M1+ will wire up a self-hosted KVM runner.
 
+  soak-failure:
+    name: soak and failure gate
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install toolchain
+        run: rustup show
+      - uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-soak-${{ hashFiles('**/Cargo.lock', 'rust-toolchain.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-soak-
+      - name: Run stage 4 gate
+        run: bash scripts/soak-failure-gate.sh
+
   deny:
     name: cargo-deny
     runs-on: ubuntu-latest

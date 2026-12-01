@@ -320,6 +320,28 @@ impl RecoveryStore {
         })
     }
 
+    pub(crate) fn record_durable_snapshot(
+        &self,
+        local_id: SnapshotId,
+        durable_id: SnapshotId,
+        owner: &OrgId,
+    ) -> Result<(), RecoveryError> {
+        self.mutate(|file| {
+            let intent_id = allocate_intent_id(file, "snapshot");
+            file.snapshots.insert(
+                intent_id,
+                SnapshotIntent {
+                    runtime_id: Some(local_id.0),
+                    owner: owner.as_str().to_owned(),
+                    public: true,
+                    durable_store_id: Some(durable_id.0),
+                    deletion: None,
+                },
+            );
+            Ok(())
+        })
+    }
+
     pub(crate) fn mark_snapshot_durable(
         &self,
         local_id: SnapshotId,

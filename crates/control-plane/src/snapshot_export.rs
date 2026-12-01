@@ -20,6 +20,22 @@ use crate::auth::OrgId;
 use crate::error::ApiError;
 use crate::routes::AppState;
 
+struct ImportDirGuard(std::path::PathBuf);
+
+impl Drop for ImportDirGuard {
+    fn drop(&mut self) {
+        if let Err(error) = std::fs::remove_dir_all(&self.0) {
+            if error.kind() != std::io::ErrorKind::NotFound {
+                tracing::warn!(
+                    path = %self.0.display(),
+                    %error,
+                    "could not clean interrupted snapshot import"
+                );
+            }
+        }
+    }
+}
+
 /// Request body for `POST /v1/snapshots/:id/export`. Empty body
 /// (`{}`) is fine — the response carries the URI the snapshot
 /// ended up at, derived from the configured store.
@@ -111,9 +127,24 @@ pub(crate) async fn export_snapshot(
         .map_err(|e| ApiError::InternalDyn(format!("export task panicked: {e}")))?
         .map_err(|e| store_err_to_api(e, &display_uri))?;
     if let Some(recovery) = state.recovery_store() {
-        recovery
-            .mark_snapshot_durable(snap, SnapshotId(target_id))
-            .map_err(|error| ApiError::InternalDyn(error.to_string()))?;
+        if let Err(error) = recovery.mark_snapshot_durable(snap, SnapshotId(target_id)) {
+            let cleanup_store = store.clone();
+            let cleanup = tokio::task::spawn_blocking(move || cleanup_store.delete(target_id))
+                .await
+                .map_err(|cleanup| {
+                    ApiError::InternalDyn(format!(
+                        "recovery journal write failed: {error}; durable artifact cleanup task \
+                         panicked: {cleanup}"
+                    ))
+                })?;
+            return Err(match cleanup {
+                Ok(()) => ApiError::InternalDyn(error.to_string()),
+                Err(cleanup) => ApiError::InternalDyn(format!(
+                    "recovery journal write failed: {error}; durable artifact cleanup also \
+                     failed: {cleanup}"
+                )),
+            });
+        }
     }
 
     Ok((
@@ -153,20 +184,27 @@ pub(crate) async fn import_snapshot(
         "nanovm-snapshot-import-{}-{}-{}",
         pid, req.snapshot_id, nonce
     ));
+    let import_guard = ImportDirGuard(target_dir.clone());
     let store_for_task = store.clone();
     let target_for_task = target_dir.clone();
     let src_snap_id = req.snapshot_id;
-    tokio::task::spawn_blocking(move || store_for_task.get(src_snap_id, &target_for_task))
-        .await
-        .map_err(|e| ApiError::InternalDyn(format!("import task panicked: {e}")))?
-        .map_err(|e| store_err_to_api(e, &display_uri))?;
+    let (download, import_guard) = tokio::task::spawn_blocking(move || {
+        let result = store_for_task.get(src_snap_id, &target_for_task);
+        (result, import_guard)
+    })
+    .await
+    .map_err(|e| ApiError::InternalDyn(format!("import task panicked: {e}")))?;
+    download.map_err(|e| store_err_to_api(e, &display_uri))?;
 
     let hv = state.hypervisor().clone();
     let target_dir_for_adopt = target_dir.clone();
-    let local_id = tokio::task::spawn_blocking(move || hv.snapshot_adopt(&target_dir_for_adopt))
-        .await
-        .map_err(|e| ApiError::InternalDyn(format!("adopt task panicked: {e}")))?
-        .map_err(ApiError::from)?;
+    let (adopted, import_guard) = tokio::task::spawn_blocking(move || {
+        let result = hv.snapshot_adopt(&target_dir_for_adopt);
+        (result, import_guard)
+    })
+    .await
+    .map_err(|e| ApiError::InternalDyn(format!("adopt task panicked: {e}")))?;
+    let local_id = adopted.map_err(ApiError::from)?;
 
     // Record ownership so the importing org sees the snapshot in
     // `/v1/snapshots` lists and can `restore` / `fork` / `delete` it.
@@ -174,15 +212,23 @@ pub(crate) async fn import_snapshot(
     // bucket and isn't reachable from a non-operator caller.
     state.ownership().record_snapshot(local_id, org.clone());
     if let Some(recovery) = state.recovery_store() {
-        recovery
-            .record_snapshot(local_id, &org)
-            .and_then(|()| recovery.mark_snapshot_durable(local_id, SnapshotId(src_snap_id)))
-            .map_err(|error| ApiError::InternalDyn(error.to_string()))?;
+        if let Err(error) =
+            recovery.record_durable_snapshot(local_id, SnapshotId(src_snap_id), &org)
+        {
+            return Err(match state.hypervisor().delete_snapshot(local_id) {
+                Ok(()) => {
+                    state.ownership().forget_snapshot(local_id);
+                    ApiError::InternalDyn(error.to_string())
+                }
+                Err(rollback) => ApiError::InternalDyn(format!(
+                    "recovery journal write failed: {error}; imported snapshot cleanup also \
+                     failed: {rollback}"
+                )),
+            });
+        }
     }
 
-    // Best-effort cleanup of the temp dir — the backend has copied
-    // what it needs into its own storage.
-    let _ = std::fs::remove_dir_all(&target_dir);
+    drop(import_guard);
 
     Ok((
         StatusCode::CREATED,
