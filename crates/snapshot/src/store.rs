@@ -159,6 +159,7 @@ pub struct FsSnapshotStore {
 }
 
 static FS_STAGING_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+const FS_COMPLETION_MARKER: &str = ".complete";
 
 impl FsSnapshotStore {
     /// Construct with the given root directory. The directory is
@@ -242,6 +243,7 @@ impl SnapshotStore for FsSnapshotStore {
                 }
                 fs::copy(entry.path(), staging.join(entry.file_name()))?;
             }
+            fs::write(staging.join(FS_COMPLETION_MARKER), b"nanovm-snapshot-v1\n")?;
             for entry in fs::read_dir(&staging)? {
                 let entry = entry?;
                 if entry.file_type()?.is_file() {
@@ -274,13 +276,17 @@ impl SnapshotStore for FsSnapshotStore {
         }
         fs::create_dir_all(dst_dir)?;
 
-        let manifest = Manifest::read_from_dir(&src)?;
+        let mut manifest = Manifest::read_from_dir(&src)?;
+        if !src.join(FS_COMPLETION_MARKER).exists() {
+            manifest.snapshot_id = snap_id;
+        }
         manifest.write_to_dir(dst_dir)?;
 
         for entry in fs::read_dir(&src)? {
             let entry = entry?;
             if !entry.file_type()?.is_file()
                 || entry.file_name() == std::ffi::OsStr::new(Manifest::FILE_NAME)
+                || entry.file_name() == std::ffi::OsStr::new(FS_COMPLETION_MARKER)
             {
                 continue;
             }
@@ -584,6 +590,23 @@ mod tests {
         );
         let _ = fs::remove_dir_all(&root);
         let _ = fs::remove_dir_all(&src);
+    }
+
+    #[test]
+    fn fs_store_reads_legacy_rekeyed_export() {
+        let root = tmp_dir("legacy");
+        let legacy = root.join("snap-99");
+        fs::create_dir_all(&legacy).unwrap();
+        Manifest::new(42, 4096, 4096, 1)
+            .write_to_dir(&legacy)
+            .unwrap();
+
+        let dst = tmp_dir("legacy-dst");
+        FsSnapshotStore::new(&root).get(99, &dst).unwrap();
+        assert_eq!(Manifest::read_from_dir(&dst).unwrap().snapshot_id, 99);
+
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&dst);
     }
 
     #[test]

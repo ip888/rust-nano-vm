@@ -249,6 +249,10 @@ pub struct ProcessFleet {
     /// `restore` / `snapshot_meta` / `delete_snapshot` to the
     /// right worker.
     snapshot_owner: RwLock<HashMap<SnapshotId, SnapshotRoute>>,
+    /// Serializes snapshot creation/routing with VM destruction and snapshot
+    /// deletion. This is deliberately separate from per-worker IPC locks so
+    /// no route can be added while its source worker is being torn down.
+    snapshot_routing: Mutex<()>,
     /// Monotonic VM id source. The id is what the jailer uses to
     /// name the per-VM cgroup (`nanovm-vm-<id>`), so it must be
     /// unique across the lifetime of the control plane.
@@ -311,6 +315,7 @@ impl ProcessFleet {
             snapshot_namespace,
             workers: RwLock::new(HashMap::new()),
             snapshot_owner: RwLock::new(HashMap::new()),
+            snapshot_routing: Mutex::new(()),
             next_vm_id: AtomicU64::new(1),
             next_snapshot_id: AtomicU64::new(1),
             runtime: Arc::new(runtime),
@@ -773,10 +778,17 @@ impl Hypervisor for ProcessFleet {
 
     fn start(&self, id: VmId) -> VmResult<()> {
         let resp = self.dispatch_remapped(id, |worker_id| Request::Start { id: worker_id })?;
-        unwrap_response(resp, |r| match r {
-            Response::Empty => Ok(()),
+        let handle = unwrap_response(resp, |r| match r {
+            Response::VmHandle(handle) => Ok(Some(handle)),
+            // Compatibility with older workers that still returned Empty.
+            Response::Empty => Ok(None),
             other => Err(other),
-        })
+        })?;
+        if let Some(handle) = handle {
+            let slot = self.worker_for(id)?;
+            slot.lock().expect("worker lock").endpoints = handle.endpoints;
+        }
+        Ok(())
     }
 
     fn stop(&self, id: VmId) -> VmResult<()> {
@@ -797,6 +809,7 @@ impl Hypervisor for ProcessFleet {
     }
 
     fn snapshot(&self, id: VmId) -> VmResult<SnapshotId> {
+        let _routing = self.snapshot_routing.lock().expect("snapshot routing lock");
         let resp = self.dispatch_remapped(id, |worker_id| Request::Snapshot { id: worker_id })?;
         let worker_snapshot = unwrap_response(resp, |r| match r {
             Response::Snapshot { id } => Ok(id),
@@ -817,6 +830,7 @@ impl Hypervisor for ProcessFleet {
     }
 
     fn restore(&self, snap: SnapshotId) -> VmResult<VmHandle> {
+        let _routing = self.snapshot_routing.lock().expect("snapshot routing lock");
         // Cross-worker restore: the originating worker exports
         // the snapshot to an on-disk directory; we spawn a fresh
         // worker and ask it to adopt the same directory; then
@@ -901,6 +915,7 @@ impl Hypervisor for ProcessFleet {
     }
 
     fn destroy(&self, id: VmId) -> VmResult<()> {
+        let _routing = self.snapshot_routing.lock().expect("snapshot routing lock");
         let slot = self.worker_for(id)?;
         if slot.lock().expect("worker lock").worker_vm_id.is_none() {
             return Err(VmError::UnknownVm(id));
@@ -972,6 +987,7 @@ impl Hypervisor for ProcessFleet {
     }
 
     fn delete_snapshot(&self, snap: SnapshotId) -> VmResult<()> {
+        let _routing = self.snapshot_routing.lock().expect("snapshot routing lock");
         let route = self
             .snapshot_owner
             .read()
@@ -990,16 +1006,19 @@ impl Hypervisor for ProcessFleet {
             Response::Empty => Ok(()),
             other => Err(other),
         })?;
-        self.snapshot_owner
-            .write()
-            .expect("snapshot owner lock")
-            .remove(&snap);
-        if owner_slot
-            .lock()
-            .expect("worker lock")
-            .worker_vm_id
-            .is_none()
-        {
+        let release_keeper = {
+            let mut snapshots = self.snapshot_owner.write().expect("snapshot owner lock");
+            snapshots.remove(&snap);
+            owner_slot
+                .lock()
+                .expect("worker lock")
+                .worker_vm_id
+                .is_none()
+                && !snapshots
+                    .values()
+                    .any(|candidate| candidate.owner_vm == route.owner_vm)
+        };
+        if release_keeper {
             self.workers
                 .write()
                 .expect("workers lock")
@@ -1033,6 +1052,23 @@ impl Hypervisor for ProcessFleet {
     }
 
     fn snapshot_export_dir(&self, snap: SnapshotId) -> VmResult<Option<std::path::PathBuf>> {
+        let _routing = self.snapshot_routing.lock().expect("snapshot routing lock");
+        let initial = self
+            .snapshot_owner
+            .read()
+            .expect("snapshot owner lock")
+            .get(&snap)
+            .copied()
+            .ok_or(VmError::UnknownSnapshot(snap))?;
+        let initial_slot = self.worker_for(initial.owner_vm)?;
+        if initial_slot
+            .lock()
+            .expect("worker lock")
+            .worker_vm_id
+            .is_some()
+        {
+            self.preserve_snapshots_before_vm_destroy(initial.owner_vm, &initial_slot)?;
+        }
         let route = self
             .snapshot_owner
             .read()
@@ -1054,6 +1090,7 @@ impl Hypervisor for ProcessFleet {
     }
 
     fn snapshot_adopt(&self, dir: &std::path::Path) -> VmResult<SnapshotId> {
+        let _routing = self.snapshot_routing.lock().expect("snapshot routing lock");
         let owner_vm = VmId(self.next_vm_id.fetch_add(1, Ordering::Relaxed));
         let slot = self.spawn_worker(owner_vm)?;
         let adopted = self.dispatch_to_slot(

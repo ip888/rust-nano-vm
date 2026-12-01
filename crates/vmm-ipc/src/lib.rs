@@ -221,10 +221,12 @@ pub enum Response {
     /// Reply to [`Request::Ping`].
     Pong,
     /// Reply to mutators that don't produce a payload
-    /// ([`Request::Start`], [`Request::Stop`], [`Request::Destroy`],
+    /// ([`Request::Stop`], [`Request::Destroy`],
     /// [`Request::DeleteSnapshot`], [`Request::Shutdown`]).
     Empty,
-    /// Reply to [`Request::CreateVm`] and [`Request::Restore`].
+    /// Reply to [`Request::CreateVm`], [`Request::Restore`], and
+    /// [`Request::Start`]. Start includes fresh endpoints after a runtime
+    /// rebuild.
     VmHandle(VmHandle),
     /// Reply to [`Request::State`]. Wrapped in a named field because
     /// `#[serde(tag = "kind")]` can't merge a bare string/enum into

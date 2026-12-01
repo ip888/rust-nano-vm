@@ -89,9 +89,11 @@ pub(crate) async fn export_snapshot(
         })?
         .clone();
 
-    let dir = state
-        .hypervisor()
-        .snapshot_export_dir(snap)?
+    let hypervisor = state.hypervisor().clone();
+    let dir = tokio::task::spawn_blocking(move || hypervisor.snapshot_export_dir(snap))
+        .await
+        .map_err(|error| ApiError::InternalDyn(format!("export lookup panicked: {error}")))?
+        .map_err(ApiError::from)?
         .ok_or_else(|| ApiError::Unsupported {
             code: "snapshot_export_unsupported",
             message: format!("snapshot id {id} has no on-disk representation on this backend"),

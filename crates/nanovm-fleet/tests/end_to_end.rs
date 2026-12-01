@@ -227,6 +227,30 @@ fn adopted_snapshot_survives_original_worker_destroy() {
 }
 
 #[test]
+fn deleting_one_promoted_snapshot_keeps_shared_keeper_routes_alive() {
+    let dir = tempfile::tempdir().unwrap();
+    let fleet = make_fleet(dir.path());
+    let vm = fleet.create_vm(&VmConfig::default()).expect("create_vm");
+    fleet.start(vm.id).expect("start");
+    let first = fleet.snapshot(vm.id).expect("first snapshot");
+    let second = fleet.snapshot(vm.id).expect("second snapshot");
+
+    fleet.destroy(vm.id).expect("destroy source VM");
+    fleet
+        .delete_snapshot(first)
+        .expect("delete first promoted snapshot");
+    let restored = fleet
+        .restore(second)
+        .expect("second promoted snapshot remains usable");
+
+    fleet.destroy(restored.id).expect("destroy restored VM");
+    fleet
+        .delete_snapshot(second)
+        .expect("delete second snapshot");
+    assert!(fleet.list_snapshots().unwrap().is_empty());
+}
+
+#[test]
 fn destroy_unknown_vm_returns_unknown_vm() {
     let dir = tempfile::tempdir().unwrap();
     let fleet = make_fleet(dir.path());
