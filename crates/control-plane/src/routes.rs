@@ -16,6 +16,7 @@
 //! | DELETE | `/v1/snapshots/:id`                 | `delete_snapshot` |
 //! | POST   | `/v1/snapshots/:id/restore`         | `restore`         |
 //! | GET    | `/healthz`                          | —                 |
+//! | GET    | `/readyz`                           | —                 |
 //!
 //! Hypervisor calls are synchronous and cheap for `vm-mock` so we call them
 //! directly from async handlers. Real backends (M1+) should wrap expensive
@@ -563,6 +564,7 @@ pub fn router() -> Router<AppState> {
     );
     Router::new()
         .route("/healthz", get(healthz))
+        .route("/readyz", get(readyz))
         .route("/openapi.json", get(openapi))
         // /metrics is on the outer router (no auth). Operators that don't
         // want it publicly reachable should bind to 127.0.0.1 or restrict
@@ -662,6 +664,32 @@ pub fn cors_layer_from(raw: &str) -> tower_http::cors::CorsLayer {
 
 async fn healthz() -> &'static str {
     "ok"
+}
+
+/// `GET /readyz` — readiness. Unauthenticated like `/healthz`. Returns
+/// 503 with the failing paths when a configured persistent directory
+/// stops being writable; 200 when none are configured (or all pass).
+async fn readyz(req: axum::extract::Request) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    let Some(readiness) = req.extensions().get::<crate::Readiness>().cloned() else {
+        return (StatusCode::OK, "ready\n").into_response();
+    };
+    match tokio::task::spawn_blocking(move || readiness.check()).await {
+        Ok(Ok(())) => (StatusCode::OK, "ready\n").into_response(),
+        Ok(Err(failures)) => {
+            let body = failures
+                .iter()
+                .map(|f| f.to_string())
+                .collect::<Vec<_>>()
+                .join("\n");
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                format!("not ready\n{body}\n"),
+            )
+                .into_response()
+        }
+        Err(_) => (StatusCode::SERVICE_UNAVAILABLE, "not ready\n").into_response(),
+    }
 }
 
 async fn openapi() -> Json<serde_json::Value> {

@@ -137,6 +137,25 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let addr =
         std::env::var("NANOVM_CONTROL_PLANE_ADDR").unwrap_or_else(|_| "127.0.0.1:8080".to_string());
 
+    // Every configured persistent directory must be writable before we
+    // open the audit log, stores or accept traffic; `/readyz` re-checks them at runtime.
+    let readiness = readiness_from_env()?;
+    if let Err(failures) = readiness.prepare() {
+        for f in &failures {
+            tracing::error!(dir = %f.dir.display(), reason = %f.reason, "persistent path not usable");
+        }
+        return Err(format!(
+            "{} configured persistent path(s) are not writable: {}",
+            failures.len(),
+            failures
+                .iter()
+                .map(|f| f.to_string())
+                .collect::<Vec<_>>()
+                .join("; ")
+        )
+        .into());
+    }
+
     let tokens = Arc::new(ApiTokens::from_env());
     if tokens.is_empty() {
         warn!(
@@ -161,6 +180,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let audit = AuditLog::from_env();
     if let Some(path) = audit.path() {
         info!(path = %path.display(), "audit log appender enabled");
+    } else if std::env::var("NANOVM_AUDIT_LOG").is_ok_and(|v| !v.trim().is_empty()) {
+        return Err("NANOVM_AUDIT_LOG is set but the audit file cannot be opened".into());
     }
     if !audit.is_disabled() && tokens.is_empty() {
         warn!(
@@ -355,6 +376,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let app = router()
         .layer(Extension(tokens))
         .layer(Extension(audit))
+        .layer(Extension(readiness))
         .with_state(state);
 
     let listener = TcpListener::bind(&addr).await?;
@@ -411,7 +433,8 @@ fn build_hypervisor() -> Result<BackendChoice, Box<dyn std::error::Error>> {
                 (std::sync::Arc::new(MockHypervisor::new()), "mock")
             }
             "fleet" => {
-                let cfg = fleet_config_from_env();
+                let cfg = fleet_config_from_env()?;
+                check_fleet_binaries(&cfg)?;
                 info!(
                     jailer = %cfg.jailer_binary.display(),
                     worker = %cfg.vmm_child_binary.display(),
@@ -447,52 +470,99 @@ fn build_hypervisor() -> Result<BackendChoice, Box<dyn std::error::Error>> {
     Ok((hv, label))
 }
 
+/// Collect the directories backing every state path the operator has
+/// configured through the environment.
+fn readiness_from_env() -> Result<control_plane::Readiness, Box<dyn std::error::Error>> {
+    use std::path::Path;
+    let env = |name: &str| std::env::var(name).ok().filter(|v| !v.trim().is_empty());
+    let mut r = control_plane::Readiness::new();
+    for name in [
+        "NANOVM_AUDIT_LOG",
+        "NANOVM_TOKEN_STORE_PATH",
+        control_plane::ENV_STATE_PATH,
+    ] {
+        if let Some(p) = env(name) {
+            r.require_parent_of(Path::new(&p));
+        }
+    }
+    if let Some(p) = env("NANOVM_OWNERSHIP_STORE") {
+        r.require_parent_of(Path::new(p.strip_prefix("sqlite://").unwrap_or(&p)));
+    }
+    if let Some(p) = env("NANOVM_SNAPSHOT_STORE") {
+        if let Some(dir) = p.strip_prefix("file://") {
+            r.require_dir(Path::new(dir));
+        }
+    }
+    if env("NANOVM_BACKEND").as_deref() == Some("fleet") {
+        let cfg = fleet_config_from_env()?;
+        r.require_dir(&cfg.socket_dir);
+        r.require_dir(&cfg.snapshot_root);
+    }
+    Ok(r)
+}
+
+/// Parse an optional numeric env var. Unset / empty → `None`; a value
+/// that does not parse is a startup error rather than being ignored, so
+/// a typo in a chart value cannot silently disable a resource cap.
+fn parse_env_num<T: std::str::FromStr>(name: &str) -> Result<Option<T>, String> {
+    match std::env::var(name) {
+        Ok(v) if !v.trim().is_empty() => v
+            .trim()
+            .parse::<T>()
+            .map(Some)
+            .map_err(|_| format!("{name}={v:?} is not a valid number")),
+        _ => Ok(None),
+    }
+}
+
 /// Translate `NANOVM_FLEET_*` env vars into a [`FleetConfig`].
-/// Missing values fall back to the [`FleetConfig::default`] shape.
-fn fleet_config_from_env() -> nanovm_fleet::FleetConfig {
+/// Missing values fall back to the [`FleetConfig::default`] shape;
+/// malformed numbers are errors.
+fn fleet_config_from_env() -> Result<nanovm_fleet::FleetConfig, String> {
     use std::path::PathBuf;
     let mut cfg = nanovm_fleet::FleetConfig::default();
-    if let Ok(p) = std::env::var("NANOVM_FLEET_JAILER_BINARY") {
-        if !p.is_empty() {
-            cfg.jailer_binary = PathBuf::from(p);
+    let path_env = |name: &str| std::env::var(name).ok().filter(|p| !p.is_empty());
+    if let Some(p) = path_env("NANOVM_FLEET_JAILER_BINARY") {
+        cfg.jailer_binary = PathBuf::from(p);
+    }
+    if let Some(p) = path_env("NANOVM_FLEET_VMM_CHILD_BINARY") {
+        cfg.vmm_child_binary = PathBuf::from(p);
+    }
+    if let Some(p) = path_env("NANOVM_FLEET_SOCKET_DIR") {
+        cfg.socket_dir = PathBuf::from(p);
+    }
+    if let Some(p) = path_env("NANOVM_FLEET_SNAPSHOT_ROOT") {
+        cfg.snapshot_root = PathBuf::from(p);
+    }
+    if let Some(n) = parse_env_num::<usize>("NANOVM_FLEET_WARM_POOL_SIZE")? {
+        cfg.warm_pool_size = n;
+    }
+    cfg.default_memory_limit_mib = parse_env_num::<u64>("NANOVM_FLEET_MEMORY_LIMIT_MIB")?;
+    cfg.default_cpu_quota_pct = parse_env_num::<u32>("NANOVM_FLEET_CPU_QUOTA_PCT")?;
+    if let Some(p) = path_env("NANOVM_FLEET_CGROUP_PARENT") {
+        cfg.cgroup_parent = Some(PathBuf::from(p));
+    }
+    Ok(cfg)
+}
+
+/// The fleet backend must not start half-configured: both helper
+/// binaries have to exist and be executable before we accept traffic.
+fn check_fleet_binaries(cfg: &nanovm_fleet::FleetConfig) -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt;
+    for (label, path) in [
+        ("NANOVM_FLEET_JAILER_BINARY", &cfg.jailer_binary),
+        ("NANOVM_FLEET_VMM_CHILD_BINARY", &cfg.vmm_child_binary),
+    ] {
+        let meta =
+            std::fs::metadata(path).map_err(|e| format!("{label}={}: {e}", path.display()))?;
+        if !meta.is_file() || meta.permissions().mode() & 0o111 == 0 {
+            return Err(format!(
+                "{label}={} is not an executable file",
+                path.display()
+            ));
         }
     }
-    if let Ok(p) = std::env::var("NANOVM_FLEET_VMM_CHILD_BINARY") {
-        if !p.is_empty() {
-            cfg.vmm_child_binary = PathBuf::from(p);
-        }
-    }
-    if let Ok(p) = std::env::var("NANOVM_FLEET_SOCKET_DIR") {
-        if !p.is_empty() {
-            cfg.socket_dir = PathBuf::from(p);
-        }
-    }
-    if let Ok(p) = std::env::var("NANOVM_FLEET_SNAPSHOT_ROOT") {
-        if !p.is_empty() {
-            cfg.snapshot_root = PathBuf::from(p);
-        }
-    }
-    if let Ok(n) = std::env::var("NANOVM_FLEET_WARM_POOL_SIZE") {
-        if let Ok(n) = n.parse::<usize>() {
-            cfg.warm_pool_size = n;
-        }
-    }
-    if let Ok(n) = std::env::var("NANOVM_FLEET_MEMORY_LIMIT_MIB") {
-        if let Ok(n) = n.parse::<u64>() {
-            cfg.default_memory_limit_mib = Some(n);
-        }
-    }
-    if let Ok(n) = std::env::var("NANOVM_FLEET_CPU_QUOTA_PCT") {
-        if let Ok(n) = n.parse::<u32>() {
-            cfg.default_cpu_quota_pct = Some(n);
-        }
-    }
-    if let Ok(p) = std::env::var("NANOVM_FLEET_CGROUP_PARENT") {
-        if !p.is_empty() {
-            cfg.cgroup_parent = Some(PathBuf::from(p));
-        }
-    }
-    cfg
+    Ok(())
 }
 
 /// Bootstrap tracing. Honours `RUST_LOG` for level filtering (default

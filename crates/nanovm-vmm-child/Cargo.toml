@@ -44,6 +44,9 @@ default = []
 # the vmm-ipc wire loop end-to-end).
 kvm = ["dep:vm-kvm", "vm-kvm/kvm"]
 virtio-net-smoltcp = ["kvm", "vm-kvm/virtio-net-smoltcp"]
+# Named production profile shipped by `Dockerfile.kvm`: real KVM worker
+# with the userspace network device. Opt-in (needs /dev/kvm at runtime).
+production = ["kvm", "virtio-net-smoltcp"]
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["io-util", "net", "process", "macros", "rt-multi-thread", "time"] }
