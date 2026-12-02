@@ -60,7 +60,7 @@ export default function Home() {
           className="mb-16 grid grid-cols-1 gap-8 md:grid-cols-3"
         >
           <h2 id="prototype-results" className="sr-only">
-            Spring Petclinic prototype results
+            Snapshot and fork prototype results
           </h2>
           <Metric
             label="Warm restore, p50"
@@ -73,9 +73,9 @@ export default function Home() {
             detail="50 tinyconfig guests, one prototype run"
           />
           <Metric
-            label="Measured memory"
+            label="Incremental RSS per fork"
             value="172 KiB"
-            detail="Per fork on a fresh host, prototype run"
+            detail="Tinyconfig guest, fresh host, prototype run"
           />
         </section>
 

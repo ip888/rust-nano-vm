@@ -8,6 +8,17 @@ export const metadata: Metadata = {
   alternates: {
     canonical: "https://nanovm.app/assessment",
   },
+  openGraph: {
+    title: "JVM Cold-Start Feasibility Assessment · nanovm",
+    description:
+      "A paid technical assessment for one representative JVM workload on Linux x86_64 with KVM.",
+    url: "https://nanovm.app/assessment",
+  },
+  twitter: {
+    title: "JVM Cold-Start Feasibility Assessment · nanovm",
+    description:
+      "A paid technical assessment for one representative JVM workload on Linux x86_64 with KVM.",
+  },
 };
 
 const prerequisites = [
