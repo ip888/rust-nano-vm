@@ -1,6 +1,8 @@
 import type { NextConfig } from "next";
 
 const nextConfig: NextConfig = {
+  agentRules: false,
+
   // `standalone` output lets us build a slim Docker image that copies
   // just `.next/standalone` + `.next/static` + `public/` (~60 MiB
   // total) instead of shipping the full `node_modules`. Required for

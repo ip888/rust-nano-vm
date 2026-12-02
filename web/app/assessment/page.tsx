@@ -1,5 +1,9 @@
 import type { Metadata } from "next";
 import Link from "next/link";
+import { AssessmentLeadForm } from "./AssessmentLeadForm";
+import { parseExternalUrl } from "@/app/lib/assessment-lead";
+
+export const dynamic = "force-dynamic";
 
 export const metadata: Metadata = {
   title: "JVM Cold-Start Feasibility Assessment",
@@ -64,6 +68,12 @@ const steps = [
 ];
 
 export default function AssessmentPage() {
+  const developmentFallback =
+    process.env.NODE_ENV === "development" &&
+    !parseExternalUrl(process.env.ASSESSMENT_WEBHOOK_URL, {
+      allowLocalhost: true,
+    });
+
   return (
     <>
       <a
@@ -200,20 +210,15 @@ export default function AssessmentPage() {
 
         <section className="rounded-lg border border-[var(--color-border)] bg-[var(--color-bg-elev)] p-7 md:p-8">
           <h2 className="mb-3 text-2xl font-semibold tracking-tight">
-            Start with an honest qualification call
+            Request a qualification review
           </h2>
           <p className="mb-6 max-w-2xl text-[var(--color-fg-dim)]">
-            Send your workload type, current cold-start baseline, target
-            environment, readiness signal, and one measurable success
-            criterion. Do not send secrets or production data in the initial
-            email.
+            Share a workload summary, target environment, readiness signal,
+            and one measurable success criterion. Provide only non-sensitive
+            qualification details; do not attach or paste application code,
+            artifacts, credentials, secrets, or production data.
           </p>
-          <a
-            href="mailto:support@nanovm.app?subject=JVM%20Cold-Start%20Feasibility%20Assessment"
-            className="inline-flex rounded-md bg-[var(--color-fg)] px-5 py-3 font-medium text-[var(--color-bg)] transition hover:bg-white focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-[var(--color-accent)]"
-          >
-            support@nanovm.app
-          </a>
+          <AssessmentLeadForm developmentFallback={developmentFallback} />
         </section>
 
         <footer className="mt-16 border-t border-[var(--color-border)] pt-8 text-sm text-[var(--color-fg-faint)]">

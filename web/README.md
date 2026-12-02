@@ -11,7 +11,17 @@ Requires Node 20+.
 cd web
 npm install
 npm run dev        # http://localhost:3000
+npm run lint
+npm test
+npm run typecheck
 ```
+
+Copy [`.env.example`](.env.example) to `.env.local` when testing webhook
+delivery. Webhook configuration is server-only; do not prefix secrets with
+`NEXT_PUBLIC_`. See
+[`docs/commercial-lead-automation.md`](../docs/commercial-lead-automation.md)
+for the payload, provider-neutral receiver workflow, and exact environment
+variables.
 
 ## Deployment
 
@@ -25,10 +35,16 @@ runs on every merge to `main` touching `web/**`.
 ```
 web/
 ├── app/
+│   ├── api/assessment/
+│   │   └── route.ts            validated, rate-limited webhook intake
 │   ├── components/
 │   │   └── GitHubStats.tsx    live repo stats (ISR, 60 s)
 │   ├── assessment/
+│   │   ├── AssessmentLeadForm.tsx
+│   │   ├── success/page.tsx
 │   │   └── page.tsx           paid assessment scope and process
+│   ├── lib/
+│   │   └── assessment-lead.ts validation, limits, delivery
 │   ├── globals.css            design tokens + Tailwind v4
 │   ├── layout.tsx             root layout + metadata
 │   └── page.tsx               landing page
