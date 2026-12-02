@@ -1,0 +1,99 @@
+workflow: nanovm-assessment-receiver
+version: 1
+trigger:
+  type: webhook
+  method: POST
+  authentication:
+    scheme: bearer
+    secret: receiver-credential-manager/ASSESSMENT_WEBHOOK_TOKEN
+  expected_event: assessment.lead
+
+steps:
+  - id: validate
+    action: validate-json
+    requirements:
+      allow_unknown_fields: false
+      required:
+        - requestId
+        - submittedAt
+        - lead.fullName
+        - lead.workEmail
+        - lead.company
+        - lead.workload
+        - lead.environment
+        - lead.readiness
+        - lead.successCriteria
+        - lead.optIn
+      constraints:
+        lead.optIn: true
+        lead.website: ""
+      reject:
+        - files
+        - archives
+        - source-code-fields
+
+  - id: upsert-crm-lead
+    action: crm.create-or-update
+    connection: owner-selected-crm-credential
+    idempotency_key: "{{ requestId }}"
+    record:
+      fullName: "{{ lead.fullName }}"
+      workEmail: "{{ lead.workEmail }}"
+      company: "{{ lead.company }}"
+      role: "{{ lead.role }}"
+      workload: "{{ lead.workload }}"
+      currentColdStart: "{{ lead.currentColdStart }}"
+      environment: "{{ lead.environment }}"
+      readiness: "{{ lead.readiness }}"
+      successCriteria: "{{ lead.successCriteria }}"
+      notes: "{{ lead.notes }}"
+      source: nanovm-assessment
+
+  - id: create-owner-task
+    action: crm.create-task
+    connection: owner-selected-crm-credential
+    record_id: "{{ steps.upsert-crm-lead.id }}"
+    title: "Qualify assessment request: {{ lead.company }}"
+    assignee: owner-queue
+    due: next-business-period
+
+  - id: durable-acknowledgement
+    action: webhook.respond
+    when:
+      - steps.upsert-crm-lead.status == succeeded
+      - steps.create-owner-task.status == succeeded
+    status: 202
+    body: '{"accepted":true}'
+
+  - id: acknowledge-email
+    action: email.send
+    connection: owner-selected-mail-credential
+    to: "{{ lead.workEmail }}"
+    subject: "JVM cold-start assessment request received"
+    template: assessment-acknowledgement
+    variables:
+      company: "{{ lead.company }}"
+      bookingUrl: receiver-environment/ASSESSMENT_BOOKING_URL
+
+  - id: owner-reminder
+    action: reminder.schedule
+    when: task-not-completed-before-owner-sla
+    destination: owner-selected-notification-channel
+    message: "Unreviewed assessment lead: {{ lead.company }}"
+
+  - id: failure-alert
+    action: alert.send
+    when-any-step-fails: true
+    destination: owner-selected-notification-channel
+    include:
+      - requestId
+      - failed-step-name
+    exclude:
+      - lead-body
+      - provider-response-body
+      - credentials
+
+retry:
+  strategy: exponential-backoff
+  maximum_attempts: 4
+  dead_letter_queue: enabled
