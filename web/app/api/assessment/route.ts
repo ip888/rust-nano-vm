@@ -1,9 +1,9 @@
-import { randomUUID } from "node:crypto";
 import { NextResponse } from "next/server";
 import {
-  assessmentLeadSchema,
+  assessmentSubmissionSchema,
   BodyTooLargeError,
   CoarseRateLimiter,
+  describeAssessmentErrors,
   deliverAssessmentLead,
   getClientIp,
   getWebhookTimeout,
@@ -75,12 +75,12 @@ export async function POST(request: Request) {
     return jsonError(400, "INVALID_JSON", "The request body is not valid JSON.");
   }
 
-  const parsed = assessmentLeadSchema.safeParse(rawBody);
+  const parsed = assessmentSubmissionSchema.safeParse(rawBody);
   if (!parsed.success) {
     return jsonError(
       422,
       "INVALID_ASSESSMENT",
-      "Review the required fields. Unknown fields, files, and source uploads are not accepted.",
+      `${describeAssessmentErrors(parsed.error)} Unknown fields, files, and source uploads are not accepted.`,
       {
         "ratelimit-limit": String(rate.limit),
         "ratelimit-remaining": String(rate.remaining),
@@ -111,7 +111,8 @@ export async function POST(request: Request) {
     );
   }
 
-  const result = await deliverAssessmentLead(parsed.data, randomUUID(), {
+  const { submissionId, ...lead } = parsed.data;
+  const result = await deliverAssessmentLead(lead, submissionId, {
     url: webhookUrl,
     token: process.env.ASSESSMENT_WEBHOOK_TOKEN,
     timeoutMs,

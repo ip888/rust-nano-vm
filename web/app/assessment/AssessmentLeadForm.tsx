@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, type FormEvent } from "react";
+import { useRef, useState, type FormEvent } from "react";
 import { useRouter } from "next/navigation";
 
 type Props = {
@@ -11,6 +11,7 @@ export function AssessmentLeadForm({ developmentFallback }: Props) {
   const router = useRouter();
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const submissionId = useRef<string | null>(null);
 
   if (developmentFallback) {
     return (
@@ -34,8 +35,10 @@ export function AssessmentLeadForm({ developmentFallback }: Props) {
     event.preventDefault();
     setSubmitting(true);
     setError(null);
+    submissionId.current ??= crypto.randomUUID();
     const form = new FormData(event.currentTarget);
     const payload = {
+      submissionId: submissionId.current,
       fullName: form.get("fullName"),
       workEmail: form.get("workEmail"),
       company: form.get("company"),

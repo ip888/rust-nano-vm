@@ -1,13 +1,15 @@
 import { describe, expect, it } from "vitest";
 import {
   assessmentLeadSchema,
+  assessmentSubmissionSchema,
+  BodyTooLargeError,
   CoarseRateLimiter,
   deliverAssessmentLead,
+  describeAssessmentErrors,
   getClientIp,
   getWebhookTimeout,
   parseExternalUrl,
   readJsonBody,
-  BodyTooLargeError,
 } from "./assessment-lead";
 
 const validLead = {
@@ -82,6 +84,14 @@ describe("request controls", () => {
     expect(limiter.check("203.0.113.2", 1_002).allowed).toBe(true);
   });
 
+  it("bounds the number of active IP buckets", () => {
+    const limiter = new CoarseRateLimiter(5, 1_000, 2, 60_000);
+    expect(limiter.check("203.0.113.1", 1).allowed).toBe(true);
+    expect(limiter.check("203.0.113.2", 2).allowed).toBe(true);
+    expect(limiter.check("203.0.113.3", 3).allowed).toBe(false);
+    expect(limiter.check("203.0.113.3", 60_003).allowed).toBe(true);
+  });
+
   it("requires HTTPS for external configuration", () => {
     expect(
       parseExternalUrl("https://hooks.example.test/lead", {
@@ -108,6 +118,37 @@ describe("request controls", () => {
   });
 });
 
+describe("submission handling", () => {
+  it("requires a client-stable UUID idempotency key", () => {
+    expect(
+      assessmentSubmissionSchema.safeParse({
+        ...validLead,
+        submissionId: "not-a-uuid",
+      }).success,
+    ).toBe(false);
+    expect(
+      assessmentSubmissionSchema.safeParse({
+        ...validLead,
+        submissionId: "eb42a3d7-f9d9-4bd8-a2f6-bd3e4e6d77e2",
+      }).success,
+    ).toBe(true);
+  });
+
+  it("describes which field failed validation", () => {
+    const result = assessmentSubmissionSchema.safeParse({
+      ...validLead,
+      submissionId: "eb42a3d7-f9d9-4bd8-a2f6-bd3e4e6d77e2",
+      readiness: "",
+    });
+    expect(result.success).toBe(false);
+    if (!result.success) {
+      expect(describeAssessmentErrors(result.error)).toContain(
+        "Readiness signal",
+      );
+    }
+  });
+});
+
 describe("webhook delivery", () => {
   it("returns success only for a 2xx receiver response", async () => {
     const success = await deliverAssessmentLead(
@@ -124,6 +165,25 @@ describe("webhook delivery", () => {
     );
     expect(success).toEqual({ ok: true });
     expect(rejected).toEqual({ ok: false, reason: "rejected" });
+  });
+
+  it("cancels an unused receiver response body", async () => {
+    let cancelled = false;
+    const response = new Response(
+      new ReadableStream({
+        cancel() {
+          cancelled = true;
+        },
+      }),
+      { status: 202 },
+    );
+    await deliverAssessmentLead(
+      assessmentLeadSchema.parse(validLead),
+      "request-body",
+      { url: new URL("https://hooks.example.test/lead"), timeoutMs: 100 },
+      async () => response,
+    );
+    expect(cancelled).toBe(true);
   });
 
   it("reports receiver timeouts without a success response", async () => {

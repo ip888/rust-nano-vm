@@ -13,8 +13,8 @@ export const assessmentLeadSchema = z
     role: z.string().trim().max(120).default(""),
     workload: z.enum(["spring-boot", "quarkus", "micronaut", "other-java"]),
     currentColdStart: z.string().trim().max(240).default(""),
-    environment: z.string().trim().min(10).max(500),
-    readiness: z.string().trim().min(5).max(500),
+    environment: z.string().trim().min(5).max(500),
+    readiness: z.string().trim().min(1).max(500),
     successCriteria: z.string().trim().min(10).max(1_000),
     notes: z.string().trim().max(2_000).default(""),
     optIn: z.literal(true),
@@ -22,9 +22,43 @@ export const assessmentLeadSchema = z
   })
   .strict();
 
+export const assessmentSubmissionSchema = assessmentLeadSchema.extend({
+  submissionId: z.uuid(),
+});
+
 export type AssessmentLead = z.infer<typeof assessmentLeadSchema>;
 
 export class BodyTooLargeError extends Error {}
+
+export function describeAssessmentErrors(error: z.ZodError): string {
+  const labels: Record<string, string> = {
+    fullName: "Full name",
+    workEmail: "Work email",
+    company: "Company",
+    role: "Role",
+    workload: "Java workload",
+    currentColdStart: "Current cold-start baseline",
+    environment: "Target environment",
+    readiness: "Readiness signal",
+    successCriteria: "Success criterion",
+    notes: "Additional notes",
+    optIn: "Contact consent",
+    website: "Spam check",
+    submissionId: "Submission identifier",
+  };
+
+  const details = error.issues.slice(0, 4).map((issue) => {
+    if (issue.code === "unrecognized_keys") {
+      return `Unknown field(s): ${issue.keys.join(", ")}`;
+    }
+    const field = issue.path.length
+      ? labels[String(issue.path[0])] ?? issue.path.join(".")
+      : "Form";
+    return `${field}: ${issue.message}`;
+  });
+
+  return `Review the form. ${details.join("; ")}.`;
+}
 
 export async function readJsonBody(
   request: Request,
@@ -67,25 +101,40 @@ type RateLimitEntry = { count: number; resetAt: number };
 
 export class CoarseRateLimiter {
   private readonly entries = new Map<string, RateLimitEntry>();
+  private lastCleanupAt = 0;
 
   constructor(
     private readonly limit = ASSESSMENT_RATE_LIMIT,
     private readonly windowMs = ASSESSMENT_RATE_WINDOW_MS,
+    private readonly maxEntries = 10_000,
+    private readonly cleanupIntervalMs = 60_000,
   ) {}
 
   check(key: string, now = Date.now()) {
+    if (now - this.lastCleanupAt >= this.cleanupIntervalMs) {
+      for (const [entryKey, value] of this.entries) {
+        if (value.resetAt <= now) this.entries.delete(entryKey);
+      }
+      this.lastCleanupAt = now;
+    }
+
     let entry = this.entries.get(key);
     if (!entry || now >= entry.resetAt) {
+      if (!entry && this.entries.size >= this.maxEntries) {
+        const resetAt = now + this.windowMs;
+        return {
+          allowed: false,
+          limit: this.limit,
+          remaining: 0,
+          resetAt,
+          retryAfter: Math.max(1, Math.ceil((resetAt - now) / 1_000)),
+        };
+      }
       entry = { count: 0, resetAt: now + this.windowMs };
       this.entries.set(key, entry);
     }
 
     entry.count += 1;
-    if (this.entries.size > 1_000) {
-      for (const [entryKey, value] of this.entries) {
-        if (value.resetAt <= now) this.entries.delete(entryKey);
-      }
-    }
 
     return {
       allowed: entry.count <= this.limit,
@@ -166,9 +215,8 @@ export async function deliverAssessmentLead(
       signal: controller.signal,
     });
 
-    return response.ok
-      ? { ok: true }
-      : { ok: false, reason: "rejected" };
+    await response.body?.cancel();
+    return response.ok ? { ok: true } : { ok: false, reason: "rejected" };
   } catch (error) {
     return {
       ok: false,
