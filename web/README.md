@@ -1,7 +1,7 @@
 # nanovm-web
 
 Public site for [rust-nano-vm](https://github.com/ip888/rust-nano-vm) —
-landing page today, interactive playground in weeks 3–4.
+product overview and the public JVM Cold-Start Feasibility Assessment.
 
 ## Local development
 
@@ -26,17 +26,19 @@ runs on every merge to `main` touching `web/**`.
 web/
 ├── app/
 │   ├── components/
-│   │   ├── GitHubStats.tsx    live repo stats (ISR, 60 s)
-│   │   └── PlaygroundTeaser.tsx  week-by-week rollout tracker
+│   │   └── GitHubStats.tsx    live repo stats (ISR, 60 s)
+│   ├── assessment/
+│   │   └── page.tsx           paid assessment scope and process
 │   ├── globals.css            design tokens + Tailwind v4
 │   ├── layout.tsx             root layout + metadata
 │   └── page.tsx               landing page
+├── public/
+│   └── jvm-cold-start-feasibility-assessment.txt
 ├── package.json
 ├── next.config.ts             output: "standalone" for Fly deploy
 ├── postcss.config.js          @tailwindcss/postcss
 └── tsconfig.json
 ```
 
-Deliberately minimal — every week ships one visible change so
-contributors can watch functionality land rather than get a big
-launch at the end.
+The site intentionally describes measured prototype results rather than
+universal compatibility, hosted SaaS, or production service guarantees.

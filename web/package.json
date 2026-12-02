@@ -8,7 +8,7 @@
     "build": "next build",
     "start": "next start -p ${PORT:-3000}",
     "typecheck": "tsc --noEmit",
-    "lint": "next lint --dir app"
+    "lint": "eslint app"
   },
   "dependencies": {
     "next": "^15.5.0",
