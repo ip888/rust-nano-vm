@@ -56,6 +56,19 @@
             "minimum": 1,
             "type": "integer"
           },
+          "net_backend": {
+            "enum": [
+              "mock",
+              "smoltcp"
+            ],
+            "type": "string"
+          },
+          "port_forwards": {
+            "items": {
+              "$ref": "#/components/schemas/PortForwardRequest"
+            },
+            "type": "array"
+          },
           "rootfs": {
             "type": "string"
           },
@@ -250,6 +263,285 @@
         ],
         "type": "object"
       },
+      "IssueKeyResponse": {
+        "properties": {
+          "created_at": {
+            "description": "RFC 3339 issue time",
+            "example": "2026-06-28T00:00:00.000Z",
+            "type": "string"
+          },
+          "id": {
+            "description": "Public identifier. Safe to log; used to revoke via DELETE /v1/keys/{id}.",
+            "example": "nvk_AAAAAAAAAAAAAAAAAAAAAA",
+            "type": "string"
+          },
+          "org": {
+            "type": "string"
+          },
+          "token": {
+            "description": "Bearer token. Shown ONCE on creation and never again — persist client-side.",
+            "example": "nv_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+            "type": "string"
+          }
+        },
+        "required": [
+          "token",
+          "id",
+          "org",
+          "created_at"
+        ],
+        "type": "object"
+      },
+      "KeyEntry": {
+        "properties": {
+          "created_at": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          },
+          "org": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "org",
+          "created_at"
+        ],
+        "type": "object"
+      },
+      "ListKeysResponse": {
+        "properties": {
+          "keys": {
+            "items": {
+              "$ref": "#/components/schemas/KeyEntry"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "keys"
+        ],
+        "type": "object"
+      },
+      "PortForwardRequest": {
+        "properties": {
+          "guest_port": {
+            "maximum": 65535,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "host_address": {
+            "default": "127.0.0.1",
+            "type": "string"
+          },
+          "host_port": {
+            "default": 0,
+            "maximum": 65535,
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "guest_port"
+        ],
+        "type": "object"
+      },
+      "SandboxAction_ExecutePython": {
+        "properties": {
+          "action": {
+            "enum": [
+              "execute_python"
+            ],
+            "type": "string"
+          },
+          "code": {
+            "description": "Program body passed to `python3 -c`.",
+            "type": "string"
+          },
+          "snapshot": {
+            "description": "Snapshot to fork from. Falls back to NANOVM_SANDBOX_SNAPSHOT_ID when omitted.",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "timeout_ms": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "action",
+          "code"
+        ],
+        "type": "object"
+      },
+      "SandboxAction_ExecuteShell": {
+        "properties": {
+          "action": {
+            "enum": [
+              "execute_shell"
+            ],
+            "type": "string"
+          },
+          "command": {
+            "description": "Shell command passed to `sh -c`.",
+            "type": "string"
+          },
+          "snapshot": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "timeout_ms": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "action",
+          "command"
+        ],
+        "type": "object"
+      },
+      "SandboxAction_ListFiles": {
+        "properties": {
+          "action": {
+            "enum": [
+              "list_files"
+            ],
+            "type": "string"
+          },
+          "path": {
+            "description": "Absolute path inside the guest.",
+            "type": "string"
+          },
+          "snapshot": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "action",
+          "path"
+        ],
+        "type": "object"
+      },
+      "SandboxAction_ReadFile": {
+        "properties": {
+          "action": {
+            "enum": [
+              "read_file"
+            ],
+            "type": "string"
+          },
+          "path": {
+            "description": "Absolute path inside the guest.",
+            "type": "string"
+          },
+          "snapshot": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "action",
+          "path"
+        ],
+        "type": "object"
+      },
+      "SandboxAction_WriteFile": {
+        "properties": {
+          "action": {
+            "enum": [
+              "write_file"
+            ],
+            "type": "string"
+          },
+          "content": {
+            "description": "File body (UTF-8).",
+            "type": "string"
+          },
+          "mode": {
+            "description": "POSIX permission bits (defaults to 0o644).",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "path": {
+            "description": "Absolute path inside the guest.",
+            "type": "string"
+          },
+          "snapshot": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "action",
+          "path",
+          "content"
+        ],
+        "type": "object"
+      },
+      "SandboxInvokeRequest": {
+        "description": "Tagged-union request body keyed by `action`. Each variant requires its own set of fields; the shared `snapshot` field is optional on every variant.",
+        "discriminator": {
+          "mapping": {
+            "execute_python": "#/components/schemas/SandboxAction_ExecutePython",
+            "execute_shell": "#/components/schemas/SandboxAction_ExecuteShell",
+            "list_files": "#/components/schemas/SandboxAction_ListFiles",
+            "read_file": "#/components/schemas/SandboxAction_ReadFile",
+            "write_file": "#/components/schemas/SandboxAction_WriteFile"
+          },
+          "propertyName": "action"
+        },
+        "oneOf": [
+          {
+            "$ref": "#/components/schemas/SandboxAction_ExecutePython"
+          },
+          {
+            "$ref": "#/components/schemas/SandboxAction_ExecuteShell"
+          },
+          {
+            "$ref": "#/components/schemas/SandboxAction_ReadFile"
+          },
+          {
+            "$ref": "#/components/schemas/SandboxAction_WriteFile"
+          },
+          {
+            "$ref": "#/components/schemas/SandboxAction_ListFiles"
+          }
+        ]
+      },
+      "SandboxResult": {
+        "properties": {
+          "cold_start": {
+            "description": "true iff the VM was cold-restored from the snapshot (false on a warm-pool hit).",
+            "type": "boolean"
+          },
+          "duration_ms": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "exit_code": {
+            "description": "POSIX-shell convention: signal-killed processes report 128 + signal. File ops report 0 on success.",
+            "type": "integer"
+          },
+          "stderr": {
+            "type": "string"
+          },
+          "stdout": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "stdout",
+          "stderr",
+          "exit_code",
+          "duration_ms",
+          "cold_start"
+        ],
+        "type": "object"
+      },
       "SnapshotDto": {
         "properties": {
           "dir": {
@@ -343,10 +635,35 @@
         ],
         "type": "object"
       },
+      "VmEndpoint": {
+        "properties": {
+          "guest_port": {
+            "type": "integer"
+          },
+          "host_address": {
+            "type": "string"
+          },
+          "host_port": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "guest_port",
+          "host_address",
+          "host_port"
+        ],
+        "type": "object"
+      },
       "VmHandleDto": {
         "properties": {
           "display": {
             "type": "string"
+          },
+          "endpoints": {
+            "items": {
+              "$ref": "#/components/schemas/VmEndpoint"
+            },
+            "type": "array"
           },
           "id": {
             "type": "integer"
@@ -358,7 +675,8 @@
         "required": [
           "id",
           "display",
-          "state"
+          "state",
+          "endpoints"
         ],
         "type": "object"
       },
@@ -449,7 +767,7 @@
   },
   "info": {
     "title": "rust-nano-vm control-plane API",
-    "version": "0.0.2"
+    "version": "0.0.3"
   },
   "openapi": "3.1.0",
   "paths": {
@@ -506,6 +824,98 @@
           }
         },
         "summary": "Structured health detail (backend, version, uptime)"
+      }
+    },
+    "/v1/keys": {
+      "get": {
+        "description": "Returns metadata for every runtime-issued token owned by the caller's org. Plaintext bearers are never returned; the response only carries the public `id` (used to revoke) and `created_at`. Env-loaded bootstrap tokens are not listed here.",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ListKeysResponse"
+                }
+              }
+            },
+            "description": "Keys belonging to the caller's org"
+          }
+        },
+        "summary": "List the caller org's runtime API keys"
+      },
+      "post": {
+        "description": "Mints a fresh bearer token bound to the caller's org. The plaintext `token` is returned ONCE on creation and never again — clients MUST persist it. The token authenticates immediately against the same control plane.",
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/IssueKeyResponse"
+                }
+              }
+            },
+            "description": "New bearer token plus public id"
+          }
+        },
+        "summary": "Issue a new runtime API key for the caller's org"
+      }
+    },
+    "/v1/keys/{id}": {
+      "delete": {
+        "description": "Revokes a runtime-issued token by its public id. Subsequent requests carrying the revoked token are rejected. Returns 404 if the id is unknown OR belongs to a different org (the API does not distinguish, to avoid leaking other orgs' id space).",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Key revoked"
+          },
+          "404": {
+            "description": "Key id not found or not owned by caller"
+          }
+        },
+        "summary": "Revoke a runtime API key"
+      }
+    },
+    "/v1/sandbox/invoke": {
+      "post": {
+        "description": "Single-endpoint action dispatch for tool-use agents. The server forks a fresh VM from the requested snapshot (or NANOVM_SANDBOX_SNAPSHOT_ID if `snapshot` is omitted), runs the action, destroys the VM, and returns a flat result envelope. `cold_start` is `false` when the VM was popped off the warm pool, `true` when it was cold-restored from the snapshot.",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SandboxInvokeRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SandboxResult"
+                }
+              }
+            },
+            "description": "Action result"
+          },
+          "400": {
+            "description": "Missing snapshot id (no body field and NANOVM_SANDBOX_SNAPSHOT_ID unset)"
+          },
+          "404": {
+            "description": "Snapshot not found"
+          }
+        },
+        "summary": "Ephemeral sandbox: fork from a snapshot, run an action, destroy"
       }
     },
     "/v1/snapshots": {
@@ -569,6 +979,9 @@
               }
             },
             "description": "Forked child VM plus per-fork latency and caller usage totals"
+          },
+          "402": {
+            "description": "Subscription is dunning-blocked (past_due / unpaid / canceled past the grace window). Body includes an `upgrade_endpoint` hint pointing at `/v1/billing/portal`."
           },
           "429": {
             "description": "Rate-limited by per-token fork quota"
@@ -736,6 +1149,39 @@
         "summary": "Execute a command in the guest"
       }
     },
+    "/v1/vms/{id}/exec/stream": {
+      "post": {
+        "description": "Identical request body to /v1/vms/{id}/exec. Response is text/event-stream with `stdout`/`stderr` events carrying base64-encoded byte chunks, terminated by a single `exit` event whose data is a JSON object with `exit_code`, `signal`, and `duration_ms`.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/VmIdPath"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ExecRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "text/event-stream": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Streaming exec output"
+          }
+        },
+        "summary": "Stream guest exec output via Server-Sent Events"
+      }
+    },
     "/v1/vms/{id}/files": {
       "get": {
         "parameters": [
@@ -794,6 +1240,43 @@
           }
         },
         "summary": "Write a file into the guest filesystem"
+      }
+    },
+    "/v1/vms/{id}/ports/{port}/{path}": {
+      "get": {
+        "description": "The path/query suffix after /ports/{port} is forwarded unchanged to the guest service. POST, PUT, PATCH, DELETE, HEAD, and OPTIONS use the same route.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/VmIdPath"
+          },
+          {
+            "in": "path",
+            "name": "port",
+            "required": true,
+            "schema": {
+              "maximum": 65535,
+              "minimum": 1,
+              "type": "integer"
+            }
+          },
+          {
+            "in": "path",
+            "name": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Guest HTTP response"
+          },
+          "404": {
+            "description": "Guest port is not forwarded"
+          }
+        },
+        "summary": "Proxy an HTTP request to a forwarded guest port"
       }
     },
     "/v1/vms/{id}/snapshot": {

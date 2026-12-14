@@ -168,12 +168,18 @@ crates/
 └── api-bench/          HTTP-side fork-latency benchmark
 ```
 
+The root [clients/java](clients/java) module is the Java 17 REST client with
+Maven and Gradle publication metadata.
+
 ## Development
 
 ```sh
 # Fast portable build — mock KVM backend, no /dev/kvm required.
 cargo build --workspace
 cargo test  --workspace
+
+# Stable Java client for the same public REST contract.
+(cd clients/java && mvn -B verify)
 
 # Repeatable restart, worker-crash, artifact-failure, leak, and concurrency gate.
 # Runs real-KVM fork/restore soak only when /dev/kvm is present.

@@ -1,0 +1,69 @@
+plugins {
+    id 'java-library'
+    id 'maven-publish'
+    id 'signing'
+}
+
+group = 'app.nanovm'
+version = '0.0.3'
+
+java {
+    toolchain {
+        languageVersion = JavaLanguageVersion.of(17)
+    }
+    withSourcesJar()
+    withJavadocJar()
+}
+
+repositories {
+    mavenCentral()
+}
+
+dependencies {
+    api 'com.fasterxml.jackson.core:jackson-databind:2.19.2'
+    testImplementation platform('org.junit:junit-bom:5.13.4')
+    testImplementation 'org.junit.jupiter:junit-jupiter'
+    testRuntimeOnly 'org.junit.platform:junit-platform-launcher'
+}
+
+test {
+    useJUnitPlatform()
+}
+
+publishing {
+    publications {
+        mavenJava(MavenPublication) {
+            from components.java
+            pom {
+                name = 'NanoVM Java SDK'
+                description = 'Java client for the NanoVM control-plane REST API.'
+                url = 'https://nanovm.app'
+                licenses {
+                    license {
+                        name = 'Apache License 2.0'
+                        url = 'https://www.apache.org/licenses/LICENSE-2.0'
+                    }
+                    license {
+                        name = 'MIT License'
+                        url = 'https://opensource.org/licenses/MIT'
+                    }
+                }
+                developers {
+                    developer {
+                        name = 'Rust NanoVM contributors'
+                    }
+                }
+                scm {
+                    connection = 'scm:git:https://github.com/ip888/rust-nano-vm.git'
+                    developerConnection = 'scm:git:ssh://git@github.com/ip888/rust-nano-vm.git'
+                    url = 'https://github.com/ip888/rust-nano-vm'
+                }
+            }
+        }
+    }
+}
+
+signing {
+    required { gradle.taskGraph.hasTask('publishMavenJavaPublicationToMavenRepository') }
+    sign publishing.publications.mavenJava
+}
