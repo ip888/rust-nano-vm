@@ -1,0 +1,64 @@
+plugins {
+    id 'java-library'
+    id 'maven-publish'
+}
+
+group = 'app.nanovm'
+version = '0.0.3'
+
+java {
+    toolchain {
+        languageVersion = JavaLanguageVersion.of(17)
+    }
+    withSourcesJar()
+}
+
+repositories {
+    mavenLocal()
+    mavenCentral()
+}
+
+dependencies {
+    api 'app.nanovm:nanovm-java:0.0.3'
+    api 'org.testcontainers:testcontainers:1.21.3'
+    testImplementation platform('org.junit:junit-bom:5.13.4')
+    testImplementation 'org.junit.jupiter:junit-jupiter'
+    testRuntimeOnly 'org.junit.platform:junit-platform-launcher'
+}
+
+test {
+    useJUnitPlatform()
+}
+
+publishing {
+    publications {
+        mavenJava(MavenPublication) {
+            from components.java
+            pom {
+                name = 'NanoVM Testcontainers Driver'
+                description = 'Testcontainers lifecycle integration backed by NanoVM snapshots and forks.'
+                url = 'https://nanovm.app'
+                licenses {
+                    license {
+                        name = 'Apache License 2.0'
+                        url = 'https://www.apache.org/licenses/LICENSE-2.0'
+                    }
+                    license {
+                        name = 'MIT License'
+                        url = 'https://opensource.org/licenses/MIT'
+                    }
+                }
+                developers {
+                    developer {
+                        name = 'Rust NanoVM contributors'
+                    }
+                }
+                scm {
+                    connection = 'scm:git:https://github.com/ip888/rust-nano-vm.git'
+                    developerConnection = 'scm:git:ssh://git@github.com/ip888/rust-nano-vm.git'
+                    url = 'https://github.com/ip888/rust-nano-vm'
+                }
+            }
+        }
+    }
+}
