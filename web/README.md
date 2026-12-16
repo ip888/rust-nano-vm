@@ -16,9 +16,11 @@ npm test
 npm run typecheck
 ```
 
-Copy [`.env.example`](.env.example) to `.env.local` when testing webhook
-delivery. Webhook configuration is server-only; do not prefix secrets with
-`NEXT_PUBLIC_`. See
+The assessment form works without configuration by opening a prefilled email
+to `support@nanovm.app`; sending that email completes submission. Copy
+[`.env.example`](.env.example) to `.env.local` only when testing optional
+webhook delivery. Webhook configuration is server-only; do not prefix secrets
+with `NEXT_PUBLIC_`. See
 [`docs/commercial-lead-automation.md`](../docs/commercial-lead-automation.md)
 for the payload, provider-neutral receiver workflow, and exact environment
 variables.
@@ -36,7 +38,7 @@ runs on every merge to `main` touching `web/**`.
 web/
 ├── app/
 │   ├── api/assessment/
-│   │   └── route.ts            validated, rate-limited webhook intake
+│   │   └── route.ts            optional webhook intake
 │   ├── components/
 │   │   └── GitHubStats.tsx    live repo stats (ISR, 60 s)
 │   ├── assessment/
