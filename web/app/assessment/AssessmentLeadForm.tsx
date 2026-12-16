@@ -2,11 +2,7 @@
 
 import { useRef, useState, type FormEvent } from "react";
 import { useRouter } from "next/navigation";
-import {
-  assessmentLeadSchema,
-  describeAssessmentErrors,
-} from "../lib/assessment-fields";
-import { buildAssessmentMailto } from "../lib/assessment-mailto";
+import { submitAssessmentForm } from "./submit-assessment";
 
 type Props = {
   webhookConfigured: boolean;
@@ -23,61 +19,32 @@ export function AssessmentLeadForm({ webhookConfigured }: Props) {
     event.preventDefault();
     setSubmitting(true);
     setError(null);
-    const form = new FormData(event.currentTarget);
-    const parsed = assessmentLeadSchema.safeParse({
-      fullName: form.get("fullName"),
-      workEmail: form.get("workEmail"),
-      company: form.get("company"),
-      role: form.get("role"),
-      workload: form.get("workload"),
-      currentColdStart: form.get("currentColdStart"),
-      environment: form.get("environment"),
-      readiness: form.get("readiness"),
-      successCriteria: form.get("successCriteria"),
-      notes: form.get("notes"),
-      optIn: form.get("optIn") === "on",
-      website: form.get("website"),
-    });
-
-    if (!parsed.success) {
-      setError(describeAssessmentErrors(parsed.error));
-      setSubmitting(false);
-      return;
+    if (webhookConfigured) {
+      submissionId.current ??= crypto.randomUUID();
     }
-
-    if (!webhookConfigured) {
-      setEmailOpened(true);
-      window.location.href = buildAssessmentMailto(parsed.data);
-      setSubmitting(false);
-      return;
-    }
-
-    submissionId.current ??= crypto.randomUUID();
 
     try {
-      const response = await fetch("/api/assessment", {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({
-          ...parsed.data,
-          submissionId: submissionId.current,
-        }),
-      });
-      if (!response.ok) {
-        const body = (await response.json().catch(() => null)) as
-          | { error?: { message?: string } }
-          | null;
-        throw new Error(
-          body?.error?.message ??
-            "The request was not accepted. Please try again or email support@nanovm.app.",
-        );
+      const result = await submitAssessmentForm(
+        new FormData(event.currentTarget),
+        {
+          webhookConfigured,
+          submissionId: submissionId.current ?? "",
+          openEmail: (href) => {
+            window.location.href = href;
+          },
+          navigate: (path) => router.push(path),
+        },
+      );
+      if (result.kind === "error") {
+        setError(result.message);
+      } else if (result.kind === "email") {
+        setEmailOpened(true);
       }
-      router.push("/assessment/success");
     } catch (submitError) {
       setError(
         submitError instanceof Error
           ? submitError.message
-          : "The request was not accepted. Please email support@nanovm.app.",
+          : "The request could not be prepared. Please email support@nanovm.app.",
       );
     } finally {
       setSubmitting(false);
