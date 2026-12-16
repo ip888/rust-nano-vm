@@ -2,43 +2,29 @@
 
 import { useRef, useState, type FormEvent } from "react";
 import { useRouter } from "next/navigation";
+import {
+  assessmentLeadSchema,
+  describeAssessmentErrors,
+} from "../lib/assessment-fields";
+import { buildAssessmentMailto } from "../lib/assessment-mailto";
 
 type Props = {
-  developmentFallback: boolean;
+  webhookConfigured: boolean;
 };
 
-export function AssessmentLeadForm({ developmentFallback }: Props) {
+export function AssessmentLeadForm({ webhookConfigured }: Props) {
   const router = useRouter();
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [emailOpened, setEmailOpened] = useState(false);
   const submissionId = useRef<string | null>(null);
-
-  if (developmentFallback) {
-    return (
-      <div className="rounded-lg border border-amber-900/60 bg-amber-950/20 p-6">
-        <p className="font-medium">Webhook intake is not configured in this development environment.</p>
-        <p className="mt-2 text-sm text-[var(--color-fg-dim)]">
-          Use the same assessment details in an email; no form submission will
-          be pretended to succeed.
-        </p>
-        <a
-          className="mt-5 inline-flex rounded-md bg-[var(--color-accent)] px-5 py-3 font-medium text-black"
-          href="mailto:support@nanovm.app?subject=JVM%20Cold-Start%20Feasibility%20Assessment"
-        >
-          Email assessment request
-        </a>
-      </div>
-    );
-  }
 
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     setSubmitting(true);
     setError(null);
-    submissionId.current ??= crypto.randomUUID();
     const form = new FormData(event.currentTarget);
-    const payload = {
-      submissionId: submissionId.current,
+    const parsed = assessmentLeadSchema.safeParse({
       fullName: form.get("fullName"),
       workEmail: form.get("workEmail"),
       company: form.get("company"),
@@ -51,13 +37,31 @@ export function AssessmentLeadForm({ developmentFallback }: Props) {
       notes: form.get("notes"),
       optIn: form.get("optIn") === "on",
       website: form.get("website"),
-    };
+    });
+
+    if (!parsed.success) {
+      setError(describeAssessmentErrors(parsed.error));
+      setSubmitting(false);
+      return;
+    }
+
+    if (!webhookConfigured) {
+      setEmailOpened(true);
+      window.location.href = buildAssessmentMailto(parsed.data);
+      setSubmitting(false);
+      return;
+    }
+
+    submissionId.current ??= crypto.randomUUID();
 
     try {
       const response = await fetch("/api/assessment", {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify(payload),
+        body: JSON.stringify({
+          ...parsed.data,
+          submissionId: submissionId.current,
+        }),
       });
       if (!response.ok) {
         const body = (await response.json().catch(() => null)) as
@@ -93,16 +97,36 @@ export function AssessmentLeadForm({ developmentFallback }: Props) {
         />
       </div>
       <div className="grid gap-5 md:grid-cols-2">
-        <Field label="Full name" name="fullName" autoComplete="name" required />
+        <Field
+          label="Full name"
+          name="fullName"
+          autoComplete="name"
+          minLength={2}
+          maxLength={100}
+          required
+        />
         <Field
           label="Work email"
           name="workEmail"
           type="email"
           autoComplete="email"
+          maxLength={254}
           required
         />
-        <Field label="Company" name="company" autoComplete="organization" required />
-        <Field label="Role" name="role" autoComplete="organization-title" />
+        <Field
+          label="Company"
+          name="company"
+          autoComplete="organization"
+          minLength={2}
+          maxLength={160}
+          required
+        />
+        <Field
+          label="Role"
+          name="role"
+          autoComplete="organization-title"
+          maxLength={120}
+        />
       </div>
       <label className="grid gap-2 text-sm font-medium">
         Java workload
@@ -128,6 +152,7 @@ export function AssessmentLeadForm({ developmentFallback }: Props) {
         label="Target environment"
         name="environment"
         hint="Linux distribution, architecture, Java/JVM version, KVM availability, and deployment platform."
+        minLength={5}
         maxLength={500}
         required
       />
@@ -135,6 +160,7 @@ export function AssessmentLeadForm({ developmentFallback }: Props) {
         label="Readiness signal"
         name="readiness"
         hint="Describe the existing health endpoint, log event, or probe used to measure readiness."
+        minLength={1}
         maxLength={500}
         required
       />
@@ -142,6 +168,7 @@ export function AssessmentLeadForm({ developmentFallback }: Props) {
         label="One measurable success criterion"
         name="successCriteria"
         hint="For example, p50 ready time under 1 second for an agreed representative scenario."
+        minLength={10}
         maxLength={1000}
         required
       />
@@ -172,16 +199,30 @@ export function AssessmentLeadForm({ developmentFallback }: Props) {
           {error}
         </p>
       )}
+      {!webhookConfigured && emailOpened && (
+        <p
+          role="status"
+          className="rounded-md border border-emerald-800 bg-emerald-950/40 p-4 text-sm text-emerald-200"
+        >
+          Your email client should open with a completed draft. Review it and
+          send the email to support@nanovm.app to complete your submission.
+        </p>
+      )}
       <button
         type="submit"
         disabled={submitting}
         className="w-fit rounded-md bg-[var(--color-accent)] px-5 py-3 font-medium text-black transition hover:bg-[#6aaaff] disabled:cursor-wait disabled:opacity-60"
       >
-        {submitting ? "Submitting…" : "Request assessment review"}
+        {submitting
+          ? "Preparing…"
+          : webhookConfigured
+            ? "Request assessment review"
+            : "Compose assessment email"}
       </button>
       <p className="text-xs leading-relaxed text-[var(--color-fg-faint)]">
-        This form does not upload code or application artifacts. A submission
-        is only confirmed after the configured receiver acknowledges delivery.
+        {webhookConfigured
+          ? "This form does not upload code or application artifacts. A submission is only confirmed after the configured receiver acknowledges delivery."
+          : "This form does not upload code or application artifacts. It opens a prefilled email in your default mail client; sending that email completes the submission."}
       </p>
     </form>
   );
@@ -198,6 +239,7 @@ function Field({
   type?: string;
   autoComplete?: string;
   placeholder?: string;
+  minLength?: number;
   maxLength?: number;
   required?: boolean;
 }) {
@@ -223,6 +265,7 @@ function TextArea({
   label: string;
   name: string;
   hint: string;
+  minLength?: number;
   maxLength: number;
   required?: boolean;
 }) {
