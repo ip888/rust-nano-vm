@@ -167,11 +167,8 @@ jobs:
           key: ${{ runner.os }}-cargo-deny-${{ hashFiles('**/Cargo.lock', 'deny.toml') }}
           restore-keys: |
             ${{ runner.os }}-cargo-deny-
-      - uses: EmbarkStudios/cargo-deny-action@v2
+      - uses: taiki-e/install-action@v2
         with:
-          # Runs all check types: advisories, licenses, bans, sources.
-          # Toolchain selection is left to the action's default (uses its
-          # bundled cargo-deny binary) so this job doesn't drift against
-          # `rust-toolchain.toml`.
-          command: check
-          log-level: warn
+          tool: cargo-deny@0.22.2
+      - name: cargo-deny
+        run: cargo deny --log-level warn check
