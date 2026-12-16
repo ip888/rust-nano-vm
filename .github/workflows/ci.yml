@@ -40,6 +40,15 @@ jobs:
         run: |
           gradle --no-daemon test publishToMavenLocal
           test -f "$HOME/.m2/repository/app/nanovm/nanovm-java/0.0.3/nanovm-java-0.0.3.module"
+      - name: Test Testcontainers driver with Maven
+        working-directory: clients/java-testcontainers
+        run: mvn -B install
+      - name: Test Testcontainers driver with Gradle
+        working-directory: clients/java-testcontainers
+        run: gradle --no-daemon test publishToMavenLocal
+      - name: Compile JUnit/Testcontainers example
+        working-directory: clients/java-testcontainers/examples/junit
+        run: mvn -B test-compile
 
   fmt:
     name: rustfmt

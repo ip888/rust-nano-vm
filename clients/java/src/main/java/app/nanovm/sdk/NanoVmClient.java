@@ -63,6 +63,10 @@ public final class NanoVmClient implements AutoCloseable {
         return builder(URI.create(baseUri));
     }
 
+    public URI baseUri() {
+        return baseUri;
+    }
+
     public static ObjectMapper defaultObjectMapper() {
         return new ObjectMapper()
                 .enable(DeserializationFeature.READ_UNKNOWN_ENUM_VALUES_USING_DEFAULT_VALUE)
@@ -283,6 +287,24 @@ public final class NanoVmClient implements AutoCloseable {
         return await(endpointRequestAsync(vmId, guestPort, method, pathAndQuery, body, headers));
     }
 
+    /**
+     * Makes an endpoint request without rejecting non-2xx responses.
+     *
+     * <p>This is intended for protocol probes that need to inspect error status bodies. It still
+     * throws for transport, timeout, and serialization failures.
+     */
+    public HttpResponse<byte[]> endpointRequestUnchecked(
+            long vmId,
+            int guestPort,
+            String method,
+            String pathAndQuery,
+            byte[] body,
+            Map<String, String> headers) {
+        return await(
+                endpointRequestUncheckedAsync(
+                        vmId, guestPort, method, pathAndQuery, body, headers));
+    }
+
     public CompletableFuture<HttpResponse<byte[]>> endpointRequestAsync(
             long vmId,
             int guestPort,
@@ -290,6 +312,29 @@ public final class NanoVmClient implements AutoCloseable {
             String pathAndQuery,
             byte[] body,
             Map<String, String> headers) {
+        return endpointRequestInternalAsync(
+                vmId, guestPort, method, pathAndQuery, body, headers, true);
+    }
+
+    public CompletableFuture<HttpResponse<byte[]>> endpointRequestUncheckedAsync(
+            long vmId,
+            int guestPort,
+            String method,
+            String pathAndQuery,
+            byte[] body,
+            Map<String, String> headers) {
+        return endpointRequestInternalAsync(
+                vmId, guestPort, method, pathAndQuery, body, headers, false);
+    }
+
+    private CompletableFuture<HttpResponse<byte[]>> endpointRequestInternalAsync(
+            long vmId,
+            int guestPort,
+            String method,
+            String pathAndQuery,
+            byte[] body,
+            Map<String, String> headers,
+            boolean validateStatus) {
         String suffix = Objects.requireNonNull(pathAndQuery, "pathAndQuery");
         if (!suffix.startsWith("/")) {
             suffix = "/" + suffix;
@@ -307,7 +352,7 @@ public final class NanoVmClient implements AutoCloseable {
                         builder.header(name, value);
                     });
         }
-        return sendAsync(builder.build());
+        return validateStatus ? sendAsync(builder.build()) : sendUncheckedAsync(builder.build());
     }
 
     private <T> CompletableFuture<T> jsonAsync(
@@ -356,6 +401,14 @@ public final class NanoVmClient implements AutoCloseable {
     }
 
     private CompletableFuture<HttpResponse<byte[]>> sendAsync(HttpRequest request) {
+        return send(request, true);
+    }
+
+    private CompletableFuture<HttpResponse<byte[]>> sendUncheckedAsync(HttpRequest request) {
+        return send(request, false);
+    }
+
+    private CompletableFuture<HttpResponse<byte[]>> send(HttpRequest request, boolean validate) {
         CompletableFuture<HttpResponse<byte[]>> transport =
                 httpClient.sendAsync(request, HttpResponse.BodyHandlers.ofByteArray());
         CompletableFuture<HttpResponse<byte[]>> response = new CompletableFuture<>();
@@ -365,7 +418,7 @@ public final class NanoVmClient implements AutoCloseable {
                         response.completeExceptionally(normalizeAsyncError(error));
                     } else {
                         try {
-                            response.complete(validateStatus(value));
+                            response.complete(validate ? validateStatus(value) : value);
                         } catch (RuntimeException validationError) {
                             response.completeExceptionally(validationError);
                         }
@@ -606,9 +659,21 @@ public final class NanoVmClient implements AutoCloseable {
             return client.endpointRequest(vmId, guestPort, method, pathAndQuery, body, headers);
         }
 
+        public HttpResponse<byte[]> requestUnchecked(
+                String method, String pathAndQuery, byte[] body, Map<String, String> headers) {
+            return client.endpointRequestUnchecked(
+                    vmId, guestPort, method, pathAndQuery, body, headers);
+        }
+
         public CompletableFuture<HttpResponse<byte[]>> requestAsync(
                 String method, String pathAndQuery, byte[] body, Map<String, String> headers) {
             return client.endpointRequestAsync(
+                    vmId, guestPort, method, pathAndQuery, body, headers);
+        }
+
+        public CompletableFuture<HttpResponse<byte[]>> requestUncheckedAsync(
+                String method, String pathAndQuery, byte[] body, Map<String, String> headers) {
+            return client.endpointRequestUncheckedAsync(
                     vmId, guestPort, method, pathAndQuery, body, headers);
         }
     }
