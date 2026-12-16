@@ -215,8 +215,9 @@ portable CI (no `/dev/kvm`, no root, no nested virt).
 3. **Testcontainers-Java driver** — DB-agnostic integration that lets an
    existing JUnit suite fork a pre-warmed container image instead of
    booting one cold.
-4. **Kubernetes operator** — `NanoVMSnapshot` + `NanoVMDeployment`
-   CRDs, warm pool, HPA fork.
+4. ✅ **Kubernetes operator** — `NanoVMSnapshot` + `NanoVMDeployment`
+   CRDs, warm-pool intent, HPA; see
+   [docs/kubernetes-operator.md](docs/kubernetes-operator.md).
 5. **JVM warm-snapshot recipes** — Spring Boot, Quarkus, Micronaut
    documented warmup procedures.
 6. **CRaC integration** — optional, for shops already using CRaC hooks.

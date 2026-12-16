@@ -1,0 +1,22 @@
+# Real KVM fleet backend. Requires /dev/kvm nodes, a delegated cgroup tree
+# and a writable volume (docs/production-runbook.md).
+apiVersion: nanovm.app/v1alpha1
+kind: NanoVMDeployment
+metadata:
+  name: nanovm-fleet
+spec:
+  image: ghcr.io/ip888/nanovm-control-plane-kvm:latest
+  tokensSecretRef:
+    name: nanovm-tokens
+  backend: fleet
+  fleet:
+    prerequisitesConfirmed: true
+    warmPoolSize: 2
+  snapshotRef: spring-petclinic
+  warmPool:
+    perSnapshot: 2
+  persistence:
+    enabled: true
+    size: 20Gi
+  nodeSelector:
+    kubernetes.io/arch: amd64

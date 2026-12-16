@@ -103,6 +103,11 @@ jobs:
         run: |
           cargo run -p control-plane --bin nanovm-openapi > /tmp/nanovm-openapi.json
           diff -u docs/openapi.json /tmp/nanovm-openapi.json
+      - name: Check generated operator CRDs
+        run: |
+          mkdir -p /tmp/nanovm-crds
+          cargo run -p nanovm-operator -- crds --out-dir /tmp/nanovm-crds
+          diff -ru deploy/operator/crds /tmp/nanovm-crds
       # The `kvm` feature is NOT exercised in CI — GitHub runners don't
       # expose /dev/kvm. M1+ will wire up a self-hosted KVM runner.
 

@@ -1,0 +1,17 @@
+# Stateless mock deployment scaled by an operator-managed HPA.
+apiVersion: nanovm.app/v1alpha1
+kind: NanoVMDeployment
+metadata:
+  name: nanovm-scaled
+spec:
+  image: ghcr.io/ip888/nanovm-control-plane-kvm:latest
+  tokensSecretRef:
+    name: nanovm-tokens
+  persistence:
+    enabled: false
+  resources:
+    requests: {cpu: 250m, memory: 256Mi}
+  autoscaling:
+    minReplicas: 2
+    maxReplicas: 6
+    targetCpuUtilizationPercentage: 70

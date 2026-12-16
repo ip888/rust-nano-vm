@@ -1,0 +1,37 @@
+[package]
+name = "nanovm-operator"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Kubernetes operator for rust-nano-vm: NanoVMSnapshot and NanoVMDeployment CRDs that reconcile the control-plane Deployment, Service, ConfigMap, PVC and HPA."
+keywords = ["kubernetes", "operator", "microvm", "rust-nano-vm"]
+categories = ["virtualization"]
+publish = false
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "nanovm-operator"
+path = "src/bin/nanovm-operator.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+futures = "0.3"
+k8s-openapi = { version = "0.27", default-features = false, features = ["v1_33", "schemars"] }
+kube = { version = "3", default-features = false, features = ["client", "runtime", "derive", "rustls-tls", "ring"] }
+schemars = "1"
+serde.workspace = true
+serde_json.workspace = true
+serde_yaml_ng = "0.10"
+sha2 = "0.10"
+thiserror.workspace = true
+tokio = { workspace = true, features = ["io-util", "time"] }
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[lints]
+workspace = true

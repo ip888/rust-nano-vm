@@ -1,0 +1,18 @@
+# Single-namespace install: bind the ClusterRole rules only inside one
+# namespace. Run the operator with `--watch-namespace <ns>`. The CRDs are
+# cluster-scoped objects and must still be applied by a cluster admin.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: nanovm-operator
+  namespace: tenant-a
+  labels:
+    app.kubernetes.io/name: nanovm-operator
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: nanovm-operator
+subjects:
+  - kind: ServiceAccount
+    name: nanovm-operator
+    namespace: nanovm-system
