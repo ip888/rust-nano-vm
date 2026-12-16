@@ -1,0 +1,56 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: nanovm-system
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: nanovm-operator
+  namespace: nanovm-system
+  labels:
+    app.kubernetes.io/name: nanovm-operator
+spec:
+  # One replica: there is no leader election. Recreate avoids two
+  # operators reconciling during a rollout.
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: nanovm-operator
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: nanovm-operator
+    spec:
+      serviceAccountName: nanovm-operator
+      securityContext:
+        runAsNonRoot: true
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: operator
+          image: ghcr.io/ip888/nanovm-operator:latest
+          args:
+            - --default-image=ghcr.io/ip888/nanovm-control-plane-kvm:latest
+          env:
+            - name: RUST_LOG
+              value: info
+          ports:
+            - name: health
+              containerPort: 8081
+          livenessProbe:
+            httpGet: {path: /healthz, port: health}
+            periodSeconds: 10
+          readinessProbe:
+            httpGet: {path: /healthz, port: health}
+            periodSeconds: 5
+          resources:
+            requests: {cpu: 50m, memory: 64Mi}
+            limits: {cpu: 500m, memory: 256Mi}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]

@@ -1,0 +1,58 @@
+# Cluster-wide install. For a single namespace use rbac-namespaced.yaml and
+# run the operator with --watch-namespace.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: nanovm-operator
+  namespace: nanovm-system
+  labels:
+    app.kubernetes.io/name: nanovm-operator
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: nanovm-operator
+  labels:
+    app.kubernetes.io/name: nanovm-operator
+rules:
+  - apiGroups: [nanovm.app]
+    resources: [nanovmdeployments, nanovmsnapshots]
+    verbs: [get, list, watch]
+  - apiGroups: [nanovm.app]
+    resources: [nanovmdeployments/status, nanovmsnapshots/status]
+    verbs: [get, patch, update]
+  # Needed for ownerReferences with blockOwnerDeletion on OpenShift.
+  - apiGroups: [nanovm.app]
+    resources: [nanovmdeployments/finalizers, nanovmsnapshots/finalizers]
+    verbs: [update]
+  - apiGroups: [apps]
+    resources: [deployments]
+    verbs: [get, list, watch, create, patch, delete]
+  - apiGroups: [""]
+    resources: [services, configmaps, persistentvolumeclaims]
+    verbs: [get, list, watch, create, patch, delete]
+  - apiGroups: [autoscaling]
+    resources: [horizontalpodautoscalers]
+    verbs: [get, list, watch, create, patch, delete]
+  # Read-only: the operator hashes the tokens Secret, it never writes it.
+  - apiGroups: [""]
+    resources: [secrets]
+    verbs: [get]
+  - apiGroups: [""]
+    resources: [pods]
+    verbs: [list]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: nanovm-operator
+  labels:
+    app.kubernetes.io/name: nanovm-operator
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: nanovm-operator
+subjects:
+  - kind: ServiceAccount
+    name: nanovm-operator
+    namespace: nanovm-system

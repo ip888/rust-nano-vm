@@ -31,6 +31,12 @@ yanked = "deny"
 # Override with `ignore` entries (tracking-issue required) if we
 # intentionally accept a specific advisory.
 ignore = [
+    # Kubernetes operator (kube-client 3.x). serde_yaml -> unsafe-libyaml is
+    # kube's own kubeconfig parser; we only add serde_yaml_ng for CRD output.
+    { id = "RUSTSEC-2024-0449", reason = "unsafe-libyaml unmaintained; transitive via kube-client's serde_yaml, no replacement upstream yet." },
+    # The advisory covers kube-client's `openssl-tls` connector only. The
+    # operator enables `rustls-tls` and openssl is not in the dependency tree.
+    { id = "RUSTSEC-2026-0600", reason = "Affects kube-client openssl-tls connector; nanovm-operator uses rustls-tls and has no openssl dependency." },
     # TODO: bump `rusqlite` 0.40 → 0.41 to pull in libsqlite3-sys 0.39
     # (SQLite 3.54+). Semver-breaking bump of a direct dep, out of scope
     # for the bench PR that added this ignore; track as its own hygiene
