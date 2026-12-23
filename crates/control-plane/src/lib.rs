@@ -67,7 +67,7 @@ mod time;
 pub mod warm_pool;
 
 pub use api::{openapi_spec, VmConfigDefaults};
-pub use audit::AuditLog;
+pub use audit::{verify_chain as verify_audit_chain, AuditLog, ChainVerifyOutcome};
 pub use auth::{ApiTokens, IssuedToken, OrgId, Role, RuntimeTokenInfo, TokenId};
 pub use fork_quota::ForkQuota;
 pub use metrics::Metrics;

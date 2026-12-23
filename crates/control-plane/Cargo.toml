@@ -55,7 +55,12 @@ reqwest = { workspace = true, features = ["stream"] }
 # are already in the dep tree via reqwest/rustls; declaring them
 # directly keeps the billing module's use explicit + testable.
 hmac = { version = "0.13", optional = true }
-sha2 = { version = "0.11", optional = true }
+# SHA-256 is used unconditionally by the audit-log hash chain (G14)
+# and conditionally by the billing feature's Stripe-webhook HMAC.
+# Declaring it as a hard dep keeps the hash-chain code path in the
+# default build; the crate is already pulled transitively via
+# reqwest/rustls so there is no new weight.
+sha2 = { version = "0.11" }
 # OS RNG for magic-link signup tokens. `getrandom` is transitively in
 # the tree via reqwest/rustls; declaring 0.2 explicitly keeps the API
 # stable across upstream churn (0.3+ renamed the entry point).
@@ -81,7 +86,7 @@ sqlite = ["dep:rusqlite"]
 # `sqlite` (Stripe customer_id needs to survive control-plane
 # restart). Wire STRIPE_SECRET_KEY, STRIPE_BILLING_PORTAL_RETURN_URL,
 # NANOVM_SIGNUP_TOKEN at deploy time.
-billing = ["reqwest/rustls-tls-webpki-roots", "dep:hmac", "dep:sha2", "dep:getrandom", "sqlite"]
+billing = ["reqwest/rustls-tls-webpki-roots", "dep:hmac", "dep:getrandom", "sqlite"]
 # Enterprise SIEM sink for the JSONL audit log. When set,
 # NANOVM_AUDIT_SINK_URL receives an HTTP POST per audit line (Datadog,
 # Splunk HEC, custom collector). Bounded background queue so a slow

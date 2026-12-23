@@ -590,9 +590,18 @@ block; "Low" is hygiene.
   one org can mint tokens as fast as they like. The audit log catches
   it; still, a per-org leaky bucket would be cheap defence in depth.
 - **G14 — The audit log is append-only to a local file but has no
-  hash-chain.** A local root can rewrite history. Streaming to the
-  configured HTTP sink (already supported) in parallel closes this
-  for the honest-sink-operator case.
+  hash-chain.**
+  _Status: **RESOLVED** by [PR #TBD](https://github.com/ip888/rust-nano-vm/pulls)._
+  Every record appended by `AuditLog::append` is now stamped with
+  `seq` (monotonic, resumed across restarts), `prev_hash`
+  (sha256 hex of the previous record), and `hash` (sha256 hex of
+  the current record with `seq` + `prev_hash` baked in). The
+  public helper [`control_plane::verify_audit_chain`] walks a log
+  file and returns the one-based line number of the first break —
+  rewriting, deleting, or reordering any past record is detected
+  by any later verifier.
+  Streaming to the SIEM sink remains the complementary off-host
+  defence for a compromised local-root case.
 - **G16 — RBAC floor is implicit.**
   _Status: **RESOLVED** by [PR #351](https://github.com/ip888/rust-nano-vm/pull/351) (merged 2026-12-23)._
   `require_role` is called on the

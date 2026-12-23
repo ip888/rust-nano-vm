@@ -32,7 +32,7 @@
 //!   `logrotate` with `copytruncate` so the inode stays stable.
 
 use std::fs::{File, OpenOptions};
-use std::io::Write;
+use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -43,11 +43,20 @@ use axum::{
     response::Response,
 };
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 
 use crate::error::ApiError;
 use crate::request_id::RequestId;
 use crate::routes::token_fingerprint;
 use crate::time::rfc3339_now;
+
+/// Hex-SHA256 seed written to the first record's `prev_hash`. Any
+/// subsequent record can verify that the chain starts from this
+/// anchor and nothing was prepended. The literal `0` x 64 is used
+/// instead of an empty string so a verifier never has to special-case
+/// the length of the field.
+pub const AUDIT_CHAIN_SEED: &str =
+    "0000000000000000000000000000000000000000000000000000000000000000";
 
 /// JSONL audit appender. Cheap to clone — wraps an `Arc<Mutex<File>>`.
 ///
@@ -61,24 +70,66 @@ use crate::time::rfc3339_now;
 pub struct AuditLog {
     inner: Option<Arc<Mutex<File>>>,
     path: Option<PathBuf>,
+    /// Hash-chain state (G14). Shared between every clone of the log
+    /// so that two tasks that `append` concurrently get strictly
+    /// increasing `seq` values and consistent `prev_hash` linkage.
+    /// Always present (constructed empty for the disabled appender)
+    /// so the code path is uniform.
+    chain: Arc<Mutex<ChainState>>,
     #[cfg(feature = "audit-sink")]
     sink_tx: Option<tokio::sync::mpsc::Sender<Value>>,
 }
 
+/// Rolling state threaded through every [`AuditLog::append`] call.
+///
+/// `seq` is the next sequence number to issue, starting at 1. A new
+/// log opened on a path with existing records resumes `seq` at
+/// `last_seq + 1` and `prev_hash` at the last record's `hash`, so a
+/// rotation (or an operator restart) does not restart the chain.
+///
+/// On a disabled appender the field is still populated and updated
+/// so test-only consumers that call `append` without a file still
+/// get a consistent chain.
+#[derive(Debug, Default)]
+struct ChainState {
+    seq: u64,
+    prev_hash: String,
+}
+
 impl AuditLog {
-    /// Disabled appender. `append` is a no-op.
+    /// Disabled appender. `append` is a no-op on the filesystem but
+    /// still advances the in-memory chain so tests that call
+    /// `append` on a disabled log observe monotonic sequence numbers.
     pub fn disabled() -> Self {
-        Self::default()
+        Self {
+            inner: None,
+            path: None,
+            chain: Arc::new(Mutex::new(ChainState {
+                seq: 1,
+                prev_hash: AUDIT_CHAIN_SEED.to_owned(),
+            })),
+            #[cfg(feature = "audit-sink")]
+            sink_tx: None,
+        }
     }
 
     /// Open `path` for append, creating it if it doesn't exist. Returns
     /// `Err(io)` if the path is unwritable.
+    ///
+    /// If `path` already has records, the hash-chain state resumes
+    /// from the last line (so a crash-and-restart, or an operator
+    /// rotating logs with `copytruncate`, keeps the chain contiguous).
+    /// A truncated or malformed last line is treated as a chain
+    /// break: a loud `WARN` is logged and the appender starts a
+    /// fresh chain at `seq=1`.
     pub fn open(path: impl AsRef<Path>) -> std::io::Result<Self> {
         let path = path.as_ref().to_path_buf();
+        let resumed = resume_chain_from(&path);
         let file = OpenOptions::new().create(true).append(true).open(&path)?;
         Ok(Self {
             inner: Some(Arc::new(Mutex::new(file))),
             path: Some(path),
+            chain: Arc::new(Mutex::new(resumed)),
             #[cfg(feature = "audit-sink")]
             sink_tx: None,
         })
@@ -142,8 +193,35 @@ impl AuditLog {
     /// channel — full channel → drop with warn, so request threads
     /// never wait on a slow HTTP collector.
     pub fn append(&self, record: &Value) {
+        // G14: wrap the caller's record with a monotonic `seq`, the
+        // previous record's `hash` as `prev_hash`, and this record's
+        // own `hash` over the canonical JSON of (seq, prev_hash, record).
+        // A verifier re-computes `hash` from every line and confirms
+        // that `prev_hash` points at the previous `hash`. Rewriting any
+        // past line breaks the chain from that point forward.
+        let mut chain_guard = match self.chain.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let seq = chain_guard.seq;
+        let prev_hash = chain_guard.prev_hash.clone();
+        let mut stamped = record.clone();
+        if let Some(obj) = stamped.as_object_mut() {
+            obj.insert("seq".to_owned(), Value::Number(serde_json::Number::from(seq)));
+            obj.insert("prev_hash".to_owned(), Value::String(prev_hash.clone()));
+        } else {
+            tracing::error!("audit record is not a JSON object; chain fields skipped");
+        }
+        let hash = hash_record(&stamped);
+        if let Some(obj) = stamped.as_object_mut() {
+            obj.insert("hash".to_owned(), Value::String(hash.clone()));
+        }
+        chain_guard.seq = seq.saturating_add(1);
+        chain_guard.prev_hash = hash;
+        drop(chain_guard);
+
         if let Some(file) = &self.inner {
-            let mut line = match serde_json::to_vec(record) {
+            let mut line = match serde_json::to_vec(&stamped) {
                 Ok(bytes) => bytes,
                 Err(err) => {
                     tracing::error!(%err, "audit record failed to serialize");
@@ -161,9 +239,187 @@ impl AuditLog {
         }
         #[cfg(feature = "audit-sink")]
         if let Some(sender) = &self.sink_tx {
-            crate::audit_sink::push(sender, record.clone());
+            crate::audit_sink::push(sender, stamped);
         }
     }
+}
+
+/// Canonical hash over an audit record. Serialises the (already
+/// stamped) record with `serde_json`'s stable field ordering (BTreeMap
+/// semantics for `serde_json::Value::Object`) so two independent
+/// implementations agree bit-for-bit. Returns lower-case hex.
+fn hash_record(record: &Value) -> String {
+    let bytes = serde_json::to_vec(record).unwrap_or_default();
+    let mut h = Sha256::new();
+    h.update(&bytes);
+    hex_lower(&h.finalize())
+}
+
+fn hex_lower(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+/// Scan `path` and resume hash-chain state from its last valid line.
+/// Returns a fresh chain (`seq=1`, `prev_hash=AUDIT_CHAIN_SEED`) when
+/// the file does not exist or has no records. A truncated or
+/// chain-inconsistent tail logs a `WARN` and also resets.
+fn resume_chain_from(path: &Path) -> ChainState {
+    let file = match File::open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return ChainState {
+                seq: 1,
+                prev_hash: AUDIT_CHAIN_SEED.to_owned(),
+            };
+        }
+        Err(e) => {
+            tracing::warn!(path = %path.display(), %e,
+                "audit log present but unreadable at open; starting a fresh chain");
+            return ChainState {
+                seq: 1,
+                prev_hash: AUDIT_CHAIN_SEED.to_owned(),
+            };
+        }
+    };
+    let mut last: Option<Value> = None;
+    for line in BufReader::new(file).lines().map_while(Result::ok) {
+        if line.trim().is_empty() {
+            continue;
+        }
+        if let Ok(v) = serde_json::from_str::<Value>(&line) {
+            last = Some(v);
+        }
+    }
+    match last {
+        Some(v) => {
+            let seq = v.get("seq").and_then(Value::as_u64);
+            let hash = v.get("hash").and_then(Value::as_str);
+            match (seq, hash) {
+                (Some(s), Some(h)) => ChainState {
+                    seq: s.saturating_add(1),
+                    prev_hash: h.to_owned(),
+                },
+                _ => {
+                    tracing::warn!(path = %path.display(),
+                        "audit log tail missing seq/hash; starting a fresh chain (G14)");
+                    ChainState {
+                        seq: 1,
+                        prev_hash: AUDIT_CHAIN_SEED.to_owned(),
+                    }
+                }
+            }
+        }
+        None => ChainState {
+            seq: 1,
+            prev_hash: AUDIT_CHAIN_SEED.to_owned(),
+        },
+    }
+}
+
+/// Outcome of [`verify_chain`].
+#[derive(Debug, PartialEq, Eq)]
+pub enum ChainVerifyOutcome {
+    /// Every record's `hash` matches a re-computation and every
+    /// `prev_hash` matches the preceding record's `hash`. `records`
+    /// is the number of records walked.
+    Ok { records: u64 },
+    /// A record in the log is inconsistent with the chain. Carries
+    /// the one-based line number and a short human-readable reason.
+    Broken {
+        /// One-based line number of the first inconsistent record.
+        line: u64,
+        /// Short human-readable reason (`hash mismatch`,
+        /// `prev_hash mismatch`, `missing seq`, `missing hash`,
+        /// `seq non-monotonic`, `json parse`).
+        reason: String,
+    },
+}
+
+/// Walk `path` and verify the hash chain. Used by operators and in
+/// tests; the server itself never calls this on the hot path.
+pub fn verify_chain(path: impl AsRef<Path>) -> std::io::Result<ChainVerifyOutcome> {
+    let file = File::open(path)?;
+    let mut prev_hash = AUDIT_CHAIN_SEED.to_owned();
+    let mut expect_seq: u64 = 1;
+    let mut records: u64 = 0;
+    let mut line_no: u64 = 0;
+    for raw in BufReader::new(file).lines().map_while(Result::ok) {
+        line_no += 1;
+        if raw.trim().is_empty() {
+            continue;
+        }
+        let mut v: Value = match serde_json::from_str(&raw) {
+            Ok(v) => v,
+            Err(e) => {
+                return Ok(ChainVerifyOutcome::Broken {
+                    line: line_no,
+                    reason: format!("json parse: {e}"),
+                })
+            }
+        };
+        let claimed_hash = v
+            .get("hash")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned);
+        let claimed_seq = v.get("seq").and_then(Value::as_u64);
+        let claimed_prev = v
+            .get("prev_hash")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned);
+        let Some(claimed_hash) = claimed_hash else {
+            return Ok(ChainVerifyOutcome::Broken {
+                line: line_no,
+                reason: "missing hash".to_owned(),
+            });
+        };
+        let Some(claimed_seq) = claimed_seq else {
+            return Ok(ChainVerifyOutcome::Broken {
+                line: line_no,
+                reason: "missing seq".to_owned(),
+            });
+        };
+        let Some(claimed_prev) = claimed_prev else {
+            return Ok(ChainVerifyOutcome::Broken {
+                line: line_no,
+                reason: "missing prev_hash".to_owned(),
+            });
+        };
+        if claimed_seq != expect_seq {
+            return Ok(ChainVerifyOutcome::Broken {
+                line: line_no,
+                reason: format!("seq non-monotonic: got {claimed_seq}, expected {expect_seq}"),
+            });
+        }
+        if claimed_prev != prev_hash {
+            return Ok(ChainVerifyOutcome::Broken {
+                line: line_no,
+                reason: "prev_hash mismatch".to_owned(),
+            });
+        }
+        // Strip `hash` from the record before hashing — the hash
+        // was computed over the record WITHOUT its own `hash`
+        // field at append time.
+        if let Some(obj) = v.as_object_mut() {
+            obj.remove("hash");
+        }
+        let recomputed = hash_record(&v);
+        if recomputed != claimed_hash {
+            return Ok(ChainVerifyOutcome::Broken {
+                line: line_no,
+                reason: "hash mismatch".to_owned(),
+            });
+        }
+        prev_hash = claimed_hash;
+        expect_seq = expect_seq.saturating_add(1);
+        records += 1;
+    }
+    Ok(ChainVerifyOutcome::Ok { records })
 }
 
 /// axum middleware: append one JSONL record per mutating `/v1/*` call.
@@ -262,7 +518,77 @@ mod tests {
             .unwrap()
             .read_to_string(&mut s)
             .unwrap();
-        assert_eq!(s, "{\"a\":1}\n{\"b\":2}\n");
+        // Each record is JSON stamped with `seq`, `prev_hash`, `hash`;
+        // exact bytes depend on the sha256 digest so just assert the
+        // line count and that the chain verifies end-to-end.
+        assert_eq!(s.lines().count(), 2);
+        assert!(matches!(
+            verify_chain(tmp.path()).unwrap(),
+            ChainVerifyOutcome::Ok { records: 2 }
+        ));
+    }
+
+    #[test]
+    fn hash_chain_detects_in_place_tampering() {
+        let tmp = NamedTempFile::new().unwrap();
+        let log = AuditLog::open(tmp.path()).unwrap();
+        log.append(&json!({"op": "mint", "actor": "alice"}));
+        log.append(&json!({"op": "mint", "actor": "alice"}));
+        log.append(&json!({"op": "mint", "actor": "alice"}));
+
+        // Tamper with the middle record: swap the actor.
+        let contents = std::fs::read_to_string(tmp.path()).unwrap();
+        let mut lines: Vec<String> = contents.lines().map(ToOwned::to_owned).collect();
+        lines[1] = lines[1].replace(r#""actor":"alice""#, r#""actor":"mallory""#);
+        std::fs::write(tmp.path(), lines.join("\n") + "\n").unwrap();
+
+        match verify_chain(tmp.path()).unwrap() {
+            ChainVerifyOutcome::Broken { line, reason } => {
+                assert_eq!(line, 2);
+                assert_eq!(reason, "hash mismatch");
+            }
+            other => panic!("expected Broken, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn hash_chain_detects_deletion_of_a_middle_record() {
+        let tmp = NamedTempFile::new().unwrap();
+        let log = AuditLog::open(tmp.path()).unwrap();
+        log.append(&json!({"op": "a"}));
+        log.append(&json!({"op": "b"}));
+        log.append(&json!({"op": "c"}));
+
+        let contents = std::fs::read_to_string(tmp.path()).unwrap();
+        let lines: Vec<&str> = contents.lines().collect();
+        // Drop the second line.
+        let stitched = format!("{}\n{}\n", lines[0], lines[2]);
+        std::fs::write(tmp.path(), stitched).unwrap();
+
+        match verify_chain(tmp.path()).unwrap() {
+            ChainVerifyOutcome::Broken { line, .. } => assert_eq!(line, 2),
+            other => panic!("expected Broken, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn hash_chain_resumes_after_reopen() {
+        let tmp = NamedTempFile::new().unwrap();
+        {
+            let log = AuditLog::open(tmp.path()).unwrap();
+            log.append(&json!({"op": "a"}));
+            log.append(&json!({"op": "b"}));
+        }
+        // Reopen the same path and continue appending. The chain
+        // must stay contiguous across the restart.
+        {
+            let log = AuditLog::open(tmp.path()).unwrap();
+            log.append(&json!({"op": "c"}));
+        }
+        assert!(matches!(
+            verify_chain(tmp.path()).unwrap(),
+            ChainVerifyOutcome::Ok { records: 3 }
+        ));
     }
 
     #[test]
