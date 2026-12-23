@@ -60,6 +60,15 @@ struct Args {
     #[arg(long)]
     cgroup_parent: Option<PathBuf>,
 
+    /// Absolute path to a per-VM rootfs. When set, the jailer
+    /// calls `chroot(2)` into this directory before `execve`. The
+    /// worker binary path (`--vmm-child-binary`) must exist at the
+    /// SAME absolute path inside this directory, because the
+    /// `execve` happens after the chroot. Needs `CAP_SYS_CHROOT`
+    /// at jailer-run time.
+    #[arg(long)]
+    chroot_dir: Option<PathBuf>,
+
     /// Drop to this UID before `execve()`. Omit to keep the
     /// jailer's own UID. Pair with a distinct UID per VM to close
     /// G2 from the threat model. When the jailer runs as root,
@@ -98,6 +107,11 @@ fn main() -> anyhow::Result<()> {
             args.vmm_child_binary
         );
     }
+    if let Some(dir) = &args.chroot_dir {
+        if !dir.is_absolute() {
+            anyhow::bail!("--chroot-dir must be an absolute path; got {:?}", dir);
+        }
+    }
     let cfg = JailerConfig {
         vm_id: args.vm_id,
         memory_limit_mib: args.memory_limit_mib,
@@ -105,6 +119,7 @@ fn main() -> anyhow::Result<()> {
         socket: args.socket,
         vmm_child_binary: args.vmm_child_binary,
         cgroup_parent: args.cgroup_parent,
+        chroot_dir: args.chroot_dir,
         run_as_uid: args.run_as_uid,
         run_as_gid: args.run_as_gid,
     };
