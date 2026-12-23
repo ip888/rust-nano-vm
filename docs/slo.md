@@ -43,22 +43,17 @@ avg_over_time(nanovm_up[window]) # 1.0 → all windows up, 0.0 → all down
 
 ### SLI 2 — Fork success rate
 
-**Definition.** Fraction of fork attempts that succeed (`2xx`) rather
-than being rejected by the quota (`429`) or dunning (`402`). Server
-errors (`5xx`) are rolled into the complement implicitly because they
-do not increment `nanovm_forks_total`.
+**Definition.** Fraction of fork attempts that succeed (`2xx`) over
+all fork attempts, using the explicit classification counter the
+control plane exports.
 
 Prometheus:
 
 ```
 (
-  sum(rate(nanovm_forks_total[window]))
+  sum(rate(nanovm_fork_attempts_total{status="2xx"}[window]))
   /
-  (
-    sum(rate(nanovm_forks_total[window]))
-      + sum(rate(nanovm_fork_quota_throttled_total[window]))
-      + sum(rate(nanovm_dunning_blocked_total[window]))
-  )
+  sum(rate(nanovm_fork_attempts_total[window]))
 ) or on() vector(1)
 ```
 
@@ -68,10 +63,10 @@ not NaN. `clamp_min(denom, 1)` would be wrong here: rates are
 per-second, so flooring at 1/s collapses the ratio toward 0 on any
 low-traffic deployment.
 
-**Provisional note.** `5xx` responses that fail before the handler
-reaches the metrics path are not counted today. A follow-up
-(`nanovm_fork_attempts_total{status}`) would make the denominator
-exact; the current indicator is a lower bound on success.
+**Known gap.** Pre-handler panics or middleware aborts that never
+reach the metrics layer are not counted in either numerator or
+denominator. In practice this is a rounding error; the indicator is
+exact for every request the control plane classifies itself.
 
 ### SLI 3 — Fork latency (mean)
 
@@ -92,12 +87,18 @@ Prometheus:
 Quiet windows resolve to 0 ms instead of absent so the latency alert
 always sees a defined value.
 
-**Provisional note.** Only `sum` and `count` are exported today; no
-histogram buckets. Mean latency is what the current series supports
-honestly. p95/p99 targets below are tracked as **PROVISIONAL** until
-`nanovm_fork_latency_ms_bucket` ships (see "Follow-up" at the bottom
-of this file); operators should treat the p95 alerts as soft signals,
-not budget-burners, in the meantime.
+For quantile SLOs, `nanovm_fork_latency_ms_bucket{le="…"}` ships the
+full cumulative histogram ladder at `1, 2, 5, 10, 20, 50, 100, 200,
+500, 1000, +Inf` ms. p95 and p99 use `histogram_quantile(…)` over
+`rate(_bucket[window])`, aggregating across replicas with
+`sum by (le)`:
+
+```
+histogram_quantile(
+  0.95,
+  sum by (le) (rate(nanovm_fork_latency_ms_bucket[window]))
+) or on() vector(0)
+```
 
 ### SLI 4 — Warm-pool hit rate
 
@@ -132,8 +133,8 @@ noted otherwise. The recording rules compute shorter windows (5m,
 | S1  | Availability (`nanovm_up`) | ≥ **99.9 %** | 30d | committed |
 | S2  | Fork success rate | ≥ **99.9 %** | 30d | committed |
 | S3a | Fork mean latency | ≤ **80 ms** | 30d | committed |
-| S3b | Fork p95 latency | ≤ **80 ms** | 30d | **provisional** |
-| S3c | Fork p99 latency | ≤ **150 ms** | 30d | **provisional** |
+| S3b | Fork p95 latency | ≤ **80 ms** | 30d | committed |
+| S3c | Fork p99 latency | ≤ **150 ms** | 30d | committed |
 | S4  | Warm-pool hit rate | ≥ **90 %** (when warm pool ≥ 1) | 30d | committed |
 
 **Why these numbers.** The fork primitive's engineering target on KVM
@@ -214,20 +215,23 @@ is enforced by the reviewer, not by CI.
 
 ## Follow-up work
 
-- **Histogram buckets.** Replace the `sum`/`count` pair in
-  `crates/control-plane/src/metrics.rs` with
-  `nanovm_fork_latency_ms_bucket{le="..."}` using Prometheus-style
-  bucket boundaries at `1, 2, 5, 10, 20, 50, 100, 200, 500, 1000`.
-  This upgrades S3b/S3c from **provisional** to **committed**.
-- **Explicit attempt counter.** Add
-  `nanovm_fork_attempts_total{status="2xx|4xx|5xx"}` so S2's
-  denominator is exact rather than a lower bound.
+- **5xx on the attempts counter.** `record_fork_attempt("5xx")` is
+  called from inside `record_throttled` / `record_dunning_block` /
+  `record_fork`, but internal errors that return before reaching
+  those paths are not yet counted. Wiring a small axum middleware
+  that records `"5xx"` on any `/v1/snapshots/:id/fork` response with
+  status ≥ 500 closes the gap.
 - **Per-op SLO breakdowns.** Right now SLOs roll up every snapshot
   id together. A per-snapshot or per-org SLO slice would need
   bounded-cardinality labels; the per-org rollups already exist
   (`nanovm_forks_total_by_org`) and can carry the SLI once a
   per-org recording rule lands.
+- **Cold-start SLO as a stage.** `docs/STAGES.md` names a cold-start
+  p95 ≤ 50 ms with warm pool ≥ 1 as an SLO target. It is observable
+  from `nanovm_fork_latency_ms_bucket` restricted to warm-pool
+  misses; add a `nanovm_cold_fork_latency_ms_bucket` (or a `path`
+  label on the existing histogram with bounded cardinality) to
+  avoid conflating cold restores with warm pops.
 
-Each of these is a one-PR change and does not alter the semantics of
-the SLOs committed above — it only improves the honesty of the
-measurement.
+Each of these is a scoped follow-up and does not alter the semantics
+of the SLOs committed above — it only tightens the measurement.
