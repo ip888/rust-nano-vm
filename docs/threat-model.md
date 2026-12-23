@@ -158,8 +158,11 @@ preserved on the `pre-java-pivot` branch.
   VMM loads a deny-list that kills the process on `execve`,
   `execveat`, `ptrace`, `mount`, `umount2`, `kexec_load`,
   `kexec_file_load`, `init_module`, `finit_module`, `delete_module`,
-  `reboot`, `setns`, `unshare`, `chroot`, and `pivot_root`. Match
-  action is `KillProcess` (SIGSYS → whole thread group reaped).
+  `reboot`, `setns`, `unshare`, `chroot`, `pivot_root`,
+  `process_vm_readv`, `process_vm_writev`, `bpf`, `add_key`,
+  `request_key`, `keyctl`, `perf_event_open`, `swapon`, `swapoff`,
+  `migrate_pages`, and `move_pages`. Match action is `KillProcess`
+  (SIGSYS → whole thread group reaped).
   (`crates/vm-kvm/src/seccomp.rs`.)
 - **No unsafe Rust in the jailer.** `#![forbid(unsafe_code)]` in
   `nanovm-jailer`; `exec()` uses the safe `CommandExt::exec` shim.
@@ -167,6 +170,14 @@ preserved on the `pre-java-pivot` branch.
 - **Explicit worker binary path.** The jailer does not search `$PATH`
   for `nanovm-vmm-child`; the operator supplies an absolute path at
   deploy time. (`crates/nanovm-jailer/src/lib.rs:68`.)
+- **Optional per-VM UID/GID drop.** `nanovm-jailer` accepts
+  `--run-as-uid` / `--run-as-gid` and performs `setgid` / `setuid`
+  (via `CommandExt`) just before `execve`. When the jailer runs as
+  root, Rust's stdlib also clears supplementary groups via
+  `setgroups(0, NULL)`. Operators opting into per-VM UIDs must pass
+  the kvm group via `--run-as-gid` so the worker can still open
+  `/dev/kvm` on a typical `root:kvm 660` device.
+  (`crates/nanovm-jailer/src/lib.rs`, `exec_into_worker`.)
 
 ### 4.4 virtio device boundary (B4)
 
@@ -271,6 +282,22 @@ audit specifically rather than describe at marketing level.
 | 13 | `unshare` | Create a new namespace to escape from. |
 | 14 | `chroot` | Pivot the rootfs view. |
 | 15 | `pivot_root` | Same, stronger form. |
+| 16 | `process_vm_readv` | Reach into another process's memory. |
+| 17 | `process_vm_writev` | Write another process's memory. |
+| 18 | `bpf` | Install an eBPF program into the host kernel. |
+| 19 | `add_key` | Add a key to the kernel keyring. |
+| 20 | `request_key` | Request a key from the kernel keyring. |
+| 21 | `keyctl` | Manipulate kernel keyring entries. |
+| 22 | `perf_event_open` | Sampling-based introspection / side channels. |
+| 23 | `swapon` | Enable a swap area. |
+| 24 | `swapoff` | Disable a swap area. |
+| 25 | `migrate_pages` | Force NUMA page migration. |
+| 26 | `move_pages` | Move pages across NUMA nodes. |
+
+Entries 16–26 were added as defence-in-depth in PR #350. They do
+not close G1 — that still needs argument-level filtering of the
+syscalls listed in §5.3 — but they narrow what a VMM-resident
+attacker can do with the surface the filter already covers.
 
 ### 5.3 What the filter does NOT cover (by design or as a gap)
 
@@ -282,7 +309,9 @@ audit specifically rather than describe at marketing level.
   `CLONE_NEWNS` / `CLONE_NEWUSER` is a reasonable future step. _See G1._
 - `openat` is allowed. A guest-escape primitive can therefore read any
   file the VMM's UID can read — including snapshot images of sibling
-  tenants on the same host. _See G2._
+  tenants on the same host, unless the jailer was launched with
+  `--run-as-uid=<per-VM UID>`. _See G1 (landlock) and G2 (per-VM
+  UID)._
 - `socket` / `bind` / `connect` are allowed. The VMM needs them for
   vsock and for the smoltcp proxy; argument filtering is possible in
   principle but not yet implemented.
@@ -378,28 +407,61 @@ block; "Low" is hygiene.
 ### High
 
 - **G1 — Seccomp filter does not argument-filter `ioctl`, `clone`,
-  `openat`, `socket`.** A guest escape that produces a VMM-resident
-  arbitrary-code primitive is contained by the deny-list only for the
-  specific pivot syscalls above. A sophisticated adversary with
-  arbitrary-code inside the VMM can still open files the VMM UID can
-  read (including sibling snapshot images) and open sockets. Mitigation
-  plan: narrow `ioctl` to the KVM set, filter `clone(CLONE_NEWNS|…)`,
-  and restrict `openat` to a per-VM working directory via a landlock
-  ruleset installed alongside the seccomp filter.
+  `openat`, `socket`.** _Partial — argument filtering still open._
+  A guest escape that produces a VMM-resident arbitrary-code
+  primitive is contained by the deny-list only for the specific
+  pivot syscalls above. A sophisticated adversary with
+  arbitrary-code inside the VMM can still open files the VMM UID
+  can read (including sibling snapshot images) and open sockets.
+  Mitigation plan: narrow `ioctl` to the KVM set, filter
+  `clone(CLONE_NEWNS|…)`, and restrict `openat` to a per-VM
+  working directory via a landlock ruleset installed alongside the
+  seccomp filter.
+
+  _Status as of PR #350:_ the deny-list was extended as
+  defence-in-depth to also refuse `bpf`, `add_key`, `request_key`,
+  `keyctl`, `perf_event_open`, `process_vm_readv`,
+  `process_vm_writev`, `swapon`, `swapoff`, `migrate_pages` and
+  `move_pages`. `userfaultfd` is deliberately kept allowed (the
+  snapshot CoW pager uses it) and a regression test guards that.
+  The argument-level filtering that actually closes G1 still
+  needs a real-KVM host to validate the `ioctl` allow-set before
+  it ships.
 - **G2 — The VMM UID is the operator's service UID, not a per-VM
-  UID.** The jailer does not drop privilege to a per-VM UID or chroot
-  the worker, so every VMM on the host shares one Unix identity.
-  Compromise of one VMM's user-space lets the attacker read every
-  other VMM's snapshot files and sockets. Mitigation plan: run each
-  `nanovm-vmm-child` under a dynamic UID (DynamicUser= under systemd,
-  or a user-namespace shim in the jailer) and `chroot` or
-  `pivot_root` into a per-VM rootfs. The seccomp filter currently
-  blocks `chroot`/`pivot_root` for the VMM, so the jailer will have
-  to do this before the filter is installed.
-- **G3 — Seccomp is off by default.** Every operator must remember
-  to set `NANOVM_SECCOMP=1`. Mitigation plan: flip the default to
-  `on` in the next minor release; keep an explicit
-  `NANOVM_SECCOMP=0` escape hatch for the KVM feature test matrix.
+  UID.** _Partial — per-VM UID lands with #350, rootfs isolation
+  still open._ The jailer does not drop privilege to a per-VM UID
+  or chroot the worker, so every VMM on the host shares one Unix
+  identity. Compromise of one VMM's user-space lets the attacker
+  read every other VMM's snapshot files and sockets. Mitigation
+  plan: run each `nanovm-vmm-child` under a dynamic UID
+  (DynamicUser= under systemd, or a user-namespace shim in the
+  jailer) and `chroot` or `pivot_root` into a per-VM rootfs. The
+  seccomp filter currently blocks `chroot`/`pivot_root` for the
+  VMM, so the jailer will have to do this before the filter is
+  installed.
+
+  _Status as of PR #350:_ `nanovm-jailer` now accepts
+  `--run-as-uid` / `--run-as-gid` and drops to those before
+  `execve`. When the jailer runs as root, Rust's stdlib also
+  calls `setgroups(0, NULL)` so the worker loses the operator's
+  supplementary groups (`library/std/src/sys/pal/unix/process/
+  process_unix.rs` in 1.100.1). A known consequence is that the
+  worker also loses membership in the `kvm` group — operators
+  must pass the kvm group via `--run-as-gid` on a typical
+  `root:kvm 660 /dev/kvm`. `chroot` / `pivot_root` into a per-VM
+  rootfs still needs design (where the rootfs lives, how it is
+  built, how it interacts with the snapshot restore path).
+- **G3 — Seccomp is off by default.** _Still open — pending
+  real-KVM validation._ Every operator must remember to set
+  `NANOVM_SECCOMP=1`. Mitigation plan: flip the default to `on`
+  in the next minor release; keep an explicit `NANOVM_SECCOMP=0`
+  escape hatch for the KVM feature test matrix.
+
+  _Status as of PR #350:_ not flipped. The expanded deny-list
+  has not been exercised against a real KVM boot + restore +
+  fork, and landing the default-flip without that run risks a
+  wrong-filter kill in production. The flip will come in a
+  follow-up PR once the self-hosted KVM runner is in place.
 - **G4 — No post-fork entropy injection and no post-fork
   secret-rotation hook.** Covered in §6. Mitigation plan: on restore,
   write 32 bytes from host `/dev/urandom` into the guest via an
@@ -502,3 +564,8 @@ block; "Low" is hygiene.
 
 - 2026-12-23: initial draft; covers the tree at `cab9c06`. Gaps G1–G14
   listed for Ihor to plan Stage 9B follow-up fixes.
+- 2026-12-23: PR #350 lands the first slice of G1 (defence-in-depth
+  deny-list additions) and G2 (per-VM UID/GID in the jailer). G1's
+  argument-level filtering, G2's rootfs isolation, and G3's
+  default-on flip are still open and need a real-KVM host to
+  validate.
