@@ -581,11 +581,16 @@ block; "Low" is hygiene.
 - **G11 — `vmm-ipc` UDS has no peer-UID check.** Trust comes from
   filesystem permissions. Adding `SO_PEERCRED` verification is cheap.
 - **G12 — Control-plane error bodies leak the resource kind on
-  cross-org access.** The handler returns 404 with the standard JSON
-  body `{"error":"vm not found"}` / `{"error":"snapshot not found"}`,
-  revealing whether the caller targeted the right route. A generic
-  "not found" body across every resource would close the oracle; worth
-  doing when we rework error shapes.
+  cross-org access.**
+  _Status: **RESOLVED** by [PR #TBD](https://github.com/ip888/rust-nano-vm/pulls)._
+  Every 404 on the public API now renders the single wire shape
+  `{"error":{"code":"not_found","message":"resource not found"}}`
+  regardless of the underlying cause (unknown VM, unknown snapshot,
+  missing from the durable store, unknown API key id). Specific
+  reasons remain in server logs (`detail_code`, `detail_message` at
+  the `debug` level) so operators can still tell them apart. A new
+  regression test asserts the 404 bodies are byte-identical across
+  the VM and snapshot routes.
 - **G13 — No rate limiting on `POST /v1/keys`.** An `Admin` role for
   one org can mint tokens as fast as they like. The audit log catches
   it; still, a per-org leaky bucket would be cheap defence in depth.

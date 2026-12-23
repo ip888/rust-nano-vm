@@ -5,11 +5,29 @@
 //! renders with the same JSON shape:
 //!
 //! ```json
-//! { "error": { "code": "unknown_vm", "message": "unknown vm id: vm-..." } }
+//! { "error": { "code": "bad_request", "message": "..." } }
 //! ```
 //!
 //! `code` is stable and safe to match on; `message` is a human-readable
 //! detail that may change between releases.
+//!
+//! # G12 — generic 404 body
+//!
+//! Every 404 response on the public API renders a single wire shape
+//! regardless of the underlying cause (unknown VM, unknown snapshot,
+//! snapshot missing from the durable store, API key id unknown,
+//! cross-org lookup against a resource owned by another tenant):
+//!
+//! ```json
+//! { "error": { "code": "not_found", "message": "resource not found" } }
+//! ```
+//!
+//! The specific internal reason (e.g. `unknown_vm`, `unknown_snapshot`,
+//! `snapshot_not_in_store`) is logged at the call site so operators can
+//! still tell these apart in server logs. The wire never distinguishes
+//! them, so a caller fishing for ids on routes they don't own cannot
+//! use the 404 body as an existence oracle. Closes G12 from
+//! `docs/threat-model.md`.
 
 use axum::{
     extract::rejection::{JsonRejection, PathRejection},
@@ -206,20 +224,25 @@ impl IntoResponse for ApiError {
         }
         let (status, code, message) = match self {
             ApiError::Vm(e) => {
-                let msg = e.to_string();
-                let (status, code) = match e {
-                    VmError::UnknownVm(_) => (StatusCode::NOT_FOUND, "unknown_vm"),
-                    VmError::UnknownSnapshot(_) => (StatusCode::NOT_FOUND, "unknown_snapshot"),
-                    VmError::InvalidTransition { .. } => {
-                        (StatusCode::CONFLICT, "invalid_transition")
+                let detail = e.to_string();
+                match e {
+                    // G12: collapse every 404-shaped reason to the
+                    // generic wire envelope so a caller cannot use
+                    // the response body as an existence oracle.
+                    // Keep the specific detail in logs only.
+                    VmError::UnknownVm(_) | VmError::UnknownSnapshot(_) => {
+                        tracing::debug!(reason = %detail, "rendering 404 as generic not_found (G12)");
+                        (StatusCode::NOT_FOUND, "not_found", "resource not found".to_owned())
                     }
-                    VmError::Unsupported(_) => (StatusCode::NOT_IMPLEMENTED, "unsupported"),
-                    VmError::Backend(_) => (StatusCode::INTERNAL_SERVER_ERROR, "backend"),
+                    VmError::InvalidTransition { .. } => {
+                        (StatusCode::CONFLICT, "invalid_transition", detail)
+                    }
+                    VmError::Unsupported(_) => (StatusCode::NOT_IMPLEMENTED, "unsupported", detail),
+                    VmError::Backend(_) => (StatusCode::INTERNAL_SERVER_ERROR, "backend", detail),
                     // `VmError` is #[non_exhaustive]; any future variant falls
                     // back to 500 until we add a dedicated mapping.
-                    _ => (StatusCode::INTERNAL_SERVER_ERROR, "internal"),
-                };
-                (status, code, msg)
+                    _ => (StatusCode::INTERNAL_SERVER_ERROR, "internal", detail),
+                }
             }
             ApiError::BadJson(rej) => (rej.status(), "bad_request", rej.body_text()),
             ApiError::BadPath(rej) => (rej.status(), "bad_request", rej.body_text()),
@@ -229,7 +252,21 @@ impl IntoResponse for ApiError {
             ApiError::InternalDyn(msg) => (StatusCode::INTERNAL_SERVER_ERROR, "internal", msg),
             ApiError::Bad(msg) => (StatusCode::BAD_REQUEST, "bad_request", msg),
             ApiError::Unsupported { code, message } => (StatusCode::NOT_IMPLEMENTED, code, message),
-            ApiError::NotFound { code, message } => (StatusCode::NOT_FOUND, code, message),
+            // G12: every 404 renders the same body across resources.
+            // The `code` the caller supplied at the error site is
+            // preserved as a `detail_reason` log field only.
+            ApiError::NotFound { code, message } => {
+                tracing::debug!(
+                    detail_code = code,
+                    detail_message = %message,
+                    "rendering 404 as generic not_found (G12)"
+                );
+                (
+                    StatusCode::NOT_FOUND,
+                    "not_found",
+                    "resource not found".to_owned(),
+                )
+            }
             ApiError::Conflict { code, message } => (StatusCode::CONFLICT, code, message),
             ApiError::TooManyRequests { .. } => {
                 unreachable!("TooManyRequests handled above with Retry-After header")

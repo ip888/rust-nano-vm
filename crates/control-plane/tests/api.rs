@@ -220,15 +220,18 @@ async fn destroy_then_get_is_not_found() {
 
     let (status, body) = send(app.clone(), Method::GET, &format!("/v1/vms/{id}"), None).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
-    assert_eq!(body["error"]["code"], "unknown_vm");
+    assert_eq!(body["error"]["code"], "not_found");
 }
 
 #[tokio::test]
 async fn get_unknown_vm_returns_structured_error() {
     let (status, body) = send(app(), Method::GET, "/v1/vms/99999", None).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
-    assert_eq!(body["error"]["code"], "unknown_vm");
-    assert!(body["error"]["message"].as_str().unwrap().contains("vm-"));
+    assert_eq!(body["error"]["code"], "not_found");
+    // G12: the 404 body is deliberately generic across resources so a
+    // caller cannot use it as an existence oracle; the previous assertion
+    // on `"vm-<id>"` leaking back is exactly what G12 fixes.
+    assert_eq!(body["error"]["message"], "resource not found");
 }
 
 #[tokio::test]
@@ -262,7 +265,24 @@ async fn double_start_returns_invalid_transition_conflict() {
 async fn restore_unknown_snapshot_is_not_found() {
     let (status, body) = send(app(), Method::POST, "/v1/snapshots/99999/restore", None).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
-    assert_eq!(body["error"]["code"], "unknown_snapshot");
+    assert_eq!(body["error"]["code"], "not_found");
+}
+
+/// G12: every 404 renders exactly the same wire body across resource
+/// kinds, so a caller cannot use the error envelope as an existence
+/// oracle for ids on routes they don't own.
+#[tokio::test]
+async fn unknown_resource_404s_are_byte_identical_across_kinds() {
+    let (status_v, body_v) = send(app(), Method::GET, "/v1/vms/99999", None).await;
+    let (status_s, body_s) = send(app(), Method::POST, "/v1/snapshots/99999/restore", None).await;
+    let (status_d, body_d) = send(app(), Method::DELETE, "/v1/snapshots/99999", None).await;
+    assert_eq!(status_v, StatusCode::NOT_FOUND);
+    assert_eq!(status_s, StatusCode::NOT_FOUND);
+    assert_eq!(status_d, StatusCode::NOT_FOUND);
+    assert_eq!(body_v, body_s, "VM vs snapshot 404 bodies differ");
+    assert_eq!(body_s, body_d, "snapshot restore vs delete 404 bodies differ");
+    assert_eq!(body_v["error"]["code"], "not_found");
+    assert_eq!(body_v["error"]["message"], "resource not found");
 }
 
 // --- Listing -----
@@ -726,7 +746,7 @@ async fn delete_snapshot_removes_it_and_subsequent_restore_404s() {
     )
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
-    assert_eq!(body["error"]["code"], "unknown_snapshot");
+    assert_eq!(body["error"]["code"], "not_found");
 
     // And the listing now omits it.
     let (_, list) = send(app.clone(), Method::GET, "/v1/snapshots", None).await;
@@ -737,7 +757,7 @@ async fn delete_snapshot_removes_it_and_subsequent_restore_404s() {
 async fn delete_unknown_snapshot_returns_structured_404() {
     let (status, body) = send(app(), Method::DELETE, "/v1/snapshots/99999", None).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
-    assert_eq!(body["error"]["code"], "unknown_snapshot");
+    assert_eq!(body["error"]["code"], "not_found");
 }
 
 #[tokio::test]
@@ -920,7 +940,7 @@ async fn exec_unknown_vm_is_not_found() {
     )
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
-    assert_eq!(body["error"]["code"], "unknown_vm");
+    assert_eq!(body["error"]["code"], "not_found");
 }
 
 #[tokio::test]
@@ -1975,7 +1995,7 @@ async fn exec_stream_on_unknown_vm_returns_not_found_before_streaming() {
     )
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND, "got body {body:?}");
-    assert_eq!(body["error"]["code"], "unknown_vm");
+    assert_eq!(body["error"]["code"], "not_found");
 }
 
 // ---- warm pool ----------------------------------------------------------
@@ -2473,7 +2493,7 @@ async fn sandbox_invoke_unknown_snapshot_is_404() {
     .await;
 
     assert_eq!(status, StatusCode::NOT_FOUND, "got body {body:?}");
-    assert_eq!(body["error"]["code"], "unknown_snapshot");
+    assert_eq!(body["error"]["code"], "not_found");
 }
 
 #[tokio::test]
@@ -2613,7 +2633,7 @@ async fn import_missing_snapshot_returns_404() {
     )
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND, "got body {body:?}");
-    assert_eq!(body["error"]["code"], "snapshot_not_in_store");
+    assert_eq!(body["error"]["code"], "not_found");
 
     let _ = std::fs::remove_dir_all(&root);
 }
@@ -2905,7 +2925,7 @@ async fn keys_delete_other_orgs_id_returns_404() {
     )
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
-    assert_eq!(body["error"]["code"], "unknown_key");
+    assert_eq!(body["error"]["code"], "not_found");
 
     // acme's token still works.
     let (status, _) = send_with(app, Method::GET, "/v1/vms", None, Some(&acme_token)).await;
@@ -2925,7 +2945,7 @@ async fn keys_delete_unknown_id_returns_404() {
     )
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
-    assert_eq!(body["error"]["code"], "unknown_key");
+    assert_eq!(body["error"]["code"], "not_found");
 }
 
 #[tokio::test]
