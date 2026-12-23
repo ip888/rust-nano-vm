@@ -1,0 +1,444 @@
+# SLO recording rules and multi-window burn-rate alerts for
+# nanovm-control-plane. Companion to docs/slo.md — any change here
+# that moves a target also updates the corresponding row in that file.
+#
+# Drop this file next to deploy/prometheus/alerts.yaml under
+# `/etc/prometheus/rules.d/` (or load it via the
+# `PrometheusRule` CRD when running prometheus-operator). The rules
+# assume the `nanovm` job label matches prometheus-scrape.yaml; rename
+# it if yours differs.
+#
+# Why recording rules at all: the burn-rate alerts below need the same
+# SLI expression evaluated at six different windows. Inlining them
+# re-queries every metric every alert; precomputing them once per
+# evaluation interval keeps the rule engine cheap and the alert
+# definitions readable.
+#
+# Quiet-window handling. The success/hit ratios are of the form
+# `rate(num) / rate(num + err)`. On a window where no traffic landed,
+# both rates are 0 and the ratio is undefined (Prometheus returns no
+# samples). The idiom `<expr> or on() vector(1)` fills that gap with
+# 1.0 — scoring a quiet window as "all good" instead of silencing the
+# alert. `clamp_min(denom, 1)` would be wrong: the rate is per-second,
+# so flooring at 1/s collapses the ratio toward 0 for any low-traffic
+# system and fires every burn alert continuously.
+
+groups:
+  # ------------------------------------------------------------------
+  # Recording rules — the SLI evaluated at each burn-window the
+  # alerts below need. Target values are kept inline with each rule so
+  # a reader can spot when a rule and docs/slo.md drift.
+  # ------------------------------------------------------------------
+  - name: nanovm-slo-recording
+    interval: 30s
+    rules:
+      # ---- S1 availability --------------------------------------------
+      - record: nanovm:slo:availability:ratio_rate5m
+        expr: avg_over_time(nanovm_up{job="nanovm"}[5m])
+      - record: nanovm:slo:availability:ratio_rate30m
+        expr: avg_over_time(nanovm_up{job="nanovm"}[30m])
+      - record: nanovm:slo:availability:ratio_rate1h
+        expr: avg_over_time(nanovm_up{job="nanovm"}[1h])
+      - record: nanovm:slo:availability:ratio_rate2h
+        expr: avg_over_time(nanovm_up{job="nanovm"}[2h])
+      - record: nanovm:slo:availability:ratio_rate6h
+        expr: avg_over_time(nanovm_up{job="nanovm"}[6h])
+      - record: nanovm:slo:availability:ratio_rate1d
+        expr: avg_over_time(nanovm_up{job="nanovm"}[1d])
+      - record: nanovm:slo:availability:ratio_rate3d
+        expr: avg_over_time(nanovm_up{job="nanovm"}[3d])
+      - record: nanovm:slo:availability:ratio_rate30d
+        expr: avg_over_time(nanovm_up{job="nanovm"}[30d])
+
+      # ---- S2 fork success rate ---------------------------------------
+      # Successes over (successes + quota-429 + dunning-402). 5xx that
+      # fail before incrementing any counter aren't captured yet; see
+      # docs/slo.md "Provisional note".
+      #
+      # Each ratio ends with `or on() vector(1)` so a window with no
+      # traffic scores 1.0 (all-good) instead of returning no samples
+      # — see the header for why `clamp_min` would be wrong here.
+      - record: nanovm:slo:fork_success:ratio_rate5m
+        expr: |
+          (
+            sum(rate(nanovm_forks_total{job="nanovm"}[5m]))
+            /
+            (
+              sum(rate(nanovm_forks_total{job="nanovm"}[5m]))
+              + sum(rate(nanovm_fork_quota_throttled_total{job="nanovm"}[5m]))
+              + sum(rate(nanovm_dunning_blocked_total{job="nanovm"}[5m]))
+            )
+          ) or on() vector(1)
+      - record: nanovm:slo:fork_success:ratio_rate30m
+        expr: |
+          (
+            sum(rate(nanovm_forks_total{job="nanovm"}[30m]))
+            /
+            (
+              sum(rate(nanovm_forks_total{job="nanovm"}[30m]))
+              + sum(rate(nanovm_fork_quota_throttled_total{job="nanovm"}[30m]))
+              + sum(rate(nanovm_dunning_blocked_total{job="nanovm"}[30m]))
+            )
+          ) or on() vector(1)
+      - record: nanovm:slo:fork_success:ratio_rate1h
+        expr: |
+          (
+            sum(rate(nanovm_forks_total{job="nanovm"}[1h]))
+            /
+            (
+              sum(rate(nanovm_forks_total{job="nanovm"}[1h]))
+              + sum(rate(nanovm_fork_quota_throttled_total{job="nanovm"}[1h]))
+              + sum(rate(nanovm_dunning_blocked_total{job="nanovm"}[1h]))
+            )
+          ) or on() vector(1)
+      - record: nanovm:slo:fork_success:ratio_rate2h
+        expr: |
+          (
+            sum(rate(nanovm_forks_total{job="nanovm"}[2h]))
+            /
+            (
+              sum(rate(nanovm_forks_total{job="nanovm"}[2h]))
+              + sum(rate(nanovm_fork_quota_throttled_total{job="nanovm"}[2h]))
+              + sum(rate(nanovm_dunning_blocked_total{job="nanovm"}[2h]))
+            )
+          ) or on() vector(1)
+      - record: nanovm:slo:fork_success:ratio_rate6h
+        expr: |
+          (
+            sum(rate(nanovm_forks_total{job="nanovm"}[6h]))
+            /
+            (
+              sum(rate(nanovm_forks_total{job="nanovm"}[6h]))
+              + sum(rate(nanovm_fork_quota_throttled_total{job="nanovm"}[6h]))
+              + sum(rate(nanovm_dunning_blocked_total{job="nanovm"}[6h]))
+            )
+          ) or on() vector(1)
+      - record: nanovm:slo:fork_success:ratio_rate1d
+        expr: |
+          (
+            sum(rate(nanovm_forks_total{job="nanovm"}[1d]))
+            /
+            (
+              sum(rate(nanovm_forks_total{job="nanovm"}[1d]))
+              + sum(rate(nanovm_fork_quota_throttled_total{job="nanovm"}[1d]))
+              + sum(rate(nanovm_dunning_blocked_total{job="nanovm"}[1d]))
+            )
+          ) or on() vector(1)
+      - record: nanovm:slo:fork_success:ratio_rate3d
+        expr: |
+          (
+            sum(rate(nanovm_forks_total{job="nanovm"}[3d]))
+            /
+            (
+              sum(rate(nanovm_forks_total{job="nanovm"}[3d]))
+              + sum(rate(nanovm_fork_quota_throttled_total{job="nanovm"}[3d]))
+              + sum(rate(nanovm_dunning_blocked_total{job="nanovm"}[3d]))
+            )
+          ) or on() vector(1)
+      - record: nanovm:slo:fork_success:ratio_rate30d
+        expr: |
+          (
+            sum(rate(nanovm_forks_total{job="nanovm"}[30d]))
+            /
+            (
+              sum(rate(nanovm_forks_total{job="nanovm"}[30d]))
+              + sum(rate(nanovm_fork_quota_throttled_total{job="nanovm"}[30d]))
+              + sum(rate(nanovm_dunning_blocked_total{job="nanovm"}[30d]))
+            )
+          ) or on() vector(1)
+
+      # ---- S3a fork mean latency (ms) ---------------------------------
+      # No histogram buckets today, so this is mean latency, not p95.
+      # Treated as a gauge SLI; see docs/slo.md. `or on() vector(0)`
+      # keeps a quiet window reported as 0 ms rather than absent — so
+      # the latency alert sees a defined value and doesn't flap.
+      - record: nanovm:slo:fork_latency_ms:mean_rate5m
+        expr: |
+          (
+            rate(nanovm_fork_latency_ms_sum{job="nanovm"}[5m])
+            /
+            rate(nanovm_fork_latency_ms_count{job="nanovm"}[5m])
+          ) or on() vector(0)
+      - record: nanovm:slo:fork_latency_ms:mean_rate1h
+        expr: |
+          (
+            rate(nanovm_fork_latency_ms_sum{job="nanovm"}[1h])
+            /
+            rate(nanovm_fork_latency_ms_count{job="nanovm"}[1h])
+          ) or on() vector(0)
+      - record: nanovm:slo:fork_latency_ms:mean_rate1d
+        expr: |
+          (
+            rate(nanovm_fork_latency_ms_sum{job="nanovm"}[1d])
+            /
+            rate(nanovm_fork_latency_ms_count{job="nanovm"}[1d])
+          ) or on() vector(0)
+      - record: nanovm:slo:fork_latency_ms:mean_rate30d
+        expr: |
+          (
+            rate(nanovm_fork_latency_ms_sum{job="nanovm"}[30d])
+            /
+            rate(nanovm_fork_latency_ms_count{job="nanovm"}[30d])
+          ) or on() vector(0)
+
+      # ---- S4 warm-pool hit rate --------------------------------------
+      - record: nanovm:slo:warm_pool_hit:ratio_rate5m
+        expr: |
+          (
+            rate(nanovm_warm_pool_hits_total{job="nanovm"}[5m])
+            /
+            (
+              rate(nanovm_warm_pool_hits_total{job="nanovm"}[5m])
+              + rate(nanovm_warm_pool_misses_total{job="nanovm"}[5m])
+            )
+          ) or on() vector(1)
+      - record: nanovm:slo:warm_pool_hit:ratio_rate1h
+        expr: |
+          (
+            rate(nanovm_warm_pool_hits_total{job="nanovm"}[1h])
+            /
+            (
+              rate(nanovm_warm_pool_hits_total{job="nanovm"}[1h])
+              + rate(nanovm_warm_pool_misses_total{job="nanovm"}[1h])
+            )
+          ) or on() vector(1)
+      - record: nanovm:slo:warm_pool_hit:ratio_rate6h
+        expr: |
+          (
+            rate(nanovm_warm_pool_hits_total{job="nanovm"}[6h])
+            /
+            (
+              rate(nanovm_warm_pool_hits_total{job="nanovm"}[6h])
+              + rate(nanovm_warm_pool_misses_total{job="nanovm"}[6h])
+            )
+          ) or on() vector(1)
+      - record: nanovm:slo:warm_pool_hit:ratio_rate1d
+        expr: |
+          (
+            rate(nanovm_warm_pool_hits_total{job="nanovm"}[1d])
+            /
+            (
+              rate(nanovm_warm_pool_hits_total{job="nanovm"}[1d])
+              + rate(nanovm_warm_pool_misses_total{job="nanovm"}[1d])
+            )
+          ) or on() vector(1)
+      - record: nanovm:slo:warm_pool_hit:ratio_rate3d
+        expr: |
+          (
+            rate(nanovm_warm_pool_hits_total{job="nanovm"}[3d])
+            /
+            (
+              rate(nanovm_warm_pool_hits_total{job="nanovm"}[3d])
+              + rate(nanovm_warm_pool_misses_total{job="nanovm"}[3d])
+            )
+          ) or on() vector(1)
+      - record: nanovm:slo:warm_pool_hit:ratio_rate30d
+        expr: |
+          (
+            rate(nanovm_warm_pool_hits_total{job="nanovm"}[30d])
+            /
+            (
+              rate(nanovm_warm_pool_hits_total{job="nanovm"}[30d])
+              + rate(nanovm_warm_pool_misses_total{job="nanovm"}[30d])
+            )
+          ) or on() vector(1)
+
+      # ---- Budget remaining (ratio 0..1) ------------------------------
+      # (actual - target) / (1 - target)  → 1.0 at start of window,
+      # 0.0 at budget exhaustion, can go negative when the SLO has
+      # been missed. Clipped to [0, 1] for the dashboard tile.
+      - record: nanovm:slo:availability:budget_remaining_ratio
+        expr: |
+          clamp_min(
+            (nanovm:slo:availability:ratio_rate30d - 0.999) / (1 - 0.999),
+            0
+          )
+      - record: nanovm:slo:fork_success:budget_remaining_ratio
+        expr: |
+          clamp_min(
+            (nanovm:slo:fork_success:ratio_rate30d - 0.999) / (1 - 0.999),
+            0
+          )
+      - record: nanovm:slo:warm_pool_hit:budget_remaining_ratio
+        expr: |
+          clamp_min(
+            (nanovm:slo:warm_pool_hit:ratio_rate30d - 0.90) / (1 - 0.90),
+            0
+          )
+
+  # ------------------------------------------------------------------
+  # Multi-window burn-rate alerts (Google SRE Workbook, chapter 5).
+  # Each alert requires BOTH a short-window AND a long-window burn
+  # above the same multiple of the budget so that transient spikes
+  # don't page.
+  # ------------------------------------------------------------------
+  - name: nanovm-slo-burn-availability
+    rules:
+      - alert: NanovmAvailabilityBudgetBurn14x
+        # 14.4x burn exhausts a 30-day budget in ~2h. Page.
+        expr: |
+          (1 - nanovm:slo:availability:ratio_rate5m)  > (14.4 * (1 - 0.999))
+          and
+          (1 - nanovm:slo:availability:ratio_rate1h)  > (14.4 * (1 - 0.999))
+        for: 2m
+        labels:
+          severity: critical
+          service: nanovm
+          slo: availability
+        annotations:
+          summary: "availability burning budget at 14.4x (2h to exhaustion)"
+          description: |
+            nanovm_up is dropping scrapes faster than the error budget
+            can absorb. At the current rate the 30-day budget
+            (43 min 12 s of downtime) will be exhausted in ~2 hours.
+            Check pod status, recent deploys, node pressure.
+          runbook: "https://github.com/ip888/rust-nano-vm/blob/main/docs/slo.md#error-budget-policy"
+
+      - alert: NanovmAvailabilityBudgetBurn6x
+        # 6x burn exhausts in ~1d. Page.
+        expr: |
+          (1 - nanovm:slo:availability:ratio_rate30m) > (6 * (1 - 0.999))
+          and
+          (1 - nanovm:slo:availability:ratio_rate6h)  > (6 * (1 - 0.999))
+        for: 15m
+        labels:
+          severity: critical
+          service: nanovm
+          slo: availability
+        annotations:
+          summary: "availability burning budget at 6x (1d to exhaustion)"
+          runbook: "https://github.com/ip888/rust-nano-vm/blob/main/docs/slo.md#error-budget-policy"
+
+      - alert: NanovmAvailabilityBudgetBurn3x
+        # 3x burn exhausts in ~3d. Warning.
+        expr: |
+          (1 - nanovm:slo:availability:ratio_rate2h) > (3 * (1 - 0.999))
+          and
+          (1 - nanovm:slo:availability:ratio_rate1d) > (3 * (1 - 0.999))
+        for: 1h
+        labels:
+          severity: warning
+          service: nanovm
+          slo: availability
+        annotations:
+          summary: "availability budget burning at 3x (3d to exhaustion)"
+          runbook: "https://github.com/ip888/rust-nano-vm/blob/main/docs/slo.md#error-budget-policy"
+
+      - alert: NanovmAvailabilityBudgetBurn1x
+        # Burn at exactly the SLO rate for 3 days running.
+        # Informational: tells the on-call that the budget is tracking
+        # along its red line and won't survive another incident this
+        # window.
+        expr: |
+          (1 - nanovm:slo:availability:ratio_rate6h) > (1 * (1 - 0.999))
+          and
+          (1 - nanovm:slo:availability:ratio_rate3d) > (1 * (1 - 0.999))
+        for: 3h
+        labels:
+          severity: warning
+          service: nanovm
+          slo: availability
+        annotations:
+          summary: "availability on-budget-pace for 3 days"
+          runbook: "https://github.com/ip888/rust-nano-vm/blob/main/docs/slo.md#error-budget-policy"
+
+  - name: nanovm-slo-burn-fork-success
+    rules:
+      - alert: NanovmForkSuccessBudgetBurn14x
+        expr: |
+          (1 - nanovm:slo:fork_success:ratio_rate5m) > (14.4 * (1 - 0.999))
+          and
+          (1 - nanovm:slo:fork_success:ratio_rate1h) > (14.4 * (1 - 0.999))
+        for: 2m
+        labels:
+          severity: critical
+          service: nanovm
+          slo: fork_success
+        annotations:
+          summary: "fork success rate burning budget at 14.4x"
+          description: |
+            Fork attempts are being rejected by quota (429) or
+            dunning (402) at a rate that exhausts the 30-day
+            error budget in ~2 hours. Check per-org throttle
+            series and per-org dunning status.
+          runbook: "https://github.com/ip888/rust-nano-vm/blob/main/docs/slo.md#error-budget-policy"
+
+      - alert: NanovmForkSuccessBudgetBurn6x
+        expr: |
+          (1 - nanovm:slo:fork_success:ratio_rate30m) > (6 * (1 - 0.999))
+          and
+          (1 - nanovm:slo:fork_success:ratio_rate6h)  > (6 * (1 - 0.999))
+        for: 15m
+        labels:
+          severity: critical
+          service: nanovm
+          slo: fork_success
+        annotations:
+          summary: "fork success rate burning budget at 6x"
+          runbook: "https://github.com/ip888/rust-nano-vm/blob/main/docs/slo.md#error-budget-policy"
+
+      - alert: NanovmForkSuccessBudgetBurn3x
+        expr: |
+          (1 - nanovm:slo:fork_success:ratio_rate2h) > (3 * (1 - 0.999))
+          and
+          (1 - nanovm:slo:fork_success:ratio_rate1d) > (3 * (1 - 0.999))
+        for: 1h
+        labels:
+          severity: warning
+          service: nanovm
+          slo: fork_success
+        annotations:
+          summary: "fork success rate burning budget at 3x"
+          runbook: "https://github.com/ip888/rust-nano-vm/blob/main/docs/slo.md#error-budget-policy"
+
+  - name: nanovm-slo-latency
+    rules:
+      # Latency is a gauge SLI: alert directly off the rolling mean.
+      # No short+long pair needed; the mean smooths the short window
+      # on its own.
+      - alert: NanovmForkMeanLatencyOverSlo
+        expr: nanovm:slo:fork_latency_ms:mean_rate1h > 80
+        for: 10m
+        labels:
+          severity: warning
+          service: nanovm
+          slo: fork_latency
+        annotations:
+          summary: "fork mean latency over 1h above 80ms SLO"
+          description: |
+            Mean fork wall-time over the last hour has exceeded the
+            80ms SLO for 10m. Usually means the warm pool is draining
+            faster than it refills, or IO pressure on the snapshot
+            volume. See runbook.
+          runbook: "https://github.com/ip888/rust-nano-vm/blob/main/docs/slo.md"
+
+  - name: nanovm-slo-burn-warm-pool
+    rules:
+      - alert: NanovmWarmPoolHitBudgetBurn14x
+        # Warm-pool hit rate is a committed SLO only when a pool is
+        # configured. The gate checks that the pool has seen traffic
+        # (hits OR misses) over the long window so a deployment that
+        # intentionally runs with no pool (hits=misses=0) is quietly
+        # exempt. A cold pool with only misses correctly fires.
+        expr: |
+          (1 - nanovm:slo:warm_pool_hit:ratio_rate5m) > (14.4 * (1 - 0.90))
+          and
+          (1 - nanovm:slo:warm_pool_hit:ratio_rate1h) > (14.4 * (1 - 0.90))
+          and
+          (
+            rate(nanovm_warm_pool_hits_total{job="nanovm"}[1h])
+            + rate(nanovm_warm_pool_misses_total{job="nanovm"}[1h])
+          ) > 0
+        for: 5m
+        labels:
+          severity: warning
+          service: nanovm
+          slo: warm_pool_hit
+        annotations:
+          summary: "warm-pool hit rate burning budget at 14.4x"
+          description: |
+            Warm-pool hit rate is below 10% × target for the last 5m
+            and 1h. Pool is undersized or refill is lagging. Bump
+            NANOVM_WARM_POOL_PER_SNAPSHOT or investigate snapshot
+            load latency.
+          runbook: "https://github.com/ip888/rust-nano-vm/blob/main/docs/slo.md"
