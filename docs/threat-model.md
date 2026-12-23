@@ -522,8 +522,17 @@ block; "Low" is hygiene.
 - **G7 — Runtime tokens are in-memory only unless
   `NANOVM_TOKEN_STORE_PATH` is set.** A single-replica restart drops
   every runtime token. The persistence shim exists; multi-replica
-  needs a shared store. Mitigation plan: document the shared-store
-  requirement in the Helm chart notes.
+  needs a shared store. **Status (2026-12-23):** documented. The
+  chart's default `config.tokenStorePath` points at the RWO state
+  volume so single-replica restarts no longer drop tokens; the
+  chart's `NOTES.txt` prints a security warning when the operator
+  sets `replicaCount > 1` without first wiring a shared store
+  (ReadWriteMany PVC, S3-backed sidecar mount, or an external
+  database), because the chart cannot infer the operator's shared
+  storage choice and refuses to render one by default. Multi-replica
+  deployments that mint tokens at runtime must still set
+  `NANOVM_API_TOKENS` (preprovisioned) or point every replica at
+  the same backing store.
 - **G8 — No AppArmor / SELinux profile is shipped.** Defence-in-depth
   on top of seccomp + cgroups. Mitigation plan: ship an AppArmor
   profile template under `deploy/apparmor/` that matches the seccomp

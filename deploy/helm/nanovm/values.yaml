@@ -155,6 +155,16 @@ config:
   rustLog: "info"
   # Where to persist runtime-issued API keys (POST /v1/keys). Empty
   # → in-memory only (keys lost on restart). Lives on the state volume.
+  #
+  # Multi-replica note: the default path is on the chart's ReadWriteOnce
+  # PVC, which is attached to exactly one pod at a time (deployment
+  # strategy is Recreate, replicaCount pinned to 1). Scaling the control
+  # plane horizontally requires a shared store under the same path, for
+  # example a ReadWriteMany NFS PVC, an S3-backed FUSE mount, or an
+  # external token database fronted by a sidecar — none of which this
+  # chart renders by default. Until that is wired, a `POST /v1/keys`
+  # call on one replica is not visible to the others. See
+  # `docs/threat-model.md` G7 for the full rationale.
   tokenStorePath: "/var/lib/nanovm/tokens.json"
   # Hypervisor backend:
   #   - `mock` (default): in-process MockHypervisor (no /dev/kvm needed).
