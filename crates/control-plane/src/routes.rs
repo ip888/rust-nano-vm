@@ -220,7 +220,7 @@ impl AppState {
         self.record_endpoints(handle);
     }
 
-    fn deactivate_endpoints(&self, id: VmId) {
+    pub(crate) fn deactivate_endpoints(&self, id: VmId) {
         if let Some(state) = self
             .vm_endpoints
             .lock()
@@ -232,7 +232,7 @@ impl AppState {
         }
     }
 
-    fn reactivate_endpoints(&self, id: VmId) {
+    pub(crate) fn reactivate_endpoints(&self, id: VmId) {
         if let Some(state) = self
             .vm_endpoints
             .lock()
@@ -244,14 +244,14 @@ impl AppState {
         }
     }
 
-    fn forget_endpoint_state(&self, id: VmId) {
+    pub(crate) fn forget_endpoint_state(&self, id: VmId) {
         self.vm_endpoints
             .lock()
             .expect("vm endpoints mutex poisoned")
             .remove(&id);
     }
 
-    fn lifecycle_operation(&self, id: VmId) -> Arc<tokio::sync::Mutex<()>> {
+    pub(crate) fn lifecycle_operation(&self, id: VmId) -> Arc<tokio::sync::Mutex<()>> {
         let mut endpoints = self
             .vm_endpoints
             .lock()
@@ -280,7 +280,7 @@ impl AppState {
             .clone()
     }
 
-    fn forget_snapshot_operation(&self, id: SnapshotId) {
+    pub(crate) fn forget_snapshot_operation(&self, id: SnapshotId) {
         self.snapshot_operations
             .lock()
             .expect("snapshot operations mutex poisoned")
@@ -501,6 +501,12 @@ pub fn router() -> Router<AppState> {
         .route("/usage/by-org", get(usage_by_org))
         .route("/keys", get(crate::keys::list_keys).post(crate::keys::issue_key))
         .route("/keys/:id", axum::routing::delete(crate::keys::revoke_key))
+        // Per-org hard-delete of all VMs and snapshots. Admin-only,
+        // scoped to the caller's own org (no org id in the path).
+        .route(
+            "/orgs/me/data",
+            axum::routing::delete(crate::org_purge::purge_my_org),
+        )
         .route("/health", get(health));
     // Billing portal is inside the tenant-auth layer — the caller is a
     // known tenant asking to manage their own subscription.
