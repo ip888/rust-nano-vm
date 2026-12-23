@@ -32,7 +32,7 @@ jobs:
       - name: Maven publication dry-run
         working-directory: clients/java
         run: mvn -B deploy -DaltDeploymentRepository=local::default::file:target/repository
-      - uses: gradle/actions/setup-gradle@v5
+      - uses: gradle/actions/setup-gradle@v6
         with:
           gradle-version: '8.14.3'
       - name: Gradle tests and publication dry-run
