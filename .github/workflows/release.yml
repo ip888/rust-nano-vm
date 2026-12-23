@@ -3,8 +3,14 @@ name: release
 # Triggered by pushing a tag matching v*.*.* (e.g. v0.0.1).
 # Builds release binaries for each supported target natively (no
 # cross-compiling), packages them into a tarball alongside SHA256
-# checksums, and attaches the result to a GitHub Release auto-created
-# from the tag.
+# checksums and an SPDX SBOM, and attaches the result to a GitHub
+# Release auto-created from the tag.
+#
+# Binaries are produced with `cargo auditable`, which embeds a
+# compressed dependency manifest readable with `cargo audit bin` /
+# `syft <binary>`. SBOMs are generated with Syft from the staged
+# release directory so downstream scanners (Grype, Trivy, …) can
+# consume them directly.
 on:
   push:
     tags: ["v*.*.*"]
@@ -48,9 +54,17 @@ jobs:
           key: cargo-release-${{ matrix.target }}-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: cargo-release-${{ matrix.target }}-
 
-      - name: Build binaries
+      - name: Install cargo-auditable
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-auditable
+
+      - name: Install Syft
+        uses: anchore/sbom-action/download-syft@v0
+
+      - name: Build binaries (auditable)
         run: |
-          cargo build --release --locked --target ${{ matrix.target }} \
+          cargo auditable build --release --locked --target ${{ matrix.target }} \
             -p control-plane --bin nanovm-control-plane \
             -p cli           --bin nanovm
 
@@ -69,8 +83,22 @@ jobs:
           # shasum -a 256 is portable across Linux (perl) and macOS;
           # sha256sum (coreutils) isn't on default macOS.
           ( cd dist && shasum -a 256 "${stage}.tar.gz" > "${stage}.tar.gz.sha256" )
-          echo "tarball=dist/${stage}.tar.gz"        >> "$GITHUB_OUTPUT"
+          echo "stage=${stage}"                       >> "$GITHUB_OUTPUT"
+          echo "tarball=dist/${stage}.tar.gz"         >> "$GITHUB_OUTPUT"
           echo "checksum=dist/${stage}.tar.gz.sha256" >> "$GITHUB_OUTPUT"
+
+      - name: Generate SBOM (SPDX JSON)
+        shell: bash
+        run: |
+          set -euo pipefail
+          stage="${{ steps.package.outputs.stage }}"
+          # Syft reads the auditable metadata embedded in the Rust binaries
+          # and the licenses shipped in the staged release directory.
+          syft scan "dir:dist/${stage}" \
+            -o spdx-json="dist/${stage}.spdx.json" \
+            --source-name "${stage}" \
+            --source-version "${GITHUB_REF_NAME#v}"
+          ( cd dist && shasum -a 256 "${stage}.spdx.json" > "${stage}.spdx.json.sha256" )
 
       - uses: actions/upload-artifact@v7
         with:
@@ -78,6 +106,8 @@ jobs:
           path: |
             ${{ steps.package.outputs.tarball }}
             ${{ steps.package.outputs.checksum }}
+            dist/${{ steps.package.outputs.stage }}.spdx.json
+            dist/${{ steps.package.outputs.stage }}.spdx.json.sha256
           if-no-files-found: error
           retention-days: 7
 
@@ -102,3 +132,4 @@ jobs:
           files: |
             dist/*.tar.gz
             dist/*.sha256
+            dist/*.spdx.json

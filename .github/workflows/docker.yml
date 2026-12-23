@@ -10,6 +10,13 @@ name: docker
 #     `.github/workflows/deploy.yml` deploys `edge` so post-merge
 #     changes actually reach the SaaS Fly app without a manual tag).
 #
+# Every pushed image is:
+#   - signed with Sigstore cosign in keyless (OIDC) mode, so the
+#     signature is tied to this workflow's GitHub Actions identity
+#     and verifiable without managing long-lived keys; and
+#   - annotated with an SPDX SBOM produced by Syft, attached as a
+#     cosign attestation on the image digest.
+#
 # Single-arch (linux/amd64) — multi-arch is a follow-up.
 
 on:
@@ -20,10 +27,12 @@ on:
 permissions:
   contents: read
   packages: write   # required to push to GHCR
+  id-token: write   # required for cosign keyless OIDC signing
 
 env:
   REGISTRY: ghcr.io
   IMAGE_NAME: ${{ github.repository_owner }}/nanovm-control-plane
+  COSIGN_YES: "true"
 
 jobs:
   build-and-push:
@@ -33,6 +42,12 @@ jobs:
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v4
+
+      - name: Install cosign
+        uses: sigstore/cosign-installer@v3
+
+      - name: Install Syft
+        uses: anchore/sbom-action/download-syft@v0
 
       - name: Log in to GitHub Container Registry
         uses: docker/login-action@v4
@@ -59,6 +74,7 @@ jobs:
             type=sha,prefix=,enable=${{ github.ref == 'refs/heads/main' }}
 
       - name: Build and push (mock backend)
+        id: build-mock
         uses: docker/build-push-action@v7
         with:
           context: .
@@ -70,6 +86,17 @@ jobs:
           # rebuild the entire workspace from scratch.
           cache-from: type=gha,scope=mock
           cache-to: type=gha,mode=max,scope=mock
+
+      - name: Sign + attest SBOM (mock backend)
+        env:
+          IMAGE: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          DIGEST: ${{ steps.build-mock.outputs.digest }}
+        run: |
+          set -euo pipefail
+          ref="${IMAGE}@${DIGEST}"
+          cosign sign --yes "${ref}"
+          syft scan "registry:${ref}" -o spdx-json=sbom-mock.spdx.json
+          cosign attest --yes --predicate sbom-mock.spdx.json --type spdx "${ref}"
 
       # KVM-backed production image. Pushed alongside the mock image
       # on every tag, under `*-kvm` repo so operators can pick the
@@ -88,6 +115,7 @@ jobs:
             type=sha,prefix=,enable=${{ github.ref == 'refs/heads/main' }}
 
       - name: Build and push (KVM backend)
+        id: build-kvm
         uses: docker/build-push-action@v7
         with:
           context: .
@@ -97,6 +125,17 @@ jobs:
           labels: ${{ steps.meta-kvm.outputs.labels }}
           cache-from: type=gha,scope=kvm
           cache-to: type=gha,mode=max,scope=kvm
+
+      - name: Sign + attest SBOM (KVM backend)
+        env:
+          IMAGE: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}-kvm
+          DIGEST: ${{ steps.build-kvm.outputs.digest }}
+        run: |
+          set -euo pipefail
+          ref="${IMAGE}@${DIGEST}"
+          cosign sign --yes "${ref}"
+          syft scan "registry:${ref}" -o spdx-json=sbom-kvm.spdx.json
+          cosign attest --yes --predicate sbom-kvm.spdx.json --type spdx "${ref}"
 
       # Kubernetes operator (no KVM, no runtime binaries).
       - name: Extract Docker metadata (operator image)
@@ -112,6 +151,7 @@ jobs:
             type=sha,prefix=,enable=${{ github.ref == 'refs/heads/main' }}
 
       - name: Build and push (operator)
+        id: build-operator
         uses: docker/build-push-action@v7
         with:
           context: .
@@ -121,3 +161,14 @@ jobs:
           labels: ${{ steps.meta-operator.outputs.labels }}
           cache-from: type=gha,scope=operator
           cache-to: type=gha,mode=max,scope=operator
+
+      - name: Sign + attest SBOM (operator)
+        env:
+          IMAGE: ${{ env.REGISTRY }}/${{ github.repository_owner }}/nanovm-operator
+          DIGEST: ${{ steps.build-operator.outputs.digest }}
+        run: |
+          set -euo pipefail
+          ref="${IMAGE}@${DIGEST}"
+          cosign sign --yes "${ref}"
+          syft scan "registry:${ref}" -o spdx-json=sbom-operator.spdx.json
+          cosign attest --yes --predicate sbom-operator.spdx.json --type spdx "${ref}"
