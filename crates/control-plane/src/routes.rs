@@ -718,7 +718,7 @@ async fn create_vm(
     Extension(role): Extension<Role>,
     body: Result<Json<CreateVmRequest>, JsonRejection>,
 ) -> Result<(StatusCode, Json<VmHandleDto>), ApiError> {
-    require_role(role, Role::Viewer)?;
+    require_role(role, Role::Developer)?;
     let Json(req) = body?;
     // Server-side defaults (from `NANOVM_DEFAULT_*`) fill any field the
     // request left unset. For `kernel`/`rootfs` a set field wins over
@@ -1064,7 +1064,7 @@ async fn snapshot_vm(
     id: Result<Path<u64>, PathRejection>,
     body: Bytes,
 ) -> Result<(StatusCode, Json<SnapshotDto>), ApiError> {
-    require_role(role, Role::Viewer)?;
+    require_role(role, Role::Developer)?;
     let Path(id) = id?;
     let vm_id = VmId(id);
     state.ownership.require_vm_access(vm_id, &org)?;
@@ -1128,7 +1128,7 @@ async fn restore_snapshot(
     Extension(role): Extension<Role>,
     id: Result<Path<u64>, PathRejection>,
 ) -> Result<(StatusCode, Json<VmHandleDto>), ApiError> {
-    require_role(role, Role::Viewer)?;
+    require_role(role, Role::Developer)?;
     let Path(id) = id?;
     let snap_id = SnapshotId(id);
     state.ownership.require_snapshot_access(snap_id, &org)?;
@@ -1167,7 +1167,7 @@ async fn fork_snapshot(
     id: Result<Path<u64>, PathRejection>,
     headers: HeaderMap,
 ) -> Result<(StatusCode, Json<ForkResponseDto>), ApiError> {
-    require_role(role, Role::Viewer)?;
+    require_role(role, Role::Developer)?;
     let Path(id) = id?;
     let snap_id = SnapshotId(id);
     state.ownership.require_snapshot_access(snap_id, &org)?;

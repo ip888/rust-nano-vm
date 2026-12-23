@@ -227,7 +227,7 @@ pub(crate) async fn sandbox_invoke(
     Extension(role): Extension<Role>,
     body: Result<Json<SandboxInvokeRequest>, JsonRejection>,
 ) -> Result<Json<SandboxResult>, ApiError> {
-    require_role(role, Role::Viewer)?;
+    require_role(role, Role::Developer)?;
     let Json(req) = body?;
     let snapshot_id = resolve_snapshot(req.snapshot)?;
 

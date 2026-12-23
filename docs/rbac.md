@@ -29,11 +29,11 @@ when `caller >= min`.
 | `GET /v1/billing/portal`          | `Admin`       | `403 { error.code = "role_required" }` |
 | `DELETE /v1/vms/:id`              | `Developer`   | `403 { error.code = "role_required" }` |
 | `DELETE /v1/snapshots/:id`        | `Developer`   | `403 { error.code = "role_required" }` |
-| `POST /v1/vms`                    | `Viewer`      | `403 { error.code = "role_required" }` |
-| `POST /v1/vms/:id/snapshot`       | `Viewer`      | `403 { error.code = "role_required" }` |
-| `POST /v1/snapshots/:id/restore`  | `Viewer`      | `403 { error.code = "role_required" }` |
-| `POST /v1/snapshots/:id/fork`     | `Viewer`      | `403 { error.code = "role_required" }` |
-| `POST /v1/sandbox/invoke`         | `Viewer`      | `403 { error.code = "role_required" }` |
+| `POST /v1/vms`                    | `Developer`   | `403 { error.code = "role_required" }` |
+| `POST /v1/vms/:id/snapshot`       | `Developer`   | `403 { error.code = "role_required" }` |
+| `POST /v1/snapshots/:id/restore`  | `Developer`   | `403 { error.code = "role_required" }` |
+| `POST /v1/snapshots/:id/fork`     | `Developer`   | `403 { error.code = "role_required" }` |
+| `POST /v1/sandbox/invoke`         | `Developer`   | `403 { error.code = "role_required" }` |
 | every other authenticated route   | `Viewer`      | (any authenticated caller passes)    |
 
 The `role_required` error code is machine-readable — SDKs and dashboards
