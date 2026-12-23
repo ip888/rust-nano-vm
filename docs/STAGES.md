@@ -66,10 +66,10 @@ Commit `9a8bb04`.
 - Uses the Stage 6 SDK underneath; integration tests run against
   a mock backend.
 
-## Stage 8 — Kubernetes operator 🟡
+## Stage 8 — Kubernetes operator ✅
 
 PR [#338](https://github.com/ip888/rust-nano-vm/pull/338),
-branch `kubernetes-operator`.
+merged as `11c5547`.
 
 - `crates/nanovm-operator` on `kube-rs`: CRDs
   `NanoVMSnapshot` + `NanoVMDeployment`, reconciliation loop
@@ -78,22 +78,11 @@ branch `kubernetes-operator`.
   semantics, RBAC, kustomize manifests, samples, `Dockerfile.operator`,
   CI CRD-drift check, `docs/kubernetes-operator.md`, envtest-equivalent
   suite against an in-memory `FakeCluster`.
-- **Open:** 10 Copilot findings addressed in
-  `operator: resolve Copilot findings on PR #338 (Stage 8)`
-  (anonymous admin close, ownership-aware HPA delete,
-  non-numeric UID, OpenShift-compatible PodSecurityContext
-  override, fleet cgroup mount, numeric snapshotId,
-  HPA-requires-requests, periodic snapshot requeue,
-  hold-path snapshot cache preservation, session affinity
-  on multi-replica static).
-- **Merge gate:** CI green on the current head +
-  `production image and helm gate` recovers from the
-  Docker Hub 429 flake on re-run.
 
 ## Beyond Stage 8 — proposed
 
-These aren't committed yet. Pick one as Stage 9 after Stage 8
-closes; the order below is a recommendation, not a requirement.
+These aren't committed yet. Pick one as Stage 9; the order
+below is a recommendation, not a requirement.
 
 ### Stage 9 (option A) — Observability + SLO formalisation ⚪
 
