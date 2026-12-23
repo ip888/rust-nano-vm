@@ -130,17 +130,25 @@ reviewer can map it against the deployment they actually run.
   reads the bearer token out of `Authorization`; the audit log uses the
   client IP from `X-Forwarded-For` when a trusted proxy is in front
   (see `NANOVM_TRUSTED_PROXIES`).
-* **No request-body re-encoding.** Snapshot export streams raw bytes;
-  do not enable gzip-on-request.
+* **No body buffering or transparent recompression on snapshot
+  export.** The `/v1/snapshots/:id/export` path streams raw bytes;
+  ingresses that buffer or gzip the response can balloon memory and
+  reject multi-GiB snapshots. On nginx: `proxy_request_buffering off;
+  proxy_buffering off;` for that path, and no `gzip on` block on
+  that route. On Envoy / HAProxy the equivalent controls apply.
 
 **Optional, recommended for regulated deployments:**
 
 * **Mutual TLS (client certificates).** Terminate at the ingress, pass
-  a verified subject in a trusted header, and restrict `/v1/*` to that
-  header's presence at the ingress layer. The control plane does not
-  itself verify client certificates — bearer tokens are the application
-  credential — but mTLS at the edge narrows the pre-auth attack surface
-  to the TLS stack of the ingress.
+  a verified subject in a trusted header (`X-Client-Subject` is a
+  common choice), and restrict `/v1/*` to that header's presence at
+  the ingress layer. The control plane does not itself verify client
+  certificates — bearer tokens are the application credential — but
+  mTLS at the edge narrows the pre-auth attack surface to the TLS
+  stack of the ingress. **The ingress must overwrite the header on
+  every request unconditionally**; nanovm does not strip an inbound
+  copy from an untrusted hop, so a client that sends the header
+  directly would otherwise forge its own subject.
 * **OCSP stapling.** Required by some procurement reviewers; serve the
   stapled response rather than making clients fetch it.
 * **IP allow-list on the ingress.** `/v1/keys` especially benefits from
@@ -168,24 +176,38 @@ silently and the site will go HTTPS-insecure. See the top of
 
 ### Ingress reference (Kubernetes + nginx)
 
-Minimal annotations that satisfy the contract above with
-ingress-nginx:
+Satisfying the contract above with ingress-nginx takes **two**
+changes. The protocol floor, cipher allow-list, and HSTS keys are
+controller-wide and live on the ingress-nginx controller's ConfigMap
+— applying them as per-Ingress annotations is silently ignored.
+Only `force-ssl-redirect` (and `ssl-redirect`) are real per-Ingress
+annotations.
 
 ```yaml
+# 1. Controller-wide: TLS floor, ciphers, HSTS.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: ingress-nginx-controller
+  namespace: ingress-nginx
+data:
+  ssl-protocols: "TLSv1.2 TLSv1.3"
+  ssl-ciphers: >-
+    ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-CHACHA20-POLY1305:
+    ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256:
+    ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384
+  hsts: "true"
+  hsts-max-age: "31536000"
+  hsts-include-subdomains: "true"
+---
+# 2. Per-Ingress: redirect http → https for nanovm specifically.
 apiVersion: networking.k8s.io/v1
 kind: Ingress
 metadata:
   name: nanovm
   annotations:
-    nginx.ingress.kubernetes.io/ssl-protocols: "TLSv1.2 TLSv1.3"
-    nginx.ingress.kubernetes.io/ssl-ciphers: >-
-      ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-ECDSA-AES256-GCM-SHA384:
-      ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-AES128-GCM-SHA256:
-      ECDHE-RSA-AES256-GCM-SHA384:ECDHE-RSA-CHACHA20-POLY1305
-    nginx.ingress.kubernetes.io/hsts: "true"
-    nginx.ingress.kubernetes.io/hsts-max-age: "31536000"
-    nginx.ingress.kubernetes.io/hsts-include-subdomains: "true"
     nginx.ingress.kubernetes.io/force-ssl-redirect: "true"
+    nginx.ingress.kubernetes.io/ssl-redirect: "true"
 spec:
   ingressClassName: nginx
   tls:
@@ -204,9 +226,17 @@ spec:
                   number: 8080
 ```
 
-Operators running a different ingress controller should reproduce the
-same four properties (protocol floor, cipher allow-list, HSTS,
-plaintext redirect) in its native syntax.
+If the controller's ConfigMap is not under your control (shared
+cluster, managed ingress controller), ask the platform team to set
+those keys cluster-wide — a per-Ingress nginx override exists only
+for a very small subset of the key set, and `ssl-protocols` /
+`ssl-ciphers` / `hsts*` are not in it.
+
+Operators running a different ingress controller should reproduce
+the same four properties (protocol floor, cipher allow-list, HSTS,
+plaintext redirect) in its native syntax. On Envoy / HAProxy / AWS
+ALB / GCLB those knobs are on the listener object directly, not
+split across two resources.
 
 ## Validation status and external blockers
 
