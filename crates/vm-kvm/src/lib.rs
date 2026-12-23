@@ -143,6 +143,7 @@ struct NetworkSnapshot {
 
 #[cfg(feature = "kvm")]
 const NETWORK_SNAPSHOT_FILE: &str = "network.json";
+#[cfg(feature = "kvm")]
 const VSOCK_SNAPSHOT_FILE: &str = "vsock.json";
 #[cfg(feature = "kvm")]
 const VM_CONFIG_FILE: &str = "vm-config.json";
@@ -2191,9 +2192,8 @@ impl Hypervisor for KvmHypervisor {
                     let bytes = serde_json::to_vec_pretty(vsock).map_err(|e| {
                         VmError::Backend(format!("vm-kvm: serialize vsock state: {e}"))
                     })?;
-                    std::fs::write(dir.join(VSOCK_SNAPSHOT_FILE), bytes).map_err(|e| {
-                        VmError::Backend(format!("vm-kvm: write vsock state: {e}"))
-                    })?;
+                    std::fs::write(dir.join(VSOCK_SNAPSHOT_FILE), bytes)
+                        .map_err(|e| VmError::Backend(format!("vm-kvm: write vsock state: {e}")))?;
                 }
                 Ok(())
             })();

@@ -383,7 +383,10 @@ impl MmioTransport {
     /// `VsockDevice::is_quiescent`). Likewise a pending interrupt
     /// (`interrupt_status != 0`) would ask the guest to ack an IRQ
     /// the fork's irqchip never raised.
-    pub fn restore_from_snapshot(&mut self, snap: MmioTransportSnapshot) -> Result<(), &'static str> {
+    pub fn restore_from_snapshot(
+        &mut self,
+        snap: MmioTransportSnapshot,
+    ) -> Result<(), &'static str> {
         if snap.device_id != self.device_id {
             return Err("virtio-vsock: snapshot device_id does not match device");
         }
@@ -583,7 +586,11 @@ mod tests {
     fn snapshot_roundtrip_preserves_programmed_state() {
         let mut t = vsock();
         // Program queue 0, mark driver OK.
-        t.write(reg::STATUS, 4, u64::from(STATUS_ACKNOWLEDGE | STATUS_DRIVER));
+        t.write(
+            reg::STATUS,
+            4,
+            u64::from(STATUS_ACKNOWLEDGE | STATUS_DRIVER),
+        );
         t.write(reg::DRIVER_FEATURES_SEL, 4, 0);
         t.write(reg::DRIVER_FEATURES, 4, 0xffff_ffff);
         t.write(reg::DRIVER_FEATURES_SEL, 4, 1);
