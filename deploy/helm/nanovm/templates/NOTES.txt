@@ -1,0 +1,47 @@
+nanovm-control-plane is installed as release {{ .Release.Name }}.
+
+Core defaults:
+  * Replicas: {{ .Values.replicaCount }} (strategy: Recreate)
+  * Backend : {{ .Values.config.backend }}
+  * State   : {{ .Values.config.ownershipStore | dir }}
+
+{{- if not .Values.tokensSecret.existingSecret }}
+{{- if eq .Values.config.apiTokens "" }}
+
+WARNING: `config.apiTokens` is empty and `tokensSecret.existingSecret` is
+unset. The chart renders with no API tokens; the control plane will log
+a WARN at startup and (unless NANOVM_ALLOW_ANONYMOUS=1 is set) refuse to
+serve. Fix one of the two values before relying on the install.
+{{- end }}
+{{- end }}
+
+{{- if gt (int .Values.replicaCount) 1 }}
+
+SECURITY NOTE — runtime-issued API tokens (G7):
+
+  You have replicaCount={{ .Values.replicaCount }}, but runtime-issued API
+  tokens (POST /v1/keys) are persisted to a per-replica file at
+  `{{ .Values.config.tokenStorePath }}`. The chart's PVC is
+  ReadWriteOnce, so only one replica holds the live token set; every
+  other replica serves its own in-memory shard. A token minted on one
+  replica will 401 on the others until the next restart.
+
+  Supported remediations (none rendered by this chart):
+
+    * Pin a ReadWriteMany PVC (NFS, CephFS, Azure Files) at
+      persistence.* and point every replica's tokenStorePath at it.
+    * Point tokenStorePath at a shared sidecar-mounted store (for
+      example s3fs, rclone mount) so every replica reads and writes
+      the same file.
+    * Preprovision tokens in `NANOVM_API_TOKENS` (static, Vault-
+      backed Secret, ExternalSecrets, sealed-secrets) and disable
+      runtime mint by not calling POST /v1/keys.
+
+  See docs/threat-model.md G7 for the full rationale.
+{{- end }}
+
+Access the API inside the cluster at:
+  http://{{ include "nanovm.fullname" . }}.{{ .Release.Namespace }}.svc:{{ .Values.service.port | default 8080 }}
+
+For TLS / ingress expectations, see
+docs/production-runbook.md § TLS and ingress contract.
