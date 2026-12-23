@@ -110,15 +110,22 @@ preserved on the `pre-java-pivot` branch.
   (`crates/control-plane/src/ownership.rs`,
   `crates/control-plane/src/routes.rs`.)
 - **RBAC roles.** `Admin` / `Developer` / `Viewer` are enforced at the
-  handler level. The matrix is documented in `auth.rs` and reproduced
-  here:
-  - `Admin`: `POST/DELETE /v1/keys`, `GET /v1/billing/portal`.
-  - `Developer+`: `DELETE /v1/vms/:id`, `DELETE /v1/snapshots/:id`.
-  - `Viewer+`: all other authenticated endpoints, including `fork`
-    and `sandbox invoke`.
+  handler level via `require_role`. The checked surface today is:
+  - `Admin` — enforced on `POST /v1/keys`, `DELETE /v1/keys/:id`
+    (`crates/control-plane/src/keys.rs:79,117`), and billing
+    (`crates/control-plane/src/billing.rs:1612`).
+  - `Developer+` — enforced on `DELETE /v1/vms/:id` and
+    `DELETE /v1/snapshots/:id`
+    (`crates/control-plane/src/routes.rs:1019,1495`).
+  - All other authenticated endpoints (including `fork`,
+    `sandbox invoke`, VM create, snapshot create, list) are
+    gated only by `require_token`; any authenticated role reaches
+    them. `Viewer` is effectively the floor rather than an
+    explicitly checked bound. Adding a `require_role(Role::Viewer)`
+    on the remaining mutating routes is tracked as _G16_ below.
 - **Runtime-issued tokens.** `POST /v1/keys` mints a 256-bit token
   (`/dev/urandom` → base64url, `nv_` prefix) that is shown once.
-  (`crates/control-plane/src/auth.rs:755`,
+  (`crates/control-plane/src/auth.rs:756`,
   `crates/control-plane/src/keys.rs`.)
 - **Mutation audit log.** When `NANOVM_AUDIT_LOG` is set, every
   mutating `/v1/*` request is appended as JSONL with a token
@@ -173,9 +180,10 @@ preserved on the `pre-java-pivot` branch.
   stack; the host side terminates connections at a `TcpProxy` rather
   than a TAP device. This keeps `CAP_NET_ADMIN` out of the VMM.
   (`crates/vm-kvm/src/virtio_net_dev.rs:376`.)
-- **Vsock host port is reassigned on fork.** When a snapshot is
-  forked, each fork gets a fresh host-side vsock listener port; forks
-  do not inherit the source's fixed port and cannot squat on it.
+- **Port-forward host ports are reassigned on fork.** When a snapshot
+  is forked, each `PortForward` in the net backend has its `host_port`
+  reset to 0 so the kernel allocates a fresh ephemeral port; a fork
+  cannot squat on the source VM's fixed host listener.
   (`crates/vm-kvm/src/lib.rs:2044-2055`.)
 
 ### 4.5 Snapshot + fork (cross-cutting)
@@ -184,13 +192,17 @@ preserved on the `pre-java-pivot` branch.
   `mmap(MAP_PRIVATE, fd, …)`-ed into every fork. Unmodified pages are
   shared through the kernel page cache; the first guest store CoWs
   into an anonymous page private to that fork. The guests cannot
-  observe each other's post-fork writes.
-  (`crates/vm-kvm/src/lib.rs:3025-3061`.)
+  observe each other's post-fork writes. The mmap also passes
+  `MAP_NORESERVE`, matching vm-memory's anonymous default — no swap
+  reservation is held for the full image, so the kernel's OOM
+  behaviour under heavy fork-many is the same as for anonymous
+  overcommit, not file-backed reservation.
+  (`crates/vm-kvm/src/lib.rs:3030-3068`.)
 - **Header validation on restore.** The memory image header
   (`BackingFileHeader`) is parsed and validated before the mmap:
   magic, version, `page_size`, `page_count`, and the expected
   `memory_bytes` against the manifest. A foreign or truncated file
-  fails loudly. (`crates/vm-kvm/src/lib.rs:3033-3050`,
+  fails loudly. (`crates/vm-kvm/src/lib.rs:3035-3051`,
   `crates/snapshot/src/lib.rs`.)
 - **userfaultfd pager is bounds-checked.** `CowPager::handle_fault`
   rejects out-of-range addresses and uses `checked_add` / `checked_mul`
@@ -232,8 +244,9 @@ audit specifically rather than describe at marketing level.
   require this.
 - **Install point.** `KvmHypervisor::new` calls `install_default_filter`
   iff `env_opts_in()` returns true, i.e. `NANOVM_SECCOMP=1`. Any other
-  value (unset, `0`, `true`, `yes`) leaves the filter off.
-  (`crates/vm-kvm/src/seccomp.rs:111-144`.)
+  value (unset, `0`, `true`, `yes`) leaves the filter off. Install
+  site: `crates/vm-kvm/src/lib.rs:889-891`; filter definition and
+  opt-in helper: `crates/vm-kvm/src/seccomp.rs:111,142`.
 - **Target architecture is resolved at compile time.** `target_arch()`
   returns `TargetArch::x86_64` or `TargetArch::aarch64` under `cfg`.
   Installing the wrong architecture's filter is prevented at build
@@ -393,6 +406,22 @@ block; "Low" is hygiene.
   `RNDADDENTROPY` vsock message handled by `guest-agent` before the
   first vCPU re-enters guest mode; document a `post_fork` hook on
   `/v1/sandbox/invoke` so the tenant can rotate heap secrets.
+- **G15 — Auth-off mode grants anonymous callers `Admin`.** When
+  `NANOVM_API_TOKENS` is empty (common for local dev, and the
+  default for a freshly-deployed Helm release that has not yet been
+  configured), the `require_token` middleware falls through without
+  requiring a header and injects
+  `OrgId::default_org()` plus `Role::default_for_legacy()` —
+  which is `Role::Admin`. Every endpoint, including `POST /v1/keys`,
+  `DELETE /v1/snapshots/:id`, and the billing portal, is reachable
+  by unauthenticated traffic until the operator sets the env var.
+  (`crates/control-plane/src/auth.rs:800-808`.) The behaviour is
+  _documented_ ("useful for local dev; production deployments must
+  set `NANOVM_API_TOKENS`") but an enterprise reviewer will still
+  class it as a dangerous default. Mitigation plan: refuse to serve
+  if `NANOVM_API_TOKENS` is empty unless a separate
+  `NANOVM_ALLOW_ANONYMOUS=1` escape hatch is set, and log a WARN at
+  startup in either case.
 
 ### Medium
 
@@ -449,6 +478,16 @@ block; "Low" is hygiene.
   hash-chain.** A local root can rewrite history. Streaming to the
   configured HTTP sink (already supported) in parallel closes this
   for the honest-sink-operator case.
+- **G16 — RBAC floor is implicit.** `require_role` is called on the
+  admin and developer surfaces (see §4.1) but not on the rest of
+  the `/v1/*` tree, so there is no explicit "Viewer or higher"
+  gate. The effect is that any authenticated token reaches
+  `fork` / `sandbox invoke` / VM create / snapshot create, which is
+  the intended policy today — but if a role lower than `Viewer` is
+  ever added, or the middleware is accidentally replaced with a
+  shim that forgets to inject the role, the gap is silent.
+  Mitigation plan: add an explicit `require_role(Role::Viewer)`
+  guard on every mutating route in `routes.rs`.
 
 ## 8. Items we deliberately do NOT treat as mitigations
 
