@@ -1,7 +1,8 @@
 # Production runbook: image and Helm chart
 
 Scope: the KVM control-plane image (`Dockerfile.kvm`) and the Helm chart
-(`deploy/helm/nanovm`). Java SDK, operator and billing are out of scope.
+(`deploy/helm/nanovm`). The Kubernetes operator is documented in
+[kubernetes-operator.md](kubernetes-operator.md). Billing is out of scope.
 
 ## Build profiles and image
 

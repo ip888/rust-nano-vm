@@ -1,0 +1,10 @@
+apiVersion: nanovm.app/v1alpha1
+kind: NanoVMSnapshot
+metadata:
+  name: spring-petclinic
+spec:
+  # The control plane's /sandbox handler parses this as a decimal u64
+  # (the runtime snapshot identifier produced by POST /v1/snapshots).
+  # Replace the sentinel below with the real id once a snapshot exists.
+  snapshotId: "1"
+  warmPoolPerSnapshot: 2

@@ -19,6 +19,7 @@ members = [
     "crates/nanovm-vmm-child",
     "crates/nanovm-jailer",
     "crates/nanovm-fleet",
+    "crates/nanovm-operator",
 ]
 
 [workspace.package]

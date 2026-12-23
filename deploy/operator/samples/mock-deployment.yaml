@@ -1,0 +1,11 @@
+# Mock backend: no KVM, runs anywhere. Create the tokens Secret first:
+#   kubectl create secret generic nanovm-tokens \
+#     --from-literal=NANOVM_API_TOKENS=acme:change-me
+apiVersion: nanovm.app/v1alpha1
+kind: NanoVMDeployment
+metadata:
+  name: nanovm
+spec:
+  image: ghcr.io/ip888/nanovm-control-plane-kvm:latest
+  tokensSecretRef:
+    name: nanovm-tokens
