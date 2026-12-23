@@ -87,6 +87,10 @@
 //!   other). Requires the binary built with `--features sqlite`.
 //!   Accepts either `sqlite:///data/nanovm.sqlite` or a bare
 //!   `/data/nanovm.sqlite` path.
+//! - `NANOVM_RECOVERY_STATE_PATH` — path to an atomically-written JSON
+//!   journal that preserves VM/snapshot intent and ownership across a
+//!   control-plane restart. Intended for one replica with a persistent
+//!   local volume. Unset keeps the historical process-local behaviour.
 //! - `NANOVM_BACKEND` — Hypervisor backend to install. Values:
 //!     - `mock` (default) — in-process `MockHypervisor`, no /dev/kvm
 //!       needed. Right pick for CI, smoke tests, and the "single
@@ -133,6 +137,25 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let addr =
         std::env::var("NANOVM_CONTROL_PLANE_ADDR").unwrap_or_else(|_| "127.0.0.1:8080".to_string());
 
+    // Every configured persistent directory must be writable before we
+    // open the audit log, stores or accept traffic; `/readyz` re-checks them at runtime.
+    let readiness = readiness_from_env()?;
+    if let Err(failures) = readiness.prepare() {
+        for f in &failures {
+            tracing::error!(dir = %f.dir.display(), reason = %f.reason, "persistent path not usable");
+        }
+        return Err(format!(
+            "{} configured persistent path(s) are not writable: {}",
+            failures.len(),
+            failures
+                .iter()
+                .map(|f| f.to_string())
+                .collect::<Vec<_>>()
+                .join("; ")
+        )
+        .into());
+    }
+
     let tokens = Arc::new(ApiTokens::from_env());
     if tokens.is_empty() {
         warn!(
@@ -157,6 +180,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let audit = AuditLog::from_env();
     if let Some(path) = audit.path() {
         info!(path = %path.display(), "audit log appender enabled");
+    } else if std::env::var("NANOVM_AUDIT_LOG").is_ok_and(|v| !v.trim().is_empty()) {
+        return Err("NANOVM_AUDIT_LOG is set but the audit file cannot be opened".into());
     }
     if !audit.is_disabled() && tokens.is_empty() {
         warn!(
@@ -237,6 +262,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // than serving one customer's VM to another after a redeploy.
     let ownership = control_plane::OwnershipMap::from_env()
         .map_err(|e| -> Box<dyn std::error::Error> { Box::new(e) })?;
+    let recovery = control_plane::RecoveryStore::from_env()
+        .map_err(|e| -> Box<dyn std::error::Error> { Box::new(e) })?
+        .map(Arc::new);
+    if let Some(store) = &recovery {
+        info!(
+            path = %store.path().display(),
+            "durable one-node restart recovery enabled"
+        );
+    } else {
+        info!(
+            "durable restart recovery disabled (set {}/path/state.json to enable)",
+            control_plane::ENV_STATE_PATH
+        );
+    }
 
     // Optional Stripe billing context. `None` when the `billing`
     // feature is off OR when any of STRIPE_SECRET_KEY /
@@ -284,8 +323,47 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .with_backend_label(backend_label)
         .with_ownership_map(Arc::new(ownership))
         .with_vm_defaults(vm_defaults);
+    let state = if let Some(store) = recovery {
+        state.with_recovery_store(store)
+    } else {
+        state
+    };
     #[cfg(feature = "billing")]
     let state = state.with_billing(billing_ctx);
+
+    let recovery_state = state.clone();
+    let recovery_report = tokio::task::spawn_blocking(move || recovery_state.reconcile_restart())
+        .await
+        .map_err(|error| -> Box<dyn std::error::Error> { error.into() })??;
+    for outcome in &recovery_report.outcomes {
+        match outcome.decision {
+            control_plane::RecoveryDecision::Recreated => info!(
+                kind = ?outcome.kind,
+                previous_id = outcome.previous_id,
+                current_id = outcome.current_id,
+                reason = %outcome.reason,
+                "restart recovery: recreated"
+            ),
+            control_plane::RecoveryDecision::Expired => warn!(
+                kind = ?outcome.kind,
+                previous_id = outcome.previous_id,
+                reason = %outcome.reason,
+                "restart recovery: expired"
+            ),
+            control_plane::RecoveryDecision::Unrecoverable => warn!(
+                kind = ?outcome.kind,
+                previous_id = outcome.previous_id,
+                reason = %outcome.reason,
+                "restart recovery: unrecoverable"
+            ),
+        }
+    }
+    info!(
+        recreated = recovery_report.recreated(),
+        expired = recovery_report.expired(),
+        unrecoverable = recovery_report.unrecoverable(),
+        "restart recovery reconciliation complete"
+    );
 
     // Metered-billing reporter. Off by default. Enabled when
     // NANOVM_BILLING_REPORT_SECS is set to a positive integer AND
@@ -298,6 +376,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let app = router()
         .layer(Extension(tokens))
         .layer(Extension(audit))
+        .layer(Extension(readiness))
         .with_state(state);
 
     let listener = TcpListener::bind(&addr).await?;
@@ -354,7 +433,8 @@ fn build_hypervisor() -> Result<BackendChoice, Box<dyn std::error::Error>> {
                 (std::sync::Arc::new(MockHypervisor::new()), "mock")
             }
             "fleet" => {
-                let cfg = fleet_config_from_env();
+                let cfg = fleet_config_from_env()?;
+                check_fleet_binaries(&cfg)?;
                 info!(
                     jailer = %cfg.jailer_binary.display(),
                     worker = %cfg.vmm_child_binary.display(),
@@ -390,52 +470,99 @@ fn build_hypervisor() -> Result<BackendChoice, Box<dyn std::error::Error>> {
     Ok((hv, label))
 }
 
+/// Collect the directories backing every state path the operator has
+/// configured through the environment.
+fn readiness_from_env() -> Result<control_plane::Readiness, Box<dyn std::error::Error>> {
+    use std::path::Path;
+    let env = |name: &str| std::env::var(name).ok().filter(|v| !v.trim().is_empty());
+    let mut r = control_plane::Readiness::new();
+    for name in [
+        "NANOVM_AUDIT_LOG",
+        "NANOVM_TOKEN_STORE_PATH",
+        control_plane::ENV_STATE_PATH,
+    ] {
+        if let Some(p) = env(name) {
+            r.require_parent_of(Path::new(&p));
+        }
+    }
+    if let Some(p) = env("NANOVM_OWNERSHIP_STORE") {
+        r.require_parent_of(Path::new(p.strip_prefix("sqlite://").unwrap_or(&p)));
+    }
+    if let Some(p) = env("NANOVM_SNAPSHOT_STORE") {
+        if let Some(dir) = p.strip_prefix("file://") {
+            r.require_dir(Path::new(dir));
+        }
+    }
+    if env("NANOVM_BACKEND").as_deref() == Some("fleet") {
+        let cfg = fleet_config_from_env()?;
+        r.require_dir(&cfg.socket_dir);
+        r.require_dir(&cfg.snapshot_root);
+    }
+    Ok(r)
+}
+
+/// Parse an optional numeric env var. Unset / empty → `None`; a value
+/// that does not parse is a startup error rather than being ignored, so
+/// a typo in a chart value cannot silently disable a resource cap.
+fn parse_env_num<T: std::str::FromStr>(name: &str) -> Result<Option<T>, String> {
+    match std::env::var(name) {
+        Ok(v) if !v.trim().is_empty() => v
+            .trim()
+            .parse::<T>()
+            .map(Some)
+            .map_err(|_| format!("{name}={v:?} is not a valid number")),
+        _ => Ok(None),
+    }
+}
+
 /// Translate `NANOVM_FLEET_*` env vars into a [`FleetConfig`].
-/// Missing values fall back to the [`FleetConfig::default`] shape.
-fn fleet_config_from_env() -> nanovm_fleet::FleetConfig {
+/// Missing values fall back to the [`FleetConfig::default`] shape;
+/// malformed numbers are errors.
+fn fleet_config_from_env() -> Result<nanovm_fleet::FleetConfig, String> {
     use std::path::PathBuf;
     let mut cfg = nanovm_fleet::FleetConfig::default();
-    if let Ok(p) = std::env::var("NANOVM_FLEET_JAILER_BINARY") {
-        if !p.is_empty() {
-            cfg.jailer_binary = PathBuf::from(p);
+    let path_env = |name: &str| std::env::var(name).ok().filter(|p| !p.is_empty());
+    if let Some(p) = path_env("NANOVM_FLEET_JAILER_BINARY") {
+        cfg.jailer_binary = PathBuf::from(p);
+    }
+    if let Some(p) = path_env("NANOVM_FLEET_VMM_CHILD_BINARY") {
+        cfg.vmm_child_binary = PathBuf::from(p);
+    }
+    if let Some(p) = path_env("NANOVM_FLEET_SOCKET_DIR") {
+        cfg.socket_dir = PathBuf::from(p);
+    }
+    if let Some(p) = path_env("NANOVM_FLEET_SNAPSHOT_ROOT") {
+        cfg.snapshot_root = PathBuf::from(p);
+    }
+    if let Some(n) = parse_env_num::<usize>("NANOVM_FLEET_WARM_POOL_SIZE")? {
+        cfg.warm_pool_size = n;
+    }
+    cfg.default_memory_limit_mib = parse_env_num::<u64>("NANOVM_FLEET_MEMORY_LIMIT_MIB")?;
+    cfg.default_cpu_quota_pct = parse_env_num::<u32>("NANOVM_FLEET_CPU_QUOTA_PCT")?;
+    if let Some(p) = path_env("NANOVM_FLEET_CGROUP_PARENT") {
+        cfg.cgroup_parent = Some(PathBuf::from(p));
+    }
+    Ok(cfg)
+}
+
+/// The fleet backend must not start half-configured: both helper
+/// binaries have to exist and be executable before we accept traffic.
+fn check_fleet_binaries(cfg: &nanovm_fleet::FleetConfig) -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt;
+    for (label, path) in [
+        ("NANOVM_FLEET_JAILER_BINARY", &cfg.jailer_binary),
+        ("NANOVM_FLEET_VMM_CHILD_BINARY", &cfg.vmm_child_binary),
+    ] {
+        let meta =
+            std::fs::metadata(path).map_err(|e| format!("{label}={}: {e}", path.display()))?;
+        if !meta.is_file() || meta.permissions().mode() & 0o111 == 0 {
+            return Err(format!(
+                "{label}={} is not an executable file",
+                path.display()
+            ));
         }
     }
-    if let Ok(p) = std::env::var("NANOVM_FLEET_VMM_CHILD_BINARY") {
-        if !p.is_empty() {
-            cfg.vmm_child_binary = PathBuf::from(p);
-        }
-    }
-    if let Ok(p) = std::env::var("NANOVM_FLEET_SOCKET_DIR") {
-        if !p.is_empty() {
-            cfg.socket_dir = PathBuf::from(p);
-        }
-    }
-    if let Ok(p) = std::env::var("NANOVM_FLEET_SNAPSHOT_ROOT") {
-        if !p.is_empty() {
-            cfg.snapshot_root = PathBuf::from(p);
-        }
-    }
-    if let Ok(n) = std::env::var("NANOVM_FLEET_WARM_POOL_SIZE") {
-        if let Ok(n) = n.parse::<usize>() {
-            cfg.warm_pool_size = n;
-        }
-    }
-    if let Ok(n) = std::env::var("NANOVM_FLEET_MEMORY_LIMIT_MIB") {
-        if let Ok(n) = n.parse::<u64>() {
-            cfg.default_memory_limit_mib = Some(n);
-        }
-    }
-    if let Ok(n) = std::env::var("NANOVM_FLEET_CPU_QUOTA_PCT") {
-        if let Ok(n) = n.parse::<u32>() {
-            cfg.default_cpu_quota_pct = Some(n);
-        }
-    }
-    if let Ok(p) = std::env::var("NANOVM_FLEET_CGROUP_PARENT") {
-        if !p.is_empty() {
-            cfg.cgroup_parent = Some(PathBuf::from(p));
-        }
-    }
-    cfg
+    Ok(())
 }
 
 /// Bootstrap tracing. Honours `RUST_LOG` for level filtering (default

@@ -194,6 +194,63 @@ fn restore_roundtrips_via_export_and_adopt_to_a_fresh_worker() {
 }
 
 #[test]
+fn adopted_snapshot_survives_original_worker_destroy() {
+    let dir = tempfile::tempdir().unwrap();
+    let fleet = make_fleet(dir.path());
+    let vm = fleet.create_vm(&VmConfig::default()).expect("create_vm");
+    fleet.start(vm.id).expect("start");
+    let original = fleet.snapshot(vm.id).expect("snapshot");
+    let export_dir = fleet
+        .snapshot_export_dir(original)
+        .expect("export dir")
+        .expect("on-disk snapshot");
+
+    let adopted = fleet.snapshot_adopt(&export_dir).expect("adopt");
+    assert_eq!(fleet.list_vms().unwrap().len(), 1, "keeper is not a VM");
+    assert!(matches!(
+        fleet.destroy(vm_core::VmId(2)).unwrap_err(),
+        vm_core::VmError::UnknownVm(_)
+    ));
+    fleet.destroy(vm.id).expect("destroy original worker");
+    assert!(fleet.list_vms().unwrap().is_empty());
+    assert!(
+        fleet.list_snapshots().unwrap().contains(&original),
+        "source VM snapshots must survive worker destruction"
+    );
+
+    let restored = fleet.restore(adopted).expect("restore adopted snapshot");
+    assert_eq!(fleet.list_vms().unwrap().len(), 1);
+    fleet.destroy(restored.id).expect("destroy restored");
+    fleet.delete_snapshot(adopted).expect("delete adopted");
+    fleet.delete_snapshot(original).expect("delete promoted");
+    assert!(fleet.list_snapshots().unwrap().is_empty());
+}
+
+#[test]
+fn deleting_one_promoted_snapshot_keeps_shared_keeper_routes_alive() {
+    let dir = tempfile::tempdir().unwrap();
+    let fleet = make_fleet(dir.path());
+    let vm = fleet.create_vm(&VmConfig::default()).expect("create_vm");
+    fleet.start(vm.id).expect("start");
+    let first = fleet.snapshot(vm.id).expect("first snapshot");
+    let second = fleet.snapshot(vm.id).expect("second snapshot");
+
+    fleet.destroy(vm.id).expect("destroy source VM");
+    fleet
+        .delete_snapshot(first)
+        .expect("delete first promoted snapshot");
+    let restored = fleet
+        .restore(second)
+        .expect("second promoted snapshot remains usable");
+
+    fleet.destroy(restored.id).expect("destroy restored VM");
+    fleet
+        .delete_snapshot(second)
+        .expect("delete second snapshot");
+    assert!(fleet.list_snapshots().unwrap().is_empty());
+}
+
+#[test]
 fn destroy_unknown_vm_returns_unknown_vm() {
     let dir = tempfile::tempdir().unwrap();
     let fleet = make_fleet(dir.path());
@@ -242,4 +299,118 @@ fn fleet_drop_kills_lingering_workers() {
         "socket {} should be cleaned up by Worker::Drop",
         socket.display()
     );
+}
+
+#[test]
+fn crashed_worker_is_reaped_and_all_routes_are_evicted() {
+    let dir = tempfile::tempdir().unwrap();
+    let fleet = make_fleet(dir.path());
+    let vm = fleet.create_vm(&VmConfig::default()).expect("create_vm");
+    let snapshot = fleet.snapshot(vm.id).expect("snapshot");
+    let pid = fleet.worker_pid(vm.id).expect("worker pid");
+
+    let status = std::process::Command::new("kill")
+        .arg("-KILL")
+        .arg(pid.to_string())
+        .status()
+        .expect("invoke kill");
+    assert!(status.success());
+    std::thread::sleep(Duration::from_millis(100));
+
+    let error = fleet
+        .state(vm.id)
+        .expect_err("crashed worker state must fail");
+    assert!(matches!(error, vm_core::VmError::Backend(_)));
+    assert_eq!(fleet.worker_count(), 0);
+    assert_eq!(fleet.snapshot_route_count(), 0);
+    assert!(fleet.list_vms().unwrap().is_empty());
+    assert!(fleet.list_snapshots().unwrap().is_empty());
+    assert!(
+        !Path::new(&format!("/proc/{pid}")).exists(),
+        "crashed worker {pid} was not reaped"
+    );
+    let socket = dir
+        .path()
+        .join("sockets")
+        .join(format!("vm-{}.sock", vm.id.0));
+    assert!(!socket.exists(), "crashed worker socket leaked");
+    assert!(matches!(
+        fleet.delete_snapshot(snapshot),
+        Err(vm_core::VmError::UnknownSnapshot(id)) if id == snapshot
+    ));
+}
+
+fn process_fd_count() -> usize {
+    fs::read_dir("/proc/self/fd").unwrap().count()
+}
+
+fn process_thread_count() -> usize {
+    fs::read_dir("/proc/self/task").unwrap().count()
+}
+
+#[test]
+fn repeated_worker_lifecycle_does_not_leak_fds_sockets_or_threads() {
+    const CHILD_ENV: &str = "NANOVM_FLEET_LEAK_TEST_CHILD";
+    if std::env::var_os(CHILD_ENV).is_none() {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("--exact")
+            .arg("repeated_worker_lifecycle_does_not_leak_fds_sockets_or_threads")
+            .arg("--nocapture")
+            .arg("--test-threads=1")
+            .env(CHILD_ENV, "1")
+            .status()
+            .expect("run isolated fleet leak test");
+        assert!(status.success(), "isolated fleet leak test failed");
+        return;
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let fleet = make_fleet(dir.path());
+    let fd_baseline = process_fd_count();
+    let thread_baseline = process_thread_count();
+
+    for _ in 0..40 {
+        let vm = fleet.create_vm(&VmConfig::default()).expect("create_vm");
+        fleet.destroy(vm.id).expect("destroy");
+    }
+
+    assert_eq!(fleet.worker_count(), 0);
+    assert_eq!(
+        fs::read_dir(dir.path().join("sockets"))
+            .unwrap()
+            .filter_map(Result::ok)
+            .count(),
+        0,
+        "worker sockets leaked"
+    );
+    assert!(
+        process_fd_count() <= fd_baseline + 2,
+        "fd leak: baseline={fd_baseline}, current={}",
+        process_fd_count()
+    );
+    assert!(
+        process_thread_count() <= thread_baseline + 2,
+        "thread leak: baseline={thread_baseline}, current={}",
+        process_thread_count()
+    );
+}
+
+#[test]
+fn repeated_cross_worker_restore_remains_stable() {
+    let dir = tempfile::tempdir().unwrap();
+    let fleet = make_fleet(dir.path());
+    let vm = fleet.create_vm(&VmConfig::default()).expect("create_vm");
+    fleet.start(vm.id).expect("start");
+    let snapshot = fleet.snapshot(vm.id).expect("snapshot");
+
+    for _ in 0..16 {
+        let restored = fleet.restore(snapshot).expect("restore");
+        assert_ne!(restored.id, vm.id);
+        fleet.destroy(restored.id).expect("destroy restored");
+    }
+
+    fleet.destroy(vm.id).expect("destroy source");
+    fleet.delete_snapshot(snapshot).expect("delete snapshot");
+    assert_eq!(fleet.worker_count(), 0);
+    assert_eq!(fleet.snapshot_route_count(), 0);
 }

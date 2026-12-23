@@ -1,7 +1,7 @@
 # nanovm-web
 
 Public site for [rust-nano-vm](https://github.com/ip888/rust-nano-vm) —
-landing page today, interactive playground in weeks 3–4.
+product overview and the public JVM Cold-Start Feasibility Assessment.
 
 ## Local development
 
@@ -11,7 +11,19 @@ Requires Node 20+.
 cd web
 npm install
 npm run dev        # http://localhost:3000
+npm run lint
+npm test
+npm run typecheck
 ```
+
+The assessment form works without configuration by opening a prefilled email
+to `support@nanovm.app`; sending that email completes submission. Copy
+[`.env.example`](.env.example) to `.env.local` only when testing optional
+webhook delivery. Webhook configuration is server-only; do not prefix secrets
+with `NEXT_PUBLIC_`. See
+[`docs/commercial-lead-automation.md`](../docs/commercial-lead-automation.md)
+for the payload, provider-neutral receiver workflow, and exact environment
+variables.
 
 ## Deployment
 
@@ -25,18 +37,26 @@ runs on every merge to `main` touching `web/**`.
 ```
 web/
 ├── app/
+│   ├── api/assessment/
+│   │   └── route.ts            optional webhook intake
 │   ├── components/
-│   │   ├── GitHubStats.tsx    live repo stats (ISR, 60 s)
-│   │   └── PlaygroundTeaser.tsx  week-by-week rollout tracker
+│   │   └── GitHubStats.tsx    live repo stats (ISR, 60 s)
+│   ├── assessment/
+│   │   ├── AssessmentLeadForm.tsx
+│   │   ├── success/page.tsx
+│   │   └── page.tsx           paid assessment scope and process
+│   ├── lib/
+│   │   └── assessment-lead.ts validation, limits, delivery
 │   ├── globals.css            design tokens + Tailwind v4
 │   ├── layout.tsx             root layout + metadata
 │   └── page.tsx               landing page
+├── public/
+│   └── jvm-cold-start-feasibility-assessment.txt
 ├── package.json
 ├── next.config.ts             output: "standalone" for Fly deploy
 ├── postcss.config.js          @tailwindcss/postcss
 └── tsconfig.json
 ```
 
-Deliberately minimal — every week ships one visible change so
-contributors can watch functionality land rather than get a big
-launch at the end.
+The site intentionally describes measured prototype results rather than
+universal compatibility, hosted SaaS, or production service guarantees.

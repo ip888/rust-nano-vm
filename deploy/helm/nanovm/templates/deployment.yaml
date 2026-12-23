@@ -1,12 +1,10 @@
-{{/*
-Guard: kvm.enabled (hostPath /dev/kvm) and kvm.devicePluginRequest
-(kubelet device-plugin resource) are mutually exclusive shapes. Fail
-fast at render time if both are set so the operator doesn't get a
-confused running pod.
-*/}}
-{{- if and .Values.kvm.enabled (gt (int .Values.kvm.devicePluginRequest) 0) -}}
-{{- fail "kvm.enabled and kvm.devicePluginRequest are mutually exclusive — pick exactly one" -}}
-{{- end -}}
+{{- include "nanovm.validate" . -}}
+{{- $backend := .Values.config.backend | default "mock" -}}
+{{- $fleet := eq $backend "fleet" -}}
+{{- /* /dev/kvm is only wired when the fleet backend will actually use it. */ -}}
+{{- $hostKvm := and $fleet .Values.kvm.enabled -}}
+{{- $pluginKvm := and $fleet (gt (int .Values.kvm.devicePluginRequest) 0) -}}
+{{- $stateDir := "/var/lib/nanovm" -}}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -15,6 +13,10 @@ metadata:
     {{- include "nanovm.labels" . | nindent 4 }}
 spec:
   replicas: {{ .Values.replicaCount }}
+  # Single-writer state (SQLite ownership DB, recovery journal) on a
+  # ReadWriteOnce volume: never run old and new pods side by side.
+  strategy:
+    type: Recreate
   selector:
     matchLabels:
       {{- include "nanovm.selectorLabels" . | nindent 6 }}
@@ -26,9 +28,8 @@ spec:
         # Roll the deployment when the tokens secret changes.
         checksum/tokens-secret: {{ include (print $.Template.BasePath "/secret.yaml") . | sha256sum }}
     spec:
-      {{- if and .Values.kvm.enabled (gt (int .Values.kvm.devicePluginRequest) 0) }}
-      {{- fail "Values.kvm.enabled and Values.kvm.devicePluginRequest are mutually exclusive; enable exactly one" }}
-      {{- end }}
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: {{ .Values.terminationGracePeriodSeconds }}
       securityContext:
         {{- toYaml .Values.podSecurityContext | nindent 8 }}
       {{- with .Values.nodeSelector }}
@@ -56,12 +57,37 @@ spec:
           env:
             - name: RUST_LOG
               value: {{ .Values.config.rustLog | quote }}
+            - name: NANOVM_LOG_FORMAT
+              value: {{ .Values.config.logFormat | quote }}
             - name: NANOVM_CONTROL_PLANE_ADDR
               value: "0.0.0.0:8080"
             - name: NANOVM_FORK_RPS
               value: {{ .Values.config.forkQuotaPerSec | quote }}
+            # Always explicit so the pod never inherits the image default.
+            - name: NANOVM_BACKEND
+              value: {{ $backend | quote }}
+            - name: NANOVM_BACKEND_LABEL
+              value: {{ ternary "kvm-fleet" "mock" $fleet | quote }}
+            {{- with .Values.config.auditPath }}
             - name: NANOVM_AUDIT_LOG
-              value: {{ .Values.config.auditPath | quote }}
+              value: {{ . | quote }}
+            {{- end }}
+            {{- with .Values.config.tokenStorePath }}
+            - name: NANOVM_TOKEN_STORE_PATH
+              value: {{ . | quote }}
+            {{- end }}
+            {{- with .Values.config.ownershipStore }}
+            - name: NANOVM_OWNERSHIP_STORE
+              value: {{ . | quote }}
+            {{- end }}
+            {{- with .Values.config.recoveryStatePath }}
+            - name: NANOVM_RECOVERY_STATE_PATH
+              value: {{ . | quote }}
+            {{- end }}
+            {{- with .Values.config.snapshotStore }}
+            - name: NANOVM_SNAPSHOT_STORE
+              value: {{ . | quote }}
+            {{- end }}
             {{- if .Values.config.sandboxSnapshotId }}
             - name: NANOVM_SANDBOX_SNAPSHOT_ID
               value: {{ .Values.config.sandboxSnapshotId | quote }}
@@ -70,30 +96,18 @@ spec:
             - name: NANOVM_WARM_POOL_PER_SNAPSHOT
               value: {{ .Values.config.warmPoolPerSnapshot | quote }}
             {{- end }}
-            {{- if .Values.config.snapshotStore }}
-            - name: NANOVM_SNAPSHOT_STORE
-              value: {{ .Values.config.snapshotStore | quote }}
-            {{- end }}
-            {{- if .Values.config.tokenStorePath }}
-            - name: NANOVM_TOKEN_STORE_PATH
-              value: {{ .Values.config.tokenStorePath | quote }}
-            {{- end }}
-            {{- if .Values.config.backend }}
-            - name: NANOVM_BACKEND
-              value: {{ .Values.config.backend | quote }}
-            {{- end }}
-            {{- if eq (default "mock" .Values.config.backend) "fleet" }}
+            {{- if $fleet }}
+            {{- with .Values.config.fleet }}
             - name: NANOVM_FLEET_JAILER_BINARY
               value: "/usr/local/bin/nanovm-jailer"
             - name: NANOVM_FLEET_VMM_CHILD_BINARY
               value: "/usr/local/bin/nanovm-vmm-child"
-            {{- with .Values.config.fleet }}
             - name: NANOVM_FLEET_SOCKET_DIR
-              value: {{ .socketDir | default "/var/run/nanovm" | quote }}
+              value: {{ .socketDir | quote }}
             - name: NANOVM_FLEET_SNAPSHOT_ROOT
-              value: {{ .snapshotRoot | default "/var/lib/nanovm/fleet-snapshots" | quote }}
+              value: {{ .snapshotRoot | quote }}
             - name: NANOVM_FLEET_WARM_POOL_SIZE
-              value: {{ .warmPoolSize | default 0 | quote }}
+              value: {{ .warmPoolSize | quote }}
             {{- if .memoryLimitMib }}
             - name: NANOVM_FLEET_MEMORY_LIMIT_MIB
               value: {{ .memoryLimitMib | quote }}
@@ -108,11 +122,17 @@ spec:
             {{- end }}
             {{- end }}
             {{- end }}
+            {{- with .Values.extraEnv }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
           envFrom:
             - secretRef:
                 name: {{ include "nanovm.secretName" . }}
+            {{- with .Values.extraEnvFrom }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
           {{- $resources := deepCopy .Values.resources }}
-          {{- if gt (int .Values.kvm.devicePluginRequest) 0 }}
+          {{- if $pluginKvm }}
           {{- $kvmReq := int .Values.kvm.devicePluginRequest }}
           {{- $_ := set $resources "limits" (merge (default (dict) (get $resources "limits")) (dict "devices.kvm.com/kvm" $kvmReq)) }}
           {{- $_ := set $resources "requests" (merge (default (dict) (get $resources "requests")) (dict "devices.kvm.com/kvm" $kvmReq)) }}
@@ -120,43 +140,63 @@ spec:
           resources:
             {{- toYaml $resources | nindent 12 }}
           volumeMounts:
-            - name: audit-log
-              mountPath: /var/log/nanovm
-            {{- if .Values.kvm.enabled }}
+            # The root filesystem is read-only; every writable path is a
+            # volume. /var/lib/nanovm holds tokens, ownership DB, recovery
+            # journal, audit log, snapshots and fleet snapshot backing files.
+            - name: state
+              mountPath: {{ $stateDir }}
+            - name: tmp
+              mountPath: /tmp
+            {{- if $hostKvm }}
             - name: dev-kvm
               mountPath: /dev/kvm
             {{- end }}
-            {{- if eq (default "mock" .Values.config.backend) "fleet" }}
+            {{- if $fleet }}
             - name: fleet-sockets
-              mountPath: {{ .Values.config.fleet.socketDir | default "/var/run/nanovm" | quote }}
-            - name: fleet-snapshots
-              mountPath: {{ .Values.config.fleet.snapshotRoot | default "/var/lib/nanovm/fleet-snapshots" | quote }}
+              mountPath: {{ .Values.config.fleet.socketDir | quote }}
             {{- end }}
+          # Slow recovery/fleet start-up is absorbed by the startup probe so
+          # liveness can stay tight afterwards.
+          startupProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 2
+            failureThreshold: {{ .Values.probes.startupFailureThreshold }}
+          # Liveness = process answers. It must NOT depend on storage, or a
+          # full/detached volume would restart-loop the pod.
           livenessProbe:
             httpGet:
               path: /healthz
               port: http
-            initialDelaySeconds: 2
             periodSeconds: 10
+            timeoutSeconds: 3
             failureThreshold: 3
+          # Readiness = configured state directories are writable.
           readinessProbe:
             httpGet:
-              path: /healthz
+              path: /readyz
               port: http
-            initialDelaySeconds: 1
             periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 2
       volumes:
-        - name: audit-log
+        - name: state
+          {{- if .Values.persistence.enabled }}
+          persistentVolumeClaim:
+            claimName: {{ include "nanovm.claimName" . }}
+          {{- else }}
           emptyDir: {}
-        {{- if .Values.kvm.enabled }}
+          {{- end }}
+        - name: tmp
+          emptyDir: {}
+        {{- if $hostKvm }}
         - name: dev-kvm
           hostPath:
             path: /dev/kvm
             type: CharDevice
         {{- end }}
-        {{- if eq (default "mock" .Values.config.backend) "fleet" }}
+        {{- if $fleet }}
         - name: fleet-sockets
-          emptyDir: {}
-        - name: fleet-snapshots
           emptyDir: {}
         {{- end }}

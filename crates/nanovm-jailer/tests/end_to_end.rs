@@ -134,6 +134,22 @@ fn make_worker_stub(dir: &Path, signal_path: &Path) -> PathBuf {
     script
 }
 
+fn make_oom_worker_stub(dir: &Path, signal_path: &Path) -> PathBuf {
+    let script = dir.join("oom-worker.sh");
+    let body = format!(
+        "#!/bin/sh\n\
+         set -e\n\
+         touch {signal}.ready\n\
+         exec awk 'BEGIN {{ for (i = 0; i < 33554432; i++) values[i] = i }}'\n",
+        signal = signal_path.display(),
+    );
+    fs::write(&script, body).expect("write oom worker stub");
+    let mut perm = fs::metadata(&script).unwrap().permissions();
+    perm.set_mode(0o755);
+    fs::set_permissions(&script, perm).unwrap();
+    script
+}
+
 /// Poll for a file to appear, up to `timeout`. Returns true if it
 /// showed up, false on timeout.
 fn wait_for(path: &Path, timeout: Duration) -> bool {
@@ -184,29 +200,19 @@ fn jailer_applies_caps_and_execs_into_worker() {
         .expect("spawn jailer");
 
     let ready = signal.with_extension("ready");
-    let ok = wait_for(&ready, Duration::from_secs(5));
-    if !ok {
+    if !wait_for(&ready, Duration::from_secs(5)) {
         let _ = child.kill();
         let _ = fs::remove_dir(&cgroup_dir);
         panic!("worker stub never signalled ready (timeout)");
     }
 
-    // Read kernel-recorded caps from the cgroup the jailer created.
-    let mem_path = cgroup_dir.join("memory.max");
-    let cpu_path = cgroup_dir.join("cpu.max");
-    let mem_raw = fs::read_to_string(&mem_path).expect("read memory.max");
-    let cpu_raw = fs::read_to_string(&cpu_path).expect("read cpu.max");
-
-    // memory.max should be exactly memory_mib * 1 MiB.
-    let want_bytes = memory_mib * 1024 * 1024;
+    let mem_raw = fs::read_to_string(cgroup_dir.join("memory.max")).expect("read memory.max");
+    let cpu_raw = fs::read_to_string(cgroup_dir.join("cpu.max")).expect("read cpu.max");
     assert_eq!(
         mem_raw.trim(),
-        want_bytes.to_string(),
-        "kernel-recorded memory.max ({mem_raw:?}) != requested {want_bytes}"
+        (memory_mib * 1024 * 1024).to_string(),
+        "kernel-recorded memory.max ({mem_raw:?}) != requested {memory_mib} MiB"
     );
-
-    // cpu.max format: "<quota_us> <period_us>". Period is 100_000
-    // (the kernel default the jailer hard-codes).
     let want_quota_us = (u64::from(cpu_quota_pct) * 100_000) / 100;
     assert_eq!(
         cpu_raw.trim(),
@@ -214,7 +220,6 @@ fn jailer_applies_caps_and_execs_into_worker() {
         "kernel-recorded cpu.max ({cpu_raw:?}) != requested"
     );
 
-    // Worker's own cgroup path should end with nanovm-vm-<id>.
     let worker_cgroup =
         fs::read_to_string(signal.with_extension("path")).expect("read worker cgroup");
     assert!(
@@ -224,14 +229,70 @@ fn jailer_applies_caps_and_execs_into_worker() {
         "worker landed in unexpected cgroup: {worker_cgroup:?}"
     );
 
-    // Cleanup: kill the stub, then drop the cgroup.
     let _ = child.kill();
     let _ = child.wait();
-    // The cgroup can't be rmdir'd while a process is still in it;
-    // small delay + retry covers the reaper race.
     let mut tries = 0;
     while tries < 20 && fs::remove_dir(&cgroup_dir).is_err() {
         std::thread::sleep(Duration::from_millis(50));
         tries += 1;
     }
+}
+
+#[test]
+fn jailer_memory_cap_contains_worker_oom_and_leaves_cgroup_cleanable() {
+    let Some(parent) = host_supports_test() else {
+        return;
+    };
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let signal = dir.path().join("oom-signal");
+    let worker = make_oom_worker_stub(dir.path(), &signal);
+    let vm_id: u64 = (std::process::id() as u64) * 1_000_000 + 84;
+    let cgroup_dir = parent.join(format!("nanovm-vm-{vm_id}"));
+    let _ = fs::remove_dir(&cgroup_dir);
+
+    let mut child = Command::new(jailer_binary())
+        .arg("--vm-id")
+        .arg(vm_id.to_string())
+        .arg("--memory-limit-mib")
+        .arg("16")
+        .arg("--vmm-child-binary")
+        .arg(&worker)
+        .arg("--socket")
+        .arg(dir.path().join("vm.sock"))
+        .stdout(Stdio::null())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .expect("spawn jailer");
+
+    assert!(
+        wait_for(&signal.with_extension("ready"), Duration::from_secs(5)),
+        "oom worker never started"
+    );
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let status = loop {
+        if let Some(status) = child.try_wait().expect("wait for oom worker") {
+            break status;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "oom worker did not exit under memory cap"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    assert!(
+        !status.success(),
+        "memory-hungry worker unexpectedly succeeded"
+    );
+
+    let events =
+        fs::read_to_string(cgroup_dir.join("memory.events")).expect("read memory.events after OOM");
+    let oom_kill = events
+        .lines()
+        .find_map(|line| line.strip_prefix("oom_kill "))
+        .and_then(|value| value.parse::<u64>().ok())
+        .unwrap_or(0);
+    assert!(oom_kill > 0, "worker exit was not a cgroup OOM: {events}");
+
+    fs::remove_dir(&cgroup_dir).expect("empty cgroup is removable after OOM");
 }

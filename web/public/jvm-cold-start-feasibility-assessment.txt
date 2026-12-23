@@ -1,0 +1,52 @@
+JVM COLD-START FEASIBILITY ASSESSMENT
+
+Purpose
+A paid, fixed-scope technical assessment for one representative Java
+workload. It tests whether KVM snapshot/restore and fork-many can reduce
+startup latency in the customer's agreed non-production environment.
+Scope, commercial terms, data handling, and acceptance criteria are agreed
+before work begins.
+
+Current evidence
+The public JVM prototype is Spring Boot 3.x Spring Petclinic with JDK 21 on
+Linux x86_64 and KVM. A warmed snapshot restored 20 forks at 3.37 ms p50 with
+zero failures in that measurement run. This is a prototype result, not a
+compatibility or latency guarantee for another workload.
+
+Prerequisites
+* One representative workload with a reproducible build and readiness check.
+* Linux x86_64 with Intel VT-x or AMD-V, /dev/kvm, and delegated cgroup v2
+  support for KVM fleet testing.
+* Permission to run the workload and collect measurements in an agreed
+  non-production environment.
+* An explicit scenario and measurable success criteria.
+
+Deliverables
+* Feasibility verdict for the scoped workload.
+* Cold-boot versus warm snapshot/restore measurements with full environment
+  context.
+* Reproducible benchmark record and warmup/readiness assumptions.
+* Prioritized compatibility, networking, storage, security, and operations
+  constraints.
+* Recommended next step.
+
+Process
+1. Qualification: verify prerequisites and narrow the scope.
+2. Reproduction: run the workload in the agreed lab.
+3. Warmup and measurement: compare cold start with restored forks.
+4. Readout: deliver findings, limitations, risks, and recommendation.
+
+Exclusions
+No guarantee for every JDK, framework, dependency, JVM option, or app.
+No production deployment or hardening, application remediation, production
+SLA, guaranteed latency, availability commitment, hosted upload, hosted code
+execution, multi-tenant SaaS, or self-service provisioning. Database and
+third-party licensing/compliance work remain with the customer.
+
+Contact
+Describe the workload, current baseline, target environment, readiness
+signal, and one measurable success criterion:
+support@nanovm.app
+
+Details: https://nanovm.app/assessment
+Evidence: https://github.com/ip888/rust-nano-vm/blob/main/BENCHMARKS.md

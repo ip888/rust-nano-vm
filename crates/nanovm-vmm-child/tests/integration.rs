@@ -118,11 +118,15 @@ async fn full_vm_lifecycle_round_trips_over_the_socket() {
         other => panic!("expected VmHandle, got {other:?}"),
     };
 
-    // Start → Empty. Then a State read should report Running.
-    assert_eq!(
-        roundtrip(&mut stream, Request::Start { id: vm_id }).await,
-        Response::Empty
-    );
+    // Start returns a fresh handle so the fleet can refresh rebuilt
+    // endpoints. Then a State read should report Running.
+    match roundtrip(&mut stream, Request::Start { id: vm_id }).await {
+        Response::VmHandle(handle) => {
+            assert_eq!(handle.id, vm_id);
+            assert_eq!(handle.state, VmState::Running);
+        }
+        other => panic!("expected VmHandle, got {other:?}"),
+    }
     let r = roundtrip(&mut stream, Request::State { id: vm_id }).await;
     assert_eq!(
         r,

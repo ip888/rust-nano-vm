@@ -15,6 +15,41 @@ env:
   RUST_BACKTRACE: 1
 
 jobs:
+  java-sdk:
+    name: Java 17 SDK
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: maven
+          cache-dependency-path: clients/java/pom.xml
+      - name: Test Java SDK
+        working-directory: clients/java
+        run: mvn -B verify
+      - name: Maven publication dry-run
+        working-directory: clients/java
+        run: mvn -B deploy -DaltDeploymentRepository=local::default::file:target/repository
+      - uses: gradle/actions/setup-gradle@v5
+        with:
+          gradle-version: '8.14.3'
+      - name: Gradle tests and publication dry-run
+        working-directory: clients/java
+        run: |
+          gradle --no-daemon test publishToMavenLocal
+          test -f "$HOME/.m2/repository/app/nanovm/nanovm-java/0.0.3/nanovm-java-0.0.3.module"
+      - name: Test Testcontainers driver with Maven
+        working-directory: clients/java-testcontainers
+        run: mvn -B install
+      - name: Test Testcontainers driver with Gradle
+        working-directory: clients/java-testcontainers
+        run: gradle --no-daemon test publishToMavenLocal
+      - name: Compile JUnit/Testcontainers example
+        working-directory: clients/java-testcontainers/examples/junit
+        run: mvn -B test-compile
+
   fmt:
     name: rustfmt
     runs-on: ubuntu-latest
@@ -64,8 +99,60 @@ jobs:
         run: cargo build --workspace --locked
       - name: cargo test
         run: cargo test --workspace
+      - name: Check generated OpenAPI
+        run: |
+          cargo run -p control-plane --bin nanovm-openapi > /tmp/nanovm-openapi.json
+          diff -u docs/openapi.json /tmp/nanovm-openapi.json
       # The `kvm` feature is NOT exercised in CI — GitHub runners don't
       # expose /dev/kvm. M1+ will wire up a self-hosted KVM runner.
+
+  soak-failure:
+    name: soak and failure gate
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install toolchain
+        run: rustup show
+      - uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-soak-${{ hashFiles('**/Cargo.lock', 'rust-toolchain.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-soak-
+      - name: Run stage 4 gate
+        run: bash scripts/soak-failure-gate.sh
+
+  production-gate:
+    name: production image and helm gate
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install toolchain
+        run: rustup show
+      - uses: azure/setup-helm@v4
+        with:
+          version: v3.16.4
+      - name: Static + chart gate
+        run: REQUIRE_HELM=1 bash scripts/production-gate.sh
+      - name: Build KVM image (no push)
+        run: docker build -f Dockerfile.kvm -t nanovm-kvm:smoke .
+      - name: Image smoke test
+        run: bash scripts/image-smoke.sh nanovm-kvm:smoke
+      - name: Create kind cluster
+        uses: helm/kind-action@v1
+      - name: Helm install (mock backend) and rollout
+        run: |
+          kind load docker-image nanovm-kvm:smoke --name chart-testing
+          helm install nanovm deploy/helm/nanovm \
+            --set image.repository=nanovm-kvm --set image.tag=smoke \
+            --set image.pullPolicy=Never \
+            --set config.apiTokens=ci:token \
+            --wait --timeout 3m
+          helm upgrade nanovm deploy/helm/nanovm --reuse-values --set resources.limits.memory=1Gi --wait --timeout 3m
+          helm rollback nanovm 1 --wait --timeout 3m
 
   deny:
     name: cargo-deny
@@ -80,11 +167,8 @@ jobs:
           key: ${{ runner.os }}-cargo-deny-${{ hashFiles('**/Cargo.lock', 'deny.toml') }}
           restore-keys: |
             ${{ runner.os }}-cargo-deny-
-      - uses: EmbarkStudios/cargo-deny-action@v2
+      - uses: taiki-e/install-action@v2
         with:
-          # Runs all check types: advisories, licenses, bans, sources.
-          # Toolchain selection is left to the action's default (uses its
-          # bundled cargo-deny binary) so this job doesn't drift against
-          # `rust-toolchain.toml`.
-          command: check
-          log-level: warn
+          tool: cargo-deny@0.22.2
+      - name: cargo-deny
+        run: cargo deny --log-level warn check

@@ -9,9 +9,9 @@
 #      so the worker really opens `/dev/kvm` and drives KVM ioctls
 #      instead of the in-process mock. The control-plane itself has
 #      no `kvm` feature — the KVM code lives in the worker.
-#   2. Defaults `NANOVM_BACKEND=fleet` so the control-plane routes
-#      to a KVM-enabled worker per VM (rather than the in-process
-#      `MockHypervisor` the default binary uses).
+#   2. Ships fleet-capable but defaults to `NANOVM_BACKEND=mock`; the
+#      fleet backend (a KVM-enabled worker per VM) is an explicit
+#      opt-in once /dev/kvm and cgroup delegation exist.
 #   3. Runtime image switches from distroless `cc-debian12:nonroot`
 #      to `cc-debian12:debug-nonroot` so an operator can `exec` into
 #      the container during incident triage. (No package manager;
@@ -30,6 +30,7 @@
 #     --device=/dev/kvm \
 #     -p 8080:8080 \
 #     -e NANOVM_API_TOKENS=acme:tok1 \
+#     -e NANOVM_BACKEND=fleet -e NANOVM_BACKEND_LABEL=kvm-fleet \
 #     ghcr.io/ip888/nanovm-control-plane-kvm:<version>
 #
 # Hosts that need `/dev/kvm`: AWS `*.metal` instances + every modern
@@ -39,10 +40,22 @@
 #
 # Operators that don't want KVM should keep using the default
 # `Dockerfile` (mock backend); this image is the production shape
-# for the SaaS deployment.
+# for KVM-backed deployments (Helm chart: `deploy/helm/nanovm`).
 
-# ---- Stage 1: build the binary with --features kvm -------------------
-FROM rust:1.100.0-bookworm AS builder
+# Reproducibility: every base image is pinned by digest (the tag is kept
+# for humans; the digest is what the builder resolves), the Rust
+# toolchain matches `rust-toolchain.toml` (a mismatch would make rustup
+# download a different compiler at build time), dependencies are
+# `--locked`, and the kernel/rootfs fixtures are sha256-verified by
+# `tools/kvm-images/fetch.sh`. `scripts/production-gate.sh` fails CI when
+# any of these drift.
+#
+# Feature profiles are the named `production` features declared in
+# `crates/control-plane/Cargo.toml` and `crates/nanovm-vmm-child/Cargo.toml`.
+# Billing is intentionally not part of this image.
+
+# ---- Stage 1: build the binaries with the production profiles --------
+FROM rust:1.94.1-bookworm@sha256:6ae102bdbf528294bc79ad6e1fae682f6f7c2a6e6621506ba959f9685b308a55 AS builder
 
 WORKDIR /src
 
@@ -50,11 +63,11 @@ WORKDIR /src
 COPY . .
 
 RUN cargo build --release --locked \
-    --features s3,sqlite \
+    --features production \
     -p control-plane --bin nanovm-control-plane && \
     cargo build --release --locked \
     -p nanovm-jailer --bin nanovm-jailer && \
-    cargo build --release --locked --features kvm,virtio-net-smoltcp \
+    cargo build --release --locked --features production \
     -p nanovm-vmm-child --bin nanovm-vmm-child
 
 # ---- Stage 2: fetch a default kernel + rootfs ------------------------
@@ -63,14 +76,18 @@ RUN cargo build --release --locked \
 # image out of the box; operators wanting a beefier userspace override
 # `NANOVM_DEFAULT_ROOTFS_PATH` at runtime with `-v` + `-e`.
 # See tools/kvm-images/README.md for the pinning workflow.
-FROM debian:bookworm-slim AS kvm-images
+FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e AS kvm-images
 RUN apt-get update && apt-get install -y --no-install-recommends curl ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 COPY tools/kvm-images/fetch.sh /fetch.sh
 RUN sh /fetch.sh /kvm-images
+# Writable state tree for the non-root runtime user. Distroless has no
+# shell to mkdir at runtime; a mounted PVC/volume replaces this tree.
+RUN mkdir -p /state/var/lib/nanovm /state/var/run/nanovm /state/tmp \
+    && chmod 1777 /state/tmp
 
 # ---- Stage 3: runtime ------------------------------------------------
-FROM gcr.io/distroless/cc-debian12:debug-nonroot
+FROM gcr.io/distroless/cc-debian12:debug-nonroot@sha256:923320b891f20d5f4bd43ed3a72eeee2f3323d481d6f4bd8d0b2c96d1c0758bc
 
 COPY --from=builder \
      /src/target/release/nanovm-control-plane \
@@ -89,30 +106,25 @@ COPY --from=builder \
 # `NANOVM_DEFAULT_ROOTFS_PATH` at runtime.
 COPY --from=kvm-images /kvm-images/vmlinux     /usr/local/share/nanovm/vmlinux
 COPY --from=kvm-images /kvm-images/rootfs.ext4 /usr/local/share/nanovm/rootfs.ext4
+COPY --from=kvm-images --chown=65532:65532 /state/var/lib/nanovm /var/lib/nanovm
+COPY --from=kvm-images --chown=65532:65532 /state/var/run/nanovm /var/run/nanovm
+COPY --from=kvm-images /state/tmp /tmp
 
 # Bind to all interfaces by default — port mapping works out of the box.
 ENV NANOVM_CONTROL_PLANE_ADDR=0.0.0.0:8080
-# Route every VM to a spawned KVM-enabled `nanovm-vmm-child` worker
-# (via `nanovm-jailer`), rather than the in-process `MockHypervisor`
-# the mock image uses. Operators can flip this back to `mock` at
-# runtime with `-e NANOVM_BACKEND=mock`.
-ENV NANOVM_BACKEND=fleet
-# The fleet backend creates one Unix socket per VM. The default
-# `/var/run/nanovm` is not writable as the `nonroot` uid we run as
-# (65532), so the first `POST /v1/vms` would fail with `create
-# socket_dir: Permission denied`. `/tmp` is writable for everyone
-# in distroless and the sockets are per-VM ephemeral, so parking
-# them there is safe. Operators who want a persistent path can
-# override with `-e NANOVM_FLEET_SOCKET_DIR=/data/nanovm-sockets`
-# and mount a writable volume.
-ENV NANOVM_FLEET_SOCKET_DIR=/tmp/nanovm-fleet
-# `/v1/health` reports this label. The control-plane binary picks
-# `"mock"` or `"fleet"` from `NANOVM_BACKEND`; this env override
-# lets a KVM-featured deployment self-report as `"kvm-fleet"` so
-# monitoring can tell KVM-workers apart from mock-workers behind
-# the same `fleet` backend at a glance. Read by `build_hypervisor()`
-# in `crates/control-plane/src/bin/server.rs`.
-ENV NANOVM_BACKEND_LABEL=kvm-fleet
+# The fleet backend is opt-in: it needs /dev/kvm plus a writable, delegated
+# cgroup tree, which this image cannot verify at build time. The default
+# is therefore the in-process mock backend; `docker run` and the Helm
+# chart select fleet explicitly with
+#   NANOVM_BACKEND=fleet NANOVM_BACKEND_LABEL=kvm-fleet
+# (`/v1/health` reports NANOVM_BACKEND_LABEL). With fleet selected the
+# server refuses to start unless the jailer and worker binaries are
+# executable and the socket/snapshot directories are writable.
+ENV NANOVM_BACKEND=mock
+# Runtime state lives under /var/lib/nanovm (owned by uid 65532); mount a
+# volume/PVC there for durability. Sockets are per-VM and ephemeral.
+ENV NANOVM_FLEET_SOCKET_DIR=/var/run/nanovm
+ENV NANOVM_FLEET_SNAPSHOT_ROOT=/var/lib/nanovm/fleet-snapshots
 # Server-side defaults so `POST /v1/vms {}` (empty body) succeeds
 # against the bundled kernel + rootfs. Request-supplied `kernel` /
 # `rootfs` / `cmdline` always win (see
@@ -124,6 +136,11 @@ ENV NANOVM_DEFAULT_ROOTFS_PATH=/usr/local/share/nanovm/rootfs.ext4
 ENV NANOVM_DEFAULT_KERNEL_CMDLINE="console=ttyS0 reboot=k panic=1 pci=off root=/dev/vda rw"
 
 EXPOSE 8080
+
+# Liveness only (`/healthz`); orchestrators use `/readyz` for readiness.
+# busybox ships in the `debug` distroless variant.
+HEALTHCHECK --interval=10s --timeout=3s --start-period=5s --retries=3 \
+    CMD ["/busybox/wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/healthz"]
 
 # `nonroot` user (uid 65532). Access to /dev/kvm requires either:
 #   - the `kvm` group on the host (we'd `usermod` here in production)

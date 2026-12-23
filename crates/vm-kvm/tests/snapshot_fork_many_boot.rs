@@ -32,7 +32,7 @@ use std::time::{Duration, Instant};
 use vm_core::{Hypervisor, VmConfig, VmId};
 use vm_kvm::KvmHypervisor;
 
-const FORK_COUNT: usize = 3;
+const DEFAULT_FORK_COUNT: usize = 3;
 
 fn workspace_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -84,7 +84,25 @@ fn snapshot_then_fork_many_times_each_emits_ticks() {
         return;
     };
 
-    let hv = KvmHypervisor::new().expect("open /dev/kvm");
+    if !PathBuf::from("/dev/kvm").exists() {
+        eprintln!("snapshot_fork_many_boot: skipping — /dev/kvm is unavailable.");
+        return;
+    }
+    let hv = match KvmHypervisor::new() {
+        Ok(hv) => hv,
+        Err(error) => {
+            eprintln!("snapshot_fork_many_boot: skipping — cannot open /dev/kvm: {error}");
+            return;
+        }
+    };
+    let fork_count = std::env::var("NANOVM_SOAK_FORKS")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(DEFAULT_FORK_COUNT);
+    assert!(
+        fork_count > 0,
+        "NANOVM_SOAK_FORKS must be greater than zero"
+    );
     let cfg = VmConfig {
         vcpus: 1,
         memory_mib: 128,
@@ -106,8 +124,8 @@ fn snapshot_then_fork_many_times_each_emits_ticks() {
     eprintln!("snapshot_fork_many_boot: captured {snap}");
 
     // Fork N times off the same snapshot, recording per-fork latency.
-    let mut forks = Vec::with_capacity(FORK_COUNT);
-    for i in 0..FORK_COUNT {
+    let mut forks = Vec::with_capacity(fork_count);
+    for i in 0..fork_count {
         let started = Instant::now();
         let fork = hv.restore(snap).unwrap_or_else(|e| {
             let _ = hv.stop(original.id);
@@ -123,7 +141,7 @@ fn snapshot_then_fork_many_times_each_emits_ticks() {
     }
 
     // Each fork must independently produce its own ticks.
-    let mut all_serials = Vec::with_capacity(FORK_COUNT);
+    let mut all_serials = Vec::with_capacity(fork_count);
     for fork in &forks {
         let s = wait_for_serial(&hv, fork.id, "nanovm-tick", Duration::from_secs(30));
         all_serials.push((fork.id, s));
@@ -146,6 +164,6 @@ fn snapshot_then_fork_many_times_each_emits_ticks() {
         );
     }
     eprintln!(
-        "snapshot_fork_many_boot: all {FORK_COUNT} forks resumed and emitted ticks independently"
+        "snapshot_fork_many_boot: all {fork_count} forks resumed and emitted ticks independently"
     );
 }

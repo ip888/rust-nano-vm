@@ -7,7 +7,7 @@ export const metadata: Metadata = {
     template: "%s · nanovm",
   },
   description:
-    "KVM microVM snapshot/restore + MAP_PRIVATE fork-many for enterprise Java workloads. ~200 ms Spring Boot cold-start, no code changes, any JDK.",
+    "A paid feasibility assessment for JVM snapshot/restore and fork-many on Linux with KVM, grounded in reproducible Spring Boot prototype results.",
   metadataBase: new URL("https://nanovm.app"),
   alternates: {
     // Explicit canonical. metadataBase + openGraph.url already imply
@@ -22,7 +22,7 @@ export const metadata: Metadata = {
   openGraph: {
     title: "nanovm — sub-second JVM cold-start for enterprise Java",
     description:
-      "KVM microVM snapshot/restore + MAP_PRIVATE fork-many for enterprise Java workloads.",
+      "Assess KVM snapshot/restore and fork-many for a representative enterprise Java workload.",
     url: "https://nanovm.app",
     siteName: "nanovm",
     type: "website",
@@ -31,7 +31,7 @@ export const metadata: Metadata = {
     card: "summary_large_image",
     title: "nanovm — sub-second JVM cold-start for enterprise Java",
     description:
-      "KVM microVM snapshot/restore + MAP_PRIVATE fork-many for enterprise Java workloads.",
+      "Assess KVM snapshot/restore and fork-many for a representative enterprise Java workload.",
   },
   robots: { index: true, follow: true },
 };

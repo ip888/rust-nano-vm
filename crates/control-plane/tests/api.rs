@@ -72,6 +72,41 @@ async fn healthz_returns_ok() {
 }
 
 #[tokio::test]
+async fn readyz_ok_without_readiness_and_with_writable_dir() {
+    let (status, _) = send(app(), Method::GET, "/readyz", None).await;
+    assert_eq!(status, StatusCode::OK);
+
+    let tmp = tempfile::tempdir().unwrap();
+    let mut readiness = control_plane::Readiness::new();
+    readiness.require_dir(tmp.path());
+    let (status, _) = send(
+        app().layer(Extension(readiness)),
+        Method::GET,
+        "/readyz",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn readyz_is_503_when_state_dir_disappears_but_healthz_stays_ok() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("state");
+    std::fs::create_dir(&dir).unwrap();
+    let mut readiness = control_plane::Readiness::new();
+    readiness.require_dir(&dir);
+    let app = app().layer(Extension(readiness));
+    std::fs::remove_dir(&dir).unwrap();
+
+    let (status, body) = send(app.clone(), Method::GET, "/readyz", None).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(body.as_str().unwrap().contains("not ready"));
+    let (status, _) = send(app, Method::GET, "/healthz", None).await;
+    assert_eq!(status, StatusCode::OK);
+}
+
+#[tokio::test]
 async fn openapi_json_returns_document() {
     let (status, body) = send(app(), Method::GET, "/openapi.json", None).await;
     assert_eq!(status, StatusCode::OK);

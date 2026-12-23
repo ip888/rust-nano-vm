@@ -18,7 +18,7 @@ name = "nanovm-openapi"
 path = "src/bin/openapi.rs"
 
 [dependencies]
-vm-core.workspace = true
+vm-core = { workspace = true, features = ["serde"] }
 vm-mock.workspace = true
 # Process-fleet Hypervisor backend, gated by NANOVM_BACKEND=fleet
 # at runtime. The dep stays in the default build because the
@@ -84,6 +84,12 @@ billing = ["reqwest/rustls-tls-webpki-roots", "dep:hmac", "dep:sha2", "dep:getra
 # sink can't stall request threads. Filesystem NANOVM_AUDIT_LOG is
 # independent — either or both may be configured.
 audit-sink = ["reqwest/rustls-tls-webpki-roots"]
+# Named production profile shipped by `Dockerfile.kvm` and expected by
+# `deploy/helm/nanovm`: durable snapshot store (file/S3), SQLite
+# ownership store, and the optional SIEM audit sink. Billing is
+# deliberately excluded. `scripts/production-gate.sh` keeps the
+# Dockerfile, chart, and this list in agreement.
+production = ["s3", "sqlite", "audit-sink"]
 
 [dev-dependencies]
 base64.workspace = true

@@ -2,12 +2,11 @@
 # Fetch a Firecracker sample kernel + rootfs pair suitable for booting a
 # Linux microVM.
 #
-# Currently the SHA-256 checksums below are set to `SKIP` — this is a
-# bootstrap posture, NOT a shipping posture. Pinning real digests is a
-# follow-up: capture the checksums from a known-good run, wire them
-# into `KERNEL_SHA`/`ROOTFS_SHA` below (see the comment on those
-# variables), and bump `SCHEMA_VERSION` so a stale Docker cache
-# rebuilds. Until then, a compromised CDN could substitute the image.
+# Both artifacts are pinned by SHA-256 below; a mismatch fails the build.
+# To rotate them, capture the new digests (`curl -L "$URL" | sha256sum`),
+# update `KERNEL_SHA`/`ROOTFS_SHA`, and bump `SCHEMA_VERSION` so a stale
+# Docker cache rebuilds. `SKIP` is still honoured for local experiments
+# but `scripts/production-gate.sh` rejects it.
 #
 # Called from `Dockerfile.kvm`'s builder stage. Can also be run by an
 # operator on the host to populate a directory the KVM binary is
@@ -27,17 +26,13 @@
 
 set -eu
 
-SCHEMA_VERSION=1
+SCHEMA_VERSION=2
 
-# Pinned URLs. The `*_SHA` values are set to `SKIP` intentionally: this
-# is the bootstrap posture. Capture the real digest with:
-#   curl -L "$URL" | sha256sum
-# then replace `SKIP` here and bump `SCHEMA_VERSION`. `fetch_verify`
-# treats `SKIP` as "warn + continue" and any hex value as "enforce".
+# Pinned URLs and digests (see the header for the rotation workflow).
 KERNEL_URL="https://s3.amazonaws.com/spec.ccfc.min/img/hello/kernel/hello-vmlinux.bin"
-KERNEL_SHA="SKIP"
+KERNEL_SHA="882fa465c43ab7d92e31bd4167da3ad6a82cb9230f9b0016176df597c6014cef"
 ROOTFS_URL="https://s3.amazonaws.com/spec.ccfc.min/img/hello/fsfiles/hello-rootfs.ext4"
-ROOTFS_SHA="SKIP"
+ROOTFS_SHA="786f0612582cadcee4c8ad46e30e4cc93dff9a3c0b4ede3f3c597b4c241dd547"
 
 if [ $# -ne 1 ]; then
     printf 'usage: %s <target-dir>\n' "$0" >&2

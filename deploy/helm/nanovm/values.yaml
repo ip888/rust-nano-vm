@@ -19,24 +19,50 @@ image:
   tag: ""              # falls back to .Chart.AppVersion when empty
   pullPolicy: IfNotPresent
 
-# Number of replicas. Per-replica VM/snapshot state is in-memory
-# (control plane), so multi-replica is HA-blast-radius only — pin
-# clients to one replica via a session-affinity Service if you need
-# stable VM ids across reconnect.
+# Number of replicas. With `persistence.enabled` the chart supports
+# exactly one (single-writer ownership DB + recovery journal on a
+# ReadWriteOnce volume) and renders `strategy: Recreate`. Without
+# persistence, per-replica state is in-memory and multi-replica is
+# HA-blast-radius only.
 replicaCount: 1
+
+terminationGracePeriodSeconds: 30
+
+probes:
+  # startupProbe polls every 2s; 60 failures = 2 minutes for volume
+  # attach, restart-recovery reconciliation and fleet warm-pool spawn.
+  startupFailureThreshold: 60
 
 resources:
   requests:
     cpu: 500m
     memory: 1Gi
+    ephemeral-storage: 256Mi
   limits:
     # Memory is the hard limit; vCPUs are spec'd by `requests` so the
     # kernel scheduler hands the control plane time when the host is
     # busy with other tenants' guests.
     memory: 4Gi
+    ephemeral-storage: 1Gi
+
+# ---- Persistent state ------------------------------------------------
+# One volume mounted at /var/lib/nanovm backs every durable path: token
+# store, ownership SQLite DB, restart-recovery journal, audit log, file
+# snapshot store and the fleet's per-worker snapshot files. The pod runs
+# with a read-only root filesystem, so with `enabled: false` the same
+# path is an emptyDir and ALL of that state is lost when the pod is
+# recreated (acceptable only for throwaway clusters).
+persistence:
+  enabled: true
+  size: 10Gi
+  storageClass: ""        # "" = cluster default, "-" = no class
+  accessModes: ["ReadWriteOnce"]
+  existingClaim: ""       # bring your own PVC instead of creating one
+  annotations: {}
 
 # ---- KVM device wiring -----------------------------------------------
-# The control plane needs /dev/kvm on the node. Two shapes work:
+# Only used when `config.backend=fleet`; ignored (no mount, no device
+# request) for the mock backend. Two shapes work:
 #
 #   1. nodes with the device file mounted into the container via a
 #      `hostPath` volume (this chart's default — set `kvm.enabled=true`).
@@ -71,11 +97,11 @@ containerSecurityContext:
   seccompProfile:
     type: RuntimeDefault
 
-# Node selector: pin to nodes that expose /dev/kvm. The recommended
-# pattern is to label your KVM-capable nodes with `nanovm.app/kvm=true`
-# during the AWS *.metal / Fly.io setup.
-nodeSelector:
-  nanovm.app/kvm: "true"
+# Node selector. Empty by default (the mock backend runs anywhere). For
+# `config.backend=fleet` pin to nodes that expose /dev/kvm, e.g. label your
+# AWS *.metal / bare-metal nodes `nanovm.app/kvm=true` and set:
+#   nodeSelector: {nanovm.app/kvm: "true"}
+nodeSelector: {}
 
 tolerations: []
 affinity: {}
@@ -109,24 +135,26 @@ config:
   apiTokens: ""
   # Wall-clock fork quota in tokens-per-second per bearer.
   forkQuotaPerSec: 10
-  # JSONL audit destination. Defaults to /var/log/nanovm/audit.jsonl,
-  # mapped to a fresh `emptyDir` so a crash doesn't lose the in-flight
-  # log — production wires this to a PVC.
-  auditPath: "/var/log/nanovm/audit.jsonl"
+  # JSONL audit destination (on the state volume).
+  auditPath: "/var/lib/nanovm/audit/audit.jsonl"
+  # `json` for log aggregators, `text` for humans.
+  logFormat: "json"
+  # SQLite org->VM/snapshot ownership map (image is built with `sqlite`).
+  ownershipStore: "/var/lib/nanovm/ownership.sqlite"
+  # Atomic JSON journal for one-node restart recovery (docs/restart-recovery.md).
+  recoveryStatePath: "/var/lib/nanovm/recovery-state.json"
   # Optional default snapshot id for the sandbox-action API
   # (NANOVM_SANDBOX_SNAPSHOT_ID).
   sandboxSnapshotId: ""
   # Optional warm-pool size per snapshot.
   warmPoolPerSnapshot: ""
-  # Optional S3-compatible snapshot store URL.
-  snapshotStore: ""
+  # Durable snapshot export store: `file:///abs/path` (default, on the
+  # state volume) or `s3://bucket[/prefix]`.
+  snapshotStore: "file:///var/lib/nanovm/snapshots"
   # Extra RUST_LOG directives (defaults to "info").
   rustLog: "info"
   # Where to persist runtime-issued API keys (POST /v1/keys). Empty
-  # → in-memory only (keys lost on restart). Set to a path under a
-  # PVC for production. The chart wires this to the same /var/lib/nanovm
-  # emptyDir as the audit log by default — promote to a PVC if you
-  # want survival across pod recreation.
+  # → in-memory only (keys lost on restart). Lives on the state volume.
   tokenStorePath: "/var/lib/nanovm/tokens.json"
   # Hypervisor backend:
   #   - `mock` (default): in-process MockHypervisor (no /dev/kvm needed).
@@ -134,15 +162,19 @@ config:
   #     cgroup and crash domain. Requires the KVM image (which ships
   #     the jailer + worker binaries) and a delegated parent cgroup
   #     (systemd Delegate=memory cpu, or root + manual delegation).
-  # Keep the fleet backend opt-in until the chart provisions a writable
-  # socket directory and delegated cgroup tree.
+  # Fleet is opt-in and the chart refuses to render it until the
+  # operator confirms the prerequisites below.
   backend: "mock"
   # Fleet-only knobs — ignored unless `backend == fleet`.
   fleet:
+    # Must be set to true to render `backend: fleet`. Confirms: nodes
+    # expose /dev/kvm (see `kvm.*`), the pod can write a delegated cgroup
+    # v2 subtree (see docs/production-runbook.md), and `persistence` is
+    # sized for multi-GiB worker snapshots.
+    prerequisitesConfirmed: false
+    # Per-VM sockets: an emptyDir (ephemeral by design).
     socketDir: "/var/run/nanovm"
-    # Multi-GiB per-worker snapshot storage. The chart mounts an
-    # emptyDir here so read-only root filesystems still have writable,
-    # node-disk-backed storage distinct from the socket runtime dir.
+    # Multi-GiB per-worker snapshot backing files, on the state volume.
     snapshotRoot: "/var/lib/nanovm/fleet-snapshots"
     # Pre-spawned idle workers (0 disables; non-zero pre-pays the
     # spawn cost so create_vm is socket-pop-fast). Each idle worker
@@ -154,6 +186,12 @@ config:
     cpuQuotaPct: ""
     # Override the parent cgroup. Unset = use the pod's own.
     cgroupParent: ""
+
+# Escape hatches, e.g. NANOVM_AUDIT_SINK_URL from a Secret
+# (the image is built with the `audit-sink` feature):
+#   extraEnvFrom: [{secretRef: {name: nanovm-siem}}]
+extraEnv: []
+extraEnvFrom: []
 
 service:
   type: ClusterIP

@@ -58,6 +58,12 @@ jobs:
       - name: install
         working-directory: web
         run: npm ci --no-audit --no-fund
+      - name: lint
+        working-directory: web
+        run: npm run lint
+      - name: test
+        working-directory: web
+        run: npm test
       - name: build
         working-directory: web
         env:
