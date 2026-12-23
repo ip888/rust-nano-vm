@@ -102,6 +102,142 @@ written by a newer version, restore the quiesced archive taken above (again with
 * Fleet start failure naming the jailer/worker: image and chart paths diverged;
   run `scripts/production-gate.sh`.
 
+## TLS and ingress contract
+
+The control-plane process speaks plaintext HTTP. TLS termination is the
+deployer's responsibility — the chart's `Service` exposes port 8080, and
+every production deployment is expected to put an authenticated-TLS
+listener in front of it (Fly `services.ports`, an nginx / Envoy /
+HAProxy ingress on Kubernetes, or a cloud load balancer). This section
+documents the contract nanovm assumes of that listener so a security
+reviewer can map it against the deployment they actually run.
+
+**Required of the TLS front end:**
+
+* **TLS 1.2 or higher.** Reject TLS 1.0 and 1.1. TLS 1.3 preferred.
+* **Cipher allow-list (TLS 1.2).** Restrict to AEAD suites with forward
+  secrecy: `ECDHE-ECDSA-AES128-GCM-SHA256`,
+  `ECDHE-ECDSA-AES256-GCM-SHA384`, `ECDHE-ECDSA-CHACHA20-POLY1305`,
+  `ECDHE-RSA-AES128-GCM-SHA256`, `ECDHE-RSA-AES256-GCM-SHA384`,
+  `ECDHE-RSA-CHACHA20-POLY1305`. Disable all non-AEAD and all static-RSA
+  suites.
+* **HSTS.** `Strict-Transport-Security: max-age=31536000; includeSubDomains`
+  on every response once the deployment is behind a stable domain.
+* **Redirect `http://` → `https://`.** The chart's Service does not
+  serve plaintext on the public port; if the ingress exposes 80,
+  redirect it rather than proxying.
+* **Preserve `Authorization` and `X-Forwarded-For`.** The control plane
+  reads the bearer token out of `Authorization`; the audit log uses the
+  client IP from `X-Forwarded-For` when a trusted proxy is in front
+  (see `NANOVM_TRUSTED_PROXIES`).
+* **No body buffering or transparent recompression on snapshot
+  export.** The `/v1/snapshots/:id/export` path streams raw bytes;
+  ingresses that buffer or gzip the response can balloon memory and
+  reject multi-GiB snapshots. On nginx: `proxy_request_buffering off;
+  proxy_buffering off;` for that path, and no `gzip on` block on
+  that route. On Envoy / HAProxy the equivalent controls apply.
+
+**Optional, recommended for regulated deployments:**
+
+* **Mutual TLS (client certificates).** Terminate at the ingress, pass
+  a verified subject in a trusted header (`X-Client-Subject` is a
+  common choice), and restrict `/v1/*` to that header's presence at
+  the ingress layer. The control plane does not itself verify client
+  certificates — bearer tokens are the application credential — but
+  mTLS at the edge narrows the pre-auth attack surface to the TLS
+  stack of the ingress. **The ingress must overwrite the header on
+  every request unconditionally**; nanovm does not strip an inbound
+  copy from an untrusted hop, so a client that sends the header
+  directly would otherwise forge its own subject.
+* **OCSP stapling.** Required by some procurement reviewers; serve the
+  stapled response rather than making clients fetch it.
+* **IP allow-list on the ingress.** `/v1/keys` especially benefits from
+  being reachable only from an operator bastion.
+
+**What the control plane itself enforces (independent of the ingress):**
+
+* Every `/v1/*` route requires `Authorization: Bearer <token>` unless
+  the `NANOVM_ALLOW_ANONYMOUS=1` escape hatch is set (see G15 in
+  [threat-model.md](threat-model.md)).
+* Mutating requests are JSONL-logged with a token fingerprint when
+  `NANOVM_AUDIT_LOG` is set.
+* The admin surface (`POST /v1/keys`, billing portal) is gated by the
+  `Admin` role on top of the token check.
+
+### Fly.io reference deployment
+
+The public landing (`nanovm.app`) uses Fly's built-in TLS: Cloudflare
+DNS points at the Fly app with Proxy status = **DNS only** (grey
+cloud); Fly issues Let's Encrypt certs and terminates TLS on its
+edge. Do **not** flip Cloudflare to Proxied without first installing a
+Cloudflare Origin Certificate — the Let's Encrypt renewal will fail
+silently and the site will go HTTPS-insecure. See the top of
+[../CLAUDE.md](../CLAUDE.md) for the full rule.
+
+### Ingress reference (Kubernetes + nginx)
+
+Satisfying the contract above with ingress-nginx takes **two**
+changes. The protocol floor, cipher allow-list, and HSTS keys are
+controller-wide and live on the ingress-nginx controller's ConfigMap
+— applying them as per-Ingress annotations is silently ignored.
+Only `force-ssl-redirect` (and `ssl-redirect`) are real per-Ingress
+annotations.
+
+```yaml
+# 1. Controller-wide: TLS floor, ciphers, HSTS.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: ingress-nginx-controller
+  namespace: ingress-nginx
+data:
+  ssl-protocols: "TLSv1.2 TLSv1.3"
+  ssl-ciphers: >-
+    ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-CHACHA20-POLY1305:
+    ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256:
+    ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384
+  hsts: "true"
+  hsts-max-age: "31536000"
+  hsts-include-subdomains: "true"
+---
+# 2. Per-Ingress: redirect http → https for nanovm specifically.
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: nanovm
+  annotations:
+    nginx.ingress.kubernetes.io/force-ssl-redirect: "true"
+    nginx.ingress.kubernetes.io/ssl-redirect: "true"
+spec:
+  ingressClassName: nginx
+  tls:
+    - hosts: [api.example.com]
+      secretName: nanovm-tls
+  rules:
+    - host: api.example.com
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: nanovm
+                port:
+                  number: 8080
+```
+
+If the controller's ConfigMap is not under your control (shared
+cluster, managed ingress controller), ask the platform team to set
+those keys cluster-wide — a per-Ingress nginx override exists only
+for a very small subset of the key set, and `ssl-protocols` /
+`ssl-ciphers` / `hsts*` are not in it.
+
+Operators running a different ingress controller should reproduce
+the same four properties (protocol floor, cipher allow-list, HSTS,
+plaintext redirect) in its native syntax. On Envoy / HAProxy / AWS
+ALB / GCLB those knobs are on the listener object directly, not
+split across two resources.
+
 ## Validation status and external blockers
 
 CI (`production-gate` job) runs lint/render matrix, builds and smoke-tests the

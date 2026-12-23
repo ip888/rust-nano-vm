@@ -502,9 +502,16 @@ block; "Low" is hygiene.
 
 - **G5 — Control plane speaks plaintext HTTP; TLS is deployer-owned.**
   Fine for the Fly / Kubernetes + ingress deployment the Helm chart
-  defaults to, but reviewers will ask about edge cases. Mitigation
-  plan: document the expected ingress contract (TLS version, cipher
-  allow-list, client-cert option) in `docs/production-runbook.md`.
+  defaults to, but reviewers will ask about edge cases.
+  **Status (2026-12-23):** documented. The contract the control plane
+  assumes of the TLS front end — protocol floor, cipher allow-list,
+  HSTS, plaintext redirect, mTLS option, and a worked
+  ingress-nginx example — now lives in
+  [production-runbook.md § TLS and ingress contract](production-runbook.md#tls-and-ingress-contract).
+  Changing the default to terminate TLS inside the control plane
+  would break the Fly and ingress deployment patterns already in use,
+  so this stays an opt-in deployment responsibility rather than a
+  code change.
 - **G6 — Bearer-token comparison is a `HashMap` lookup, not a
   constant-time compare.**
   _Status: **RESOLVED** by [PR #351](https://github.com/ip888/rust-nano-vm/pull/351) (merged 2026-12-23)._
