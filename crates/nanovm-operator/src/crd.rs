@@ -116,6 +116,30 @@ pub struct NanoVMDeploymentSpec {
     pub affinity: Option<Affinity>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub extra_env: Vec<EnvVar>,
+    /// Override the pod's securityContext uid/gid trio. `None`
+    /// keeps the operator's compatibility defaults (non-root
+    /// 65532 with group 36 for the control-plane state dir).
+    /// Supplying this struct with no fields set emits an
+    /// EMPTY securityContext — the mode OpenShift needs so SCC
+    /// admission can populate the uid-range values. RHEL hosts
+    /// where `/dev/kvm` is group 78 would set `fsGroup: 78`
+    /// (and optionally `runAsGroup: 78`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pod_security_context: Option<PodSecurityOverride>,
+}
+
+/// Narrow subset of Kubernetes PodSecurityContext — only the three
+/// fields that control identity. See `pod_security_context` on
+/// [`NanoVMDeploymentSpec`] for when to set each.
+#[derive(Clone, Debug, Default, Deserialize, Serialize, JsonSchema, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct PodSecurityOverride {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_as_user: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_as_group: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fs_group: Option<i64>,
 }
 
 fn default_replicas() -> i32 {
@@ -191,6 +215,35 @@ pub struct FleetSpec {
     pub cpu_quota_pct: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cgroup_parent: Option<String>,
+    /// Mount a writable cgroup subtree from the host so the in-pod
+    /// jailer can `create_dir` under `cgroupParent`. Kubernetes's
+    /// default read-only `/sys/fs/cgroup` mount fails every
+    /// `nanovm-jailer` worker spawn (`nanovm-jailer::create_dir`
+    /// returns EROFS). When `Some`, the operator emits a
+    /// `hostPath` Volume + writable VolumeMount; absent, fleet
+    /// workloads only work on nodes where the container runtime
+    /// has already delegated a writable subtree (e.g. crun +
+    /// systemd cgroup v2 with explicit delegation).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cgroup_mount: Option<CgroupMountSpec>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct CgroupMountSpec {
+    /// Host path to the writable cgroup subtree. Typically
+    /// `/sys/fs/cgroup` (full) or the operator's delegated subtree.
+    #[serde(default = "default_cgroup_host_path")]
+    pub host_path: String,
+    /// Where the mount appears inside the container. Defaults to
+    /// the host path so the jailer's compiled-in path resolution
+    /// works without env overrides.
+    #[serde(default = "default_cgroup_host_path")]
+    pub mount_path: String,
+}
+
+fn default_cgroup_host_path() -> String {
+    "/sys/fs/cgroup".into()
 }
 
 impl Default for FleetSpec {
@@ -203,6 +256,7 @@ impl Default for FleetSpec {
             memory_limit_mib: None,
             cpu_quota_pct: None,
             cgroup_parent: None,
+            cgroup_mount: None,
         }
     }
 }

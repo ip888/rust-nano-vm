@@ -15,6 +15,13 @@ RUN cargo build --release --locked -p nanovm-operator --bin nanovm-operator
 
 FROM gcr.io/distroless/cc-debian12:nonroot@sha256:9dac0a79194e45a7da0158a9c6da57b217585af0786db3845d1f0ec1a0dd182f
 COPY --from=builder /src/target/release/nanovm-operator /usr/local/bin/nanovm-operator
-USER nonroot
+# Numeric UID/GID, not the symbolic name `nonroot`. kubelet's
+# runAsNonRoot: true check reads the image config's User field;
+# it can only verify the user is non-root when that field is a
+# number (65532 is the distroless `nonroot` user). Setting the
+# name here passes `USER nonroot` to Docker but then every Pod
+# with runAsNonRoot: true fails with CreateContainerConfigError
+# "container has runAsNonRoot and image has non-numeric user".
+USER 65532:65532
 EXPOSE 8081
 ENTRYPOINT ["/usr/local/bin/nanovm-operator"]

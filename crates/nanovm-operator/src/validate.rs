@@ -16,13 +16,19 @@ pub fn image_has_registry(image: &str) -> bool {
 pub fn validate_snapshot(spec: &NanoVMSnapshotSpec) -> Vec<String> {
     let mut errs = Vec::new();
     let id = &spec.snapshot_id;
-    if id.is_empty()
-        || id.len() > 128
-        || !id
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
-    {
-        errs.push("snapshotId must be 1-128 chars of [A-Za-z0-9._-]".into());
+    // The control plane's /sandbox handler parses `NANOVM_SANDBOX_SNAPSHOT_ID`
+    // (which the operator sources from this field) as a decimal `u64`;
+    // anything else returns HTTP 400 at invoke time.
+    // See `control-plane::sandbox::resolve_snapshot`.
+    // Accepting broader strings here used to produce "snapshot accepted,
+    // every request 400" workloads at reconcile time.
+    if id.is_empty() || id.len() > 20 || id.parse::<u64>().is_err() {
+        errs.push(
+            "snapshotId must be a decimal u64 (the control-plane's runtime \
+             snapshot identifier); the control plane rejects anything else \
+             with HTTP 400 on invoke"
+                .into(),
+        );
     }
     if let Some(store) = &spec.store {
         if let Some(e) = store_error(store) {
@@ -38,6 +44,20 @@ fn store_error(store: &str) -> Option<String> {
         .is_some_and(|p| !p.is_empty())
         || store.strip_prefix("s3://").is_some_and(|p| !p.is_empty());
     (!ok).then(|| format!("store {store:?} must be file:///abs/path or s3://bucket[/prefix]"))
+}
+
+/// A resource request for `metric` (`"cpu"` or `"memory"`) is in
+/// effect when either `resources.requests` names it, or
+/// `resources.limits` names it (Kubernetes copies a limit to a
+/// matching request when the explicit request is absent).
+fn effective_request_set(spec: &NanoVMDeploymentSpec, metric: &str) -> bool {
+    let Some(r) = &spec.resources else {
+        return false;
+    };
+    let has = |map: &Option<std::collections::BTreeMap<_, _>>| {
+        map.as_ref().is_some_and(|m| m.contains_key(metric))
+    };
+    has(&r.requests) || has(&r.limits)
 }
 
 /// Returns every problem found; an empty vector means the spec is valid.
@@ -112,6 +132,28 @@ pub fn validate_deployment(spec: &NanoVMDeploymentSpec) -> Vec<String> {
         ] {
             if v.is_some_and(|v| !(1..=100).contains(&v)) {
                 errs.push(format!("autoscaling.{n} must be within 1..=100"));
+            }
+        }
+        // The HPA uses `Resource` metrics with target type `Utilization`,
+        // which the HPA controller computes as `usage / request`. Without
+        // effective requests for the selected metric the controller cannot
+        // compute utilisation and the HPA never scales (silent failure
+        // that only shows up in `kubectl describe hpa` with "FailedGet
+        // ResourceMetric"). Rendering defaults `resources` to empty, so
+        // we have to require the operator (or cluster-injected
+        // `LimitRange`) to supply requests at spec time.
+        for (metric, enabled) in [
+            ("cpu", a.target_cpu_utilization_percentage.is_some()),
+            ("memory", a.target_memory_utilization_percentage.is_some()),
+        ] {
+            if enabled && !effective_request_set(spec, metric) {
+                errs.push(format!(
+                    "autoscaling.target{metric_upper}UtilizationPercentage requires \
+                     resources.requests.{metric} to be set (the HPA computes \
+                     utilisation as usage/request and silently fails to scale \
+                     without it)",
+                    metric_upper = if metric == "cpu" { "CPU" } else { "Memory" }
+                ));
             }
         }
     }

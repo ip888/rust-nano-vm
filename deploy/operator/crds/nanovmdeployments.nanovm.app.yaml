@@ -677,6 +677,33 @@ spec:
                   socketDir: /var/run/nanovm
                   warmPoolSize: 0
                 properties:
+                  cgroupMount:
+                    description: |-
+                      Mount a writable cgroup subtree from the host so the in-pod
+                      jailer can `create_dir` under `cgroupParent`. Kubernetes's
+                      default read-only `/sys/fs/cgroup` mount fails every
+                      `nanovm-jailer` worker spawn (`nanovm-jailer::create_dir`
+                      returns EROFS). When `Some`, the operator emits a
+                      `hostPath` Volume + writable VolumeMount; absent, fleet
+                      workloads only work on nodes where the container runtime
+                      has already delegated a writable subtree (e.g. crun +
+                      systemd cgroup v2 with explicit delegation).
+                    nullable: true
+                    properties:
+                      hostPath:
+                        default: /sys/fs/cgroup
+                        description: |-
+                          Host path to the writable cgroup subtree. Typically
+                          `/sys/fs/cgroup` (full) or the operator's delegated subtree.
+                        type: string
+                      mountPath:
+                        default: /sys/fs/cgroup
+                        description: |-
+                          Where the mount appears inside the container. Defaults to
+                          the host path so the jailer's compiled-in path resolution
+                          works without env overrides.
+                        type: string
+                    type: object
                   cgroupParent:
                     nullable: true
                     type: string
@@ -771,6 +798,31 @@ spec:
                   storageClass:
                     nullable: true
                     type: string
+                type: object
+              podSecurityContext:
+                description: |-
+                  Override the pod's securityContext uid/gid trio. `None`
+                  keeps the operator's compatibility defaults (non-root
+                  65532 with group 36 for the control-plane state dir).
+                  Supplying this struct with no fields set emits an
+                  EMPTY securityContext — the mode OpenShift needs so SCC
+                  admission can populate the uid-range values. RHEL hosts
+                  where `/dev/kvm` is group 78 would set `fsGroup: 78`
+                  (and optionally `runAsGroup: 78`).
+                nullable: true
+                properties:
+                  fsGroup:
+                    format: int64
+                    nullable: true
+                    type: integer
+                  runAsGroup:
+                    format: int64
+                    nullable: true
+                    type: integer
+                  runAsUser:
+                    format: int64
+                    nullable: true
+                    type: integer
                 type: object
               replicas:
                 default: 1

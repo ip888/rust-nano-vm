@@ -175,7 +175,7 @@ async fn warm_pool_comes_from_deployment_then_snapshot() {
     let c = FakeCluster::default();
     let o = RenderOptions::default();
     c.put_secret(NS, "tokens", "d1");
-    c.put_snapshot(NS, snap("snap-1", Some(3)));
+    c.put_snapshot(NS, snap("1", Some(3)));
     let spec =
         json!({"image": "r.io/cp:1", "tokensSecretRef": {"name": "tokens"}, "snapshotRef": "java"});
     reconcile_deployment(&c, &nvd(spec, None), &o)
@@ -183,7 +183,7 @@ async fn warm_pool_comes_from_deployment_then_snapshot() {
         .unwrap();
     assert_eq!(
         env_of(&c, "NANOVM_SANDBOX_SNAPSHOT_ID").as_deref(),
-        Some("snap-1")
+        Some("1")
     );
     assert_eq!(
         env_of(&c, "NANOVM_WARM_POOL_PER_SNAPSHOT").as_deref(),
@@ -213,7 +213,7 @@ async fn missing_snapshot_holds_then_keeps_last_good_and_degrades() {
         .unwrap();
     assert!(c.applied(NS, "app").is_none());
 
-    c.put_snapshot(NS, snap("snap-1", None));
+    c.put_snapshot(NS, snap("1", None));
     reconcile_deployment(&c, &nvd(spec.clone(), None), &o)
         .await
         .unwrap();
@@ -230,7 +230,7 @@ async fn missing_snapshot_holds_then_keeps_last_good_and_degrades() {
     assert_eq!(phase(&c).as_deref(), Some("Degraded"));
     assert_eq!(
         env_of(&c, "NANOVM_SANDBOX_SNAPSHOT_ID").as_deref(),
-        Some("snap-1")
+        Some("1")
     );
 }
 
@@ -272,6 +272,10 @@ async fn autoscaling_omits_replicas_and_removing_it_clears_hpa() {
     c.put_secret(NS, "tokens", "d1");
     let auto = json!({"image": "r.io/cp:1", "tokensSecretRef": {"name": "tokens"},
         "persistence": {"enabled": false},
+        // Resource requests mirror what the HPA needs for cpu-utilization
+        // metrics; validate.rs refuses autoscaling specs without them
+        // because the HPA silently fails to scale otherwise.
+        "resources": {"requests": {"cpu": "100m", "memory": "256Mi"}},
         "autoscaling": {"minReplicas": 2, "maxReplicas": 5, "targetCpuUtilizationPercentage": 70}});
     reconcile_deployment(&c, &nvd(auto, None), &o)
         .await
@@ -294,7 +298,7 @@ async fn autoscaling_omits_replicas_and_removing_it_clears_hpa() {
 #[tokio::test]
 async fn snapshot_status_tracks_consumers() {
     let c = FakeCluster::default();
-    let s = snap("snap-1", None);
+    let s = snap("1", None);
     reconcile_snapshot(&c, &s).await.unwrap();
     let st = c.snapshot_status(NS, "java").unwrap();
     assert_eq!(st.phase.as_deref(), Some("Ready"));

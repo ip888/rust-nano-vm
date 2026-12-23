@@ -101,6 +101,41 @@ pub fn digest(parts: impl IntoIterator<Item = (String, Vec<u8>)>) -> String {
     h.finalize().iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// Compose the pod's securityContext. By default (CRD field absent)
+/// emit the compatibility trio that works with `gcr.io/distroless/cc`
+/// base images + the control-plane's `/var/lib/nanovm` state dir
+/// (group 36). When `pod_security_context` is set on the spec:
+///
+///   * Supplied uid/gid fields override the defaults.
+///   * Fields left `None` by the CRD DO NOT fall back to the defaults;
+///     they are simply omitted from the rendered securityContext.
+///     This is the OpenShift-compatible mode: SCC admission then
+///     populates each unset identity from the namespace's uid-range
+///     annotation.
+///   * `runAsNonRoot: true` stays set unconditionally — `runAsNonRoot:
+///     false` is a privilege escalation and the operator never emits
+///     a pod that opts out of the check.
+fn pod_security_context(spec: &crate::crd::NanoVMDeploymentSpec) -> PodSecurityContext {
+    let base = PodSecurityContext {
+        run_as_non_root: Some(true),
+        ..Default::default()
+    };
+    match &spec.pod_security_context {
+        None => PodSecurityContext {
+            run_as_user: Some(65532),
+            run_as_group: Some(36),
+            fs_group: Some(36),
+            ..base
+        },
+        Some(ov) => PodSecurityContext {
+            run_as_user: ov.run_as_user,
+            run_as_group: ov.run_as_group,
+            fs_group: ov.fs_group,
+            ..base
+        },
+    }
+}
+
 fn meta(nvd: &NanoVMDeployment, name: String, owned: bool) -> ObjectMeta {
     ObjectMeta {
         name: Some(name),
@@ -230,6 +265,15 @@ pub fn render(input: &RenderInput<'_>) -> Desired {
         ..Default::default()
     };
 
+    // Pin a client to one replica whenever the workload has more than
+    // one. Each replica owns its own per-pod ownership + resource
+    // state, so a follow-up request routed round-robin to a different
+    // pod can't find the VM/snapshot the first call created and 404s.
+    // Autoscaled deployments default to `min_replicas` (>=1), so pin
+    // them unconditionally. Statically-replicated deployments pin only
+    // when they actually run multi-replica — a single replica needs no
+    // affinity and leaves load balancers more freedom.
+    let needs_affinity = autoscaled || spec.replicas > 1;
     let service = Service {
         metadata: meta(nvd, name.clone(), true),
         spec: Some(ServiceSpec {
@@ -242,9 +286,7 @@ pub fn render(input: &RenderInput<'_>) -> Desired {
                 ..Default::default()
             }]),
             selector: Some(selector_labels(&name)),
-            // Autoscaled replicas keep node-local ownership state, so pin
-            // a client to one replica.
-            session_affinity: autoscaled.then(|| "ClientIP".into()),
+            session_affinity: needs_affinity.then(|| "ClientIP".into()),
             ..Default::default()
         }),
         ..Default::default()
@@ -315,6 +357,29 @@ pub fn render(input: &RenderInput<'_>) -> Desired {
             empty_dir: Some(EmptyDirVolumeSource::default()),
             ..Default::default()
         });
+        // Optional writable cgroup subtree mount. The in-pod
+        // jailer `create_dir`s under `cgroupParent`; the default
+        // Kubernetes `/sys/fs/cgroup` mount is read-only (`EROFS`).
+        // Only emit when the operator spec opts in — cgroup
+        // delegation is a sharp tool, and a container runtime
+        // that already delegates (crun + systemd cgroup v2) needs
+        // no extra mount. `type: Directory` makes kubelet fail the
+        // pod early if the node path is missing.
+        if let Some(cg) = &spec.fleet.cgroup_mount {
+            mounts.push(VolumeMount {
+                name: "fleet-cgroup".into(),
+                mount_path: cg.mount_path.clone(),
+                ..Default::default()
+            });
+            volumes.push(Volume {
+                name: "fleet-cgroup".into(),
+                host_path: Some(HostPathVolumeSource {
+                    path: cg.host_path.clone(),
+                    type_: Some("Directory".into()),
+                }),
+                ..Default::default()
+            });
+        }
     }
 
     let image = spec
@@ -406,13 +471,7 @@ pub fn render(input: &RenderInput<'_>) -> Desired {
                 spec: Some(PodSpec {
                     automount_service_account_token: Some(false),
                     termination_grace_period_seconds: Some(30),
-                    security_context: Some(PodSecurityContext {
-                        run_as_non_root: Some(true),
-                        run_as_user: Some(65532),
-                        run_as_group: Some(36),
-                        fs_group: Some(36),
-                        ..Default::default()
-                    }),
+                    security_context: Some(pod_security_context(spec)),
                     node_selector: (!spec.node_selector.is_empty())
                         .then(|| spec.node_selector.clone()),
                     tolerations: (!spec.tolerations.is_empty()).then(|| spec.tolerations.clone()),

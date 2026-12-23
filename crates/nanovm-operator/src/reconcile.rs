@@ -136,8 +136,15 @@ pub async fn reconcile_deployment<C: Cluster>(
             }
         }
     };
-    st.resolved_snapshot = resolved.clone();
 
+    // Check the tokens Secret BEFORE committing the newly resolved
+    // snapshot to `st.resolved_snapshot`. If the Secret is missing /
+    // empty, we're going to `hold()` without applying the Desired,
+    // and persisting the fresh resolved snapshot on that path can
+    // later make the operator roll out a snapshot it never actually
+    // applied (if it disappears before the Secret appears). Keep
+    // the previous resolved snapshot visible until the apply path
+    // commits to a new one.
     let secret = &nvd.spec.tokens_secret_ref.name;
     let Some(tokens_digest) = c.tokens_digest(&ns, secret).await? else {
         set_condition(
@@ -145,10 +152,14 @@ pub async fn reconcile_deployment<C: Cluster>(
             "TokensReady",
             false,
             "SecretNotFound",
-            format!("secret {secret} not found"),
+            format!("secret {secret} not found or has no usable tokens"),
             generation,
             &at,
         );
+        // Preserve prev.resolved_snapshot so later reconciliations
+        // don't lose the last successfully-rendered snapshot on
+        // transient Secret outages.
+        st.resolved_snapshot = prev.resolved_snapshot.clone();
         return hold(c, &ns, &name, &prev, st, generation, &at, "SecretNotFound").await;
     };
     set_condition(
@@ -160,6 +171,8 @@ pub async fn reconcile_deployment<C: Cluster>(
         generation,
         &at,
     );
+    // Safe to commit the resolved snapshot: we're about to apply.
+    st.resolved_snapshot = resolved.clone();
 
     let desired = render(&RenderInput {
         nvd,
@@ -366,5 +379,22 @@ pub async fn reconcile_snapshot<C: Cluster>(
     if st != prev {
         c.set_snapshot_status(&ns, &name, &st).await?;
     }
-    Ok(None)
+    // Requeue periodically so `consumers` and `InUse` stay fresh
+    // even when a NanoVMDeployment's snapshotRef is edited without
+    // touching the snapshot itself: the controller watches
+    // deployment events and maps only the CURRENT snapshotRef, so
+    // the previous referenced snapshot never sees a watch event
+    // when it loses its last consumer. A periodic requeue is the
+    // cheapest correctness fix that doesn't require operator-wide
+    // event bus plumbing.
+    //
+    // The cadence matches the deployment reconciler so operators
+    // see one coherent refresh rhythm across both CRDs:
+    // `REQUEUE_READY` for valid specs, `REQUEUE_PENDING` for
+    // invalid ones where we want faster recovery after a fix.
+    Ok(Some(if errs.is_empty() {
+        REQUEUE_READY
+    } else {
+        REQUEUE_PENDING
+    }))
 }
