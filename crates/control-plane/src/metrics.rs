@@ -15,6 +15,17 @@
 //! - `nanovm_fork_latency_ms_sum` / `nanovm_fork_latency_ms_count` —
 //!   sum + count of fork wall-time in milliseconds (rate gives mean
 //!   latency: `rate(sum) / rate(count)`).
+//! - `nanovm_fork_latency_ms_bucket{le="…"}` — Prometheus histogram
+//!   buckets at 1, 2, 5, 10, 20, 50, 100, 200, 500, 1000 ms +Inf,
+//!   suitable for `histogram_quantile(0.95, …)`. Companion to the
+//!   sum/count pair; the three together are the full histogram the
+//!   Prometheus text format defines.
+//! - `nanovm_fork_attempts_total{status="2xx"|"4xx"}` — every `/fork`
+//!   request Classification by HTTP status class, so the fork-success
+//!   SLO can divide exactly rather than inferring the denominator
+//!   from (success + throttle + dunning). 5xx is a known gap — only
+//!   paths that reach the metrics layer bump the counter, so
+//!   pre-handler panics / middleware aborts are not yet counted.
 //! - `nanovm_warm_pool_hits_total` / `nanovm_warm_pool_misses_total` —
 //!   `/fork` calls served from the pre-warmed pool vs. ones that fell
 //!   through to a cold restore. Hit-rate is the warm-pool's headline
@@ -31,6 +42,15 @@ use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
+
+/// Upper bounds (inclusive) for fork-latency histogram buckets, in
+/// milliseconds. Standard Prometheus-style decade-and-change ladder:
+/// sub-millisecond bucket for warm-pool pops is implicit (the 1 ms
+/// bucket captures them), then dense coverage through the 50 ms
+/// cold-restore floor and out to a second for pathological
+/// IO-pressure cases. `+Inf` is reported as a trailing bucket at
+/// render time, never stored.
+const FORK_LATENCY_BUCKETS_MS: &[u64] = &[1, 2, 5, 10, 20, 50, 100, 200, 500, 1000];
 
 /// Escape a string for use as a Prometheus label *value*. Spec requires
 /// escaping `\`, `"`, and `\n`. We also escape `\r` defensively so a
@@ -52,7 +72,7 @@ fn escape_label(v: &str) -> std::borrow::Cow<'_, str> {
 }
 
 /// Process-local metrics, shared via `Arc<Metrics>` in `AppState`.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct Metrics {
     /// Successful fork count, keyed by token fingerprint.
     forks_total: Mutex<HashMap<String, u64>>,
@@ -73,8 +93,20 @@ pub struct Metrics {
     throttled_total_by_org: Mutex<HashMap<String, u64>>,
     /// Sum of fork wall-time in milliseconds.
     fork_latency_ms_sum: AtomicU64,
-    /// Number of latency observations recorded.
+    /// Number of latency observations recorded. Also serves as the
+    /// `+Inf` bucket count for the histogram (every observation lands
+    /// in `+Inf`, by definition of a cumulative Prometheus histogram).
     fork_latency_ms_count: AtomicU64,
+    /// Cumulative bucket counts for the fork-latency histogram. Index
+    /// `i` holds the count of observations with `latency_ms ≤
+    /// FORK_LATENCY_BUCKETS_MS[i]`. Bucket boundaries are the
+    /// Prometheus-standard decade-and-change ladder that works both
+    /// for sub-millisecond warm-pool pops and tens-of-ms cold restores.
+    fork_latency_ms_bucket: [AtomicU64; FORK_LATENCY_BUCKETS_MS.len()],
+    /// Classified fork-attempt counter. Labels are HTTP status classes
+    /// ("2xx", "4xx"); cardinality is bounded by the enum below in
+    /// `record_fork_attempt`.
+    fork_attempts_total: Mutex<HashMap<String, u64>>,
     /// `/fork` calls served from the warm pool.
     warm_pool_hits: AtomicU64,
     /// `/fork` calls that fell through to a cold restore.
@@ -95,6 +127,26 @@ pub struct Metrics {
     dunning_blocked_total: Mutex<HashMap<(String, String), u64>>,
 }
 
+impl Default for Metrics {
+    fn default() -> Self {
+        Self {
+            forks_total: Mutex::default(),
+            forks_total_by_org: Mutex::default(),
+            fork_latency_ms_sum_by_org: Mutex::default(),
+            throttled_total: Mutex::default(),
+            throttled_total_by_org: Mutex::default(),
+            fork_latency_ms_sum: AtomicU64::new(0),
+            fork_latency_ms_count: AtomicU64::new(0),
+            fork_latency_ms_bucket: std::array::from_fn(|_| AtomicU64::new(0)),
+            fork_attempts_total: Mutex::default(),
+            warm_pool_hits: AtomicU64::new(0),
+            warm_pool_misses: AtomicU64::new(0),
+            stripe_events_total: Mutex::default(),
+            dunning_blocked_total: Mutex::default(),
+        }
+    }
+}
+
 impl Metrics {
     /// Fresh metrics, all counters at zero.
     pub fn new() -> Self {
@@ -102,7 +154,8 @@ impl Metrics {
     }
 
     /// Record a successful fork: bump the per-token and per-org
-    /// counters and the global latency sum/count.
+    /// counters, the global latency sum/count, each histogram bucket
+    /// the observation falls into, and the `2xx` attempt class.
     ///
     /// `org` is the calling org's id (e.g. `"acme"`); `token_fp` is
     /// the non-cryptographic fingerprint of the bearer token. Both
@@ -121,21 +174,52 @@ impl Metrics {
         self.fork_latency_ms_sum
             .fetch_add(latency_ms, Ordering::Relaxed);
         self.fork_latency_ms_count.fetch_add(1, Ordering::Relaxed);
+        // Cumulative histogram: bump every bucket whose upper bound
+        // the observation does NOT exceed. The `+Inf` bucket is the
+        // count field above; nothing to bump here for it.
+        for (i, &le) in FORK_LATENCY_BUCKETS_MS.iter().enumerate() {
+            if latency_ms <= le {
+                self.fork_latency_ms_bucket[i].fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        self.record_fork_attempt("2xx");
+    }
+
+    /// Record a fork attempt by HTTP status class ("2xx" / "4xx" /
+    /// "5xx"). The class is accepted as `&str` rather than an enum so
+    /// the call sites can stay terse, but cardinality is bounded here
+    /// by rejecting anything not in the fixed set: an unknown class
+    /// is silently dropped so a stray caller can't inflate label
+    /// cardinality.
+    ///
+    /// `record_fork` and `record_throttled` call this internally;
+    /// handlers that return an internal error before reaching those
+    /// paths should call it directly with `"5xx"`.
+    pub fn record_fork_attempt(&self, status_class: &str) {
+        if !matches!(status_class, "2xx" | "4xx" | "5xx") {
+            return;
+        }
+        if let Ok(mut map) = self.fork_attempts_total.lock() {
+            *map.entry(status_class.to_owned()).or_insert(0) += 1;
+        }
     }
 
     /// Record a fork attempt that was denied by dunning enforcement.
     /// Keyed by `(org, status)` — tuple key preserves both dimensions
     /// verbatim so a `|` in an org id can't corrupt the exposition.
     /// Called from `check_dunning_or_402` before the 402 response is
-    /// built.
+    /// built. Also bumps the `4xx` attempt class so the SLO
+    /// denominator stays exact.
     pub fn record_dunning_block(&self, org: &str, status: &str) {
         if let Ok(mut map) = self.dunning_blocked_total.lock() {
             *map.entry((org.to_owned(), status.to_owned())).or_insert(0) += 1;
         }
+        self.record_fork_attempt("4xx");
     }
 
     /// Record a fork attempt that was rejected by the quota. Splits
-    /// across the per-token and per-org throttle counters.
+    /// across the per-token and per-org throttle counters and the
+    /// `4xx` attempt class.
     pub fn record_throttled(&self, token_fp: &str, org: &str) {
         if let Ok(mut map) = self.throttled_total.lock() {
             *map.entry(token_fp.to_owned()).or_insert(0) += 1;
@@ -143,6 +227,7 @@ impl Metrics {
         if let Ok(mut map) = self.throttled_total_by_org.lock() {
             *map.entry(org.to_owned()).or_insert(0) += 1;
         }
+        self.record_fork_attempt("4xx");
     }
 
     /// Snapshot the per-org fork counters as `(org, count, total_ms)`
@@ -262,20 +347,42 @@ impl Metrics {
             }
         }
 
-        out.push_str("# HELP nanovm_fork_latency_ms_sum Sum of fork wall-time (ms).\n");
-        out.push_str("# TYPE nanovm_fork_latency_ms_sum counter\n");
+        // Full histogram exposition: the `_bucket{le=…}` ladder
+        // followed by the matching `_sum` and `_count`. Together
+        // these three series satisfy the Prometheus histogram
+        // contract, which is what `histogram_quantile(…)` needs.
+        out.push_str("# HELP nanovm_fork_latency_ms Fork wall-time in milliseconds.\n");
+        out.push_str("# TYPE nanovm_fork_latency_ms histogram\n");
+        for (i, &le) in FORK_LATENCY_BUCKETS_MS.iter().enumerate() {
+            let _ = writeln!(
+                out,
+                "nanovm_fork_latency_ms_bucket{{le=\"{le}\"}} {}",
+                self.fork_latency_ms_bucket[i].load(Ordering::Relaxed)
+            );
+        }
+        // The `+Inf` bucket count is, by Prometheus's definition, the
+        // total number of observations — the same value we expose as
+        // the histogram's _count below. Report both for parity with
+        // every other Prometheus-generated histogram.
+        let count = self.fork_latency_ms_count.load(Ordering::Relaxed);
+        let _ = writeln!(out, "nanovm_fork_latency_ms_bucket{{le=\"+Inf\"}} {count}");
         let _ = writeln!(
             out,
             "nanovm_fork_latency_ms_sum {}",
             self.fork_latency_ms_sum.load(Ordering::Relaxed)
         );
-        out.push_str("# HELP nanovm_fork_latency_ms_count Number of latency observations.\n");
-        out.push_str("# TYPE nanovm_fork_latency_ms_count counter\n");
-        let _ = writeln!(
-            out,
-            "nanovm_fork_latency_ms_count {}",
-            self.fork_latency_ms_count.load(Ordering::Relaxed)
+        let _ = writeln!(out, "nanovm_fork_latency_ms_count {count}");
+
+        out.push_str(
+            "# HELP nanovm_fork_attempts_total Fork attempts classified by HTTP status class.\n",
         );
+        out.push_str("# TYPE nanovm_fork_attempts_total counter\n");
+        if let Ok(map) = self.fork_attempts_total.lock() {
+            for (class, n) in sorted_pairs(&map) {
+                let class = escape_label(class.as_str());
+                let _ = writeln!(out, "nanovm_fork_attempts_total{{status=\"{class}\"}} {n}");
+            }
+        }
 
         out.push_str("# HELP nanovm_warm_pool_hits_total Forks served from the warm pool.\n");
         out.push_str("# TYPE nanovm_warm_pool_hits_total counter\n");
@@ -460,6 +567,75 @@ mod tests {
             snap,
             vec![("acme".to_owned(), 2, 16), ("globex".to_owned(), 1, 14),]
         );
+    }
+
+    #[test]
+    fn histogram_buckets_are_cumulative_and_bound_by_count() {
+        let m = Metrics::new();
+        // Observations: 1 (→ every bucket), 50 (→ 50..+Inf), 200 (→ 200..+Inf),
+        //              1500 (→ only +Inf).
+        m.record_fork("tok-a-12", "acme", 1);
+        m.record_fork("tok-a-12", "acme", 50);
+        m.record_fork("tok-a-12", "acme", 200);
+        m.record_fork("tok-a-12", "acme", 1500);
+        let text = m.render_text();
+
+        // le=1: only the first observation
+        assert!(text.contains("nanovm_fork_latency_ms_bucket{le=\"1\"} 1"));
+        // le=50: observations ≤ 50 ms = 2
+        assert!(text.contains("nanovm_fork_latency_ms_bucket{le=\"50\"} 2"));
+        // le=200: observations ≤ 200 ms = 3
+        assert!(text.contains("nanovm_fork_latency_ms_bucket{le=\"200\"} 3"));
+        // le=1000: 1500 still excluded
+        assert!(text.contains("nanovm_fork_latency_ms_bucket{le=\"1000\"} 3"));
+        // +Inf = _count = 4
+        assert!(text.contains("nanovm_fork_latency_ms_bucket{le=\"+Inf\"} 4"));
+        assert!(text.contains("nanovm_fork_latency_ms_count 4"));
+        // Sum = 1 + 50 + 200 + 1500 = 1751
+        assert!(text.contains("nanovm_fork_latency_ms_sum 1751"));
+        // Cumulative invariant: each bucket count ≤ next one ≤ total count.
+        for pair in FORK_LATENCY_BUCKETS_MS.windows(2) {
+            let lo_idx = FORK_LATENCY_BUCKETS_MS
+                .iter()
+                .position(|&v| v == pair[0])
+                .unwrap();
+            let hi_idx = FORK_LATENCY_BUCKETS_MS
+                .iter()
+                .position(|&v| v == pair[1])
+                .unwrap();
+            let lo = m.fork_latency_ms_bucket[lo_idx].load(Ordering::Relaxed);
+            let hi = m.fork_latency_ms_bucket[hi_idx].load(Ordering::Relaxed);
+            assert!(lo <= hi, "buckets must be cumulative: {lo} ≤ {hi}");
+        }
+    }
+
+    #[test]
+    fn fork_attempts_counted_per_status_class() {
+        let m = Metrics::new();
+        m.record_fork("tok-a-12", "acme", 5); // 2xx
+        m.record_fork("tok-a-12", "acme", 7); // 2xx
+        m.record_throttled("tok-a-12", "acme"); // 4xx
+        m.record_dunning_block("acme", "unpaid"); // 4xx
+        m.record_fork_attempt("5xx");
+        let text = m.render_text();
+        assert!(text.contains("nanovm_fork_attempts_total{status=\"2xx\"} 2"));
+        assert!(text.contains("nanovm_fork_attempts_total{status=\"4xx\"} 2"));
+        assert!(text.contains("nanovm_fork_attempts_total{status=\"5xx\"} 1"));
+    }
+
+    #[test]
+    fn fork_attempt_ignores_unknown_status_class() {
+        // Bounded cardinality: anything outside the fixed 2xx/4xx/5xx set
+        // is dropped so a stray caller can't inflate the exposition.
+        let m = Metrics::new();
+        m.record_fork_attempt("1xx");
+        m.record_fork_attempt("3xx");
+        m.record_fork_attempt("418");
+        m.record_fork_attempt("");
+        let text = m.render_text();
+        assert!(!text.contains("nanovm_fork_attempts_total{status=\"1xx\""));
+        assert!(!text.contains("nanovm_fork_attempts_total{status=\"3xx\""));
+        assert!(!text.contains("nanovm_fork_attempts_total{status=\"418\""));
     }
 
     #[test]
