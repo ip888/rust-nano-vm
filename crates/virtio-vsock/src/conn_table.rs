@@ -60,7 +60,7 @@ pub enum Reply {
 
 /// Per-table configuration the spec leaves up to the
 /// implementation.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
 pub struct TableConfig {
     /// The host's well-known context id. Used as the `src_cid` on
     /// every outbound packet.
@@ -114,6 +114,21 @@ impl ConnectionTable {
     /// `true` when no connections are tracked.
     pub fn is_empty(&self) -> bool {
         self.connections.is_empty()
+    }
+
+    /// Borrow the table's config (local cid + default buffer size).
+    /// Used by snapshot serialization.
+    pub fn config(&self) -> &TableConfig {
+        &self.cfg
+    }
+
+    /// Snapshot the set of listening local ports. Used by snapshot
+    /// serialization so a restored device can re-accept connections
+    /// on the same ports.
+    pub fn listening_ports(&self) -> Vec<u32> {
+        let mut ports: Vec<u32> = self.listening.iter().copied().collect();
+        ports.sort_unstable();
+        ports
     }
 
     /// Borrow the connection identified by `id`, if any.

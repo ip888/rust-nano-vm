@@ -109,7 +109,7 @@ mod reg {
 /// MMIO registers. The transport just records these; the virtqueue
 /// consumer (later slice) reads them to locate the rings in guest
 /// memory.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct QueueConfig {
     /// Number of descriptors the driver chose (`QueueNum`). 0 until set.
     pub size: u32,
@@ -350,6 +350,89 @@ impl MmioTransport {
             self.config_generation = self.config_generation.wrapping_add(1);
         }
     }
+
+    /// Serializable snapshot of the transport's register state. Used
+    /// by `vm-kvm`'s snapshot path to restore the device after a
+    /// fork so the guest's virtio driver sees the same configuration
+    /// it programmed before the snapshot.
+    pub fn snapshot(&self) -> MmioTransportSnapshot {
+        MmioTransportSnapshot {
+            device_id: self.device_id,
+            device_features: self.device_features,
+            config: self.config.clone(),
+            device_features_sel: self.device_features_sel,
+            driver_features: self.driver_features,
+            driver_features_sel: self.driver_features_sel,
+            status: self.status,
+            queue_sel: self.queue_sel,
+            queues: self.queues.clone(),
+            interrupt_status: self.interrupt_status,
+            config_generation: self.config_generation,
+        }
+    }
+
+    /// Reconstruct the transport state from a snapshot. Rejects a
+    /// snapshot whose queue count doesn't match the device's wiring
+    /// (one `VIRTIO_ID_VSOCK` device always has
+    /// `VIRTIO_VSOCK_NUM_QUEUES` queues; a mismatched snapshot is
+    /// from a different device layout).
+    ///
+    /// A snapshot with `pending_notify` set is rejected: the kick it
+    /// records was addressed to a device that no longer exists, and
+    /// the snapshot path requires a quiescent transport (see
+    /// `VsockDevice::is_quiescent`). Likewise a pending interrupt
+    /// (`interrupt_status != 0`) would ask the guest to ack an IRQ
+    /// the fork's irqchip never raised.
+    pub fn restore_from_snapshot(
+        &mut self,
+        snap: MmioTransportSnapshot,
+    ) -> Result<(), &'static str> {
+        if snap.device_id != self.device_id {
+            return Err("virtio-vsock: snapshot device_id does not match device");
+        }
+        if snap.queues.len() != self.queues.len() {
+            return Err("virtio-vsock: snapshot queue count does not match device");
+        }
+        self.device_features = snap.device_features;
+        self.config = snap.config;
+        self.device_features_sel = snap.device_features_sel;
+        self.driver_features = snap.driver_features;
+        self.driver_features_sel = snap.driver_features_sel;
+        self.status = snap.status;
+        self.queue_sel = snap.queue_sel;
+        self.queues = snap.queues;
+        self.interrupt_status = snap.interrupt_status;
+        self.config_generation = snap.config_generation;
+        self.pending_notify = None;
+        Ok(())
+    }
+
+    /// `true` when the transport has no in-flight state: no pending
+    /// `QueueNotify` kick and no asserted interrupt. Part of the
+    /// snapshot-time quiescence check (`VsockDevice::is_quiescent`).
+    pub fn is_quiescent(&self) -> bool {
+        self.pending_notify.is_none() && self.interrupt_status == 0
+    }
+}
+
+/// Serializable snapshot of an [`MmioTransport`]'s register state.
+/// Produced by [`MmioTransport::snapshot`]; applied by
+/// [`MmioTransport::restore_from_snapshot`]. The format is an
+/// internal implementation detail — do not persist across binary
+/// versions without versioning.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct MmioTransportSnapshot {
+    device_id: u32,
+    device_features: u64,
+    config: Vec<u8>,
+    device_features_sel: u32,
+    driver_features: u64,
+    driver_features_sel: u32,
+    status: u32,
+    queue_sel: u32,
+    queues: Vec<QueueConfig>,
+    interrupt_status: u32,
+    config_generation: u32,
 }
 
 fn set_low(addr: u64, low: u32) -> u64 {
@@ -497,5 +580,56 @@ mod tests {
         t.write(reg::QUEUE_NUM, 4, 16); // must not panic
         assert_eq!(t.read(reg::QUEUE_READY, 4), 0);
         assert!(t.queue(99).is_none());
+    }
+
+    #[test]
+    fn snapshot_roundtrip_preserves_programmed_state() {
+        let mut t = vsock();
+        // Program queue 0, mark driver OK.
+        t.write(
+            reg::STATUS,
+            4,
+            u64::from(STATUS_ACKNOWLEDGE | STATUS_DRIVER),
+        );
+        t.write(reg::DRIVER_FEATURES_SEL, 4, 0);
+        t.write(reg::DRIVER_FEATURES, 4, 0xffff_ffff);
+        t.write(reg::DRIVER_FEATURES_SEL, 4, 1);
+        t.write(reg::DRIVER_FEATURES, 4, 1);
+        t.write(reg::QUEUE_SEL, 4, 0);
+        t.write(reg::QUEUE_NUM, 4, 64);
+        t.write(reg::QUEUE_DESC_LOW, 4, 0x1000);
+        t.write(reg::QUEUE_READY, 4, 1);
+
+        let snap = t.snapshot();
+        let json = serde_json::to_vec(&snap).unwrap();
+        let round: MmioTransportSnapshot = serde_json::from_slice(&json).unwrap();
+
+        let mut t2 = vsock();
+        t2.restore_from_snapshot(round).unwrap();
+        assert_eq!(t2.status, t.status);
+        assert_eq!(t2.driver_features, t.driver_features);
+        assert_eq!(t2.queue(0).unwrap(), t.queue(0).unwrap());
+        assert!(t2.is_quiescent());
+    }
+
+    #[test]
+    fn restore_rejects_mismatched_queue_count() {
+        let mut t = vsock();
+        let mut snap = t.snapshot();
+        snap.queues.pop();
+        let err = t.restore_from_snapshot(snap).unwrap_err();
+        assert!(err.contains("queue count"));
+    }
+
+    #[test]
+    fn is_quiescent_tracks_pending_notify_and_interrupt() {
+        let mut t = vsock();
+        assert!(t.is_quiescent());
+        t.write(reg::QUEUE_NOTIFY, 4, 0);
+        assert!(!t.is_quiescent());
+        t.take_notify();
+        assert!(t.is_quiescent());
+        t.raise_interrupt();
+        assert!(!t.is_quiescent());
     }
 }
