@@ -205,6 +205,19 @@ impl SplitQueue {
         self.size
     }
 
+    /// Current avail-ring consumer cursor. Zero on a freshly-built
+    /// queue; non-zero means the device has already consumed a
+    /// chain. Used by snapshot quiescence checks.
+    pub fn next_avail_idx(&self) -> u16 {
+        self.next_avail.0
+    }
+
+    /// Current used-ring producer cursor. Zero on a freshly-built
+    /// queue.
+    pub fn next_used_idx(&self) -> u16 {
+        self.next_used.0
+    }
+
     /// Pop the next chain the driver made available, or `None` if the
     /// available ring is caught up to our consumer cursor (nothing new).
     pub fn pop_avail(&mut self, mem: &impl GuestRam) -> Result<Option<DescChain>, QueueError> {

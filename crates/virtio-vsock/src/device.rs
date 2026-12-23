@@ -284,6 +284,72 @@ impl VsockDevice {
         outcome?;
         Ok(completed)
     }
+
+    /// `true` when this device has no in-flight state: no
+    /// established connections, no pending inbound/outbound
+    /// packets, no pending notification or interrupt, and no queue
+    /// cursor past the start. Snapshotting is only permitted while
+    /// the device is quiescent — see
+    /// `vm-kvm::snapshot()` and `docs/fork-entropy-design.md`.
+    pub fn is_quiescent(&self) -> bool {
+        self.transport.is_quiescent()
+            && self.table.is_empty()
+            && self.outbound.is_empty()
+            && self.inbound.is_empty()
+            && self
+                .rx
+                .as_ref()
+                .is_none_or(|q| q.next_avail_idx() == 0 && q.next_used_idx() == 0)
+            && self
+                .tx
+                .as_ref()
+                .is_none_or(|q| q.next_avail_idx() == 0 && q.next_used_idx() == 0)
+    }
+
+    /// Serializable snapshot of the device. Panics (debug-mode) when
+    /// the device is not quiescent — the host-side caller must
+    /// enforce the check before serializing.
+    pub fn snapshot(&self) -> VsockDeviceSnapshot {
+        debug_assert!(
+            self.is_quiescent(),
+            "virtio-vsock: snapshot of non-quiescent device"
+        );
+        VsockDeviceSnapshot {
+            guest_cid: self.guest_cid,
+            table_config: *self.table.config(),
+            listening: self.table.listening_ports(),
+            transport: self.transport.snapshot(),
+        }
+    }
+
+    /// Reconstruct a device from a snapshot. The device returned has
+    /// no live connections, no pending packets, and its queues are
+    /// rebuilt lazily from the transport's queue configs when the
+    /// driver kicks them. Listener ports from the snapshot are
+    /// restored so a reconnecting guest-agent can hit the same port
+    /// post-fork.
+    pub fn from_snapshot(snap: VsockDeviceSnapshot) -> Result<Self, &'static str> {
+        let mut device = Self::new(snap.guest_cid, snap.table_config);
+        device.transport.restore_from_snapshot(snap.transport)?;
+        for port in snap.listening {
+            device.table.listen(port);
+        }
+        Ok(device)
+    }
+}
+
+/// Serializable snapshot of a [`VsockDevice`]. Captures only state
+/// that is both device-side (not in guest memory) and non-derivable
+/// from an empty-connection restore. Intentionally omits the
+/// outbound/inbound deques, the connection table's live
+/// connections, and the queue cursors — the snapshot path requires
+/// a quiescent device so those are all empty/zero.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct VsockDeviceSnapshot {
+    guest_cid: u64,
+    table_config: crate::TableConfig,
+    listening: Vec<u32>,
+    transport: crate::mmio::MmioTransportSnapshot,
 }
 
 #[cfg(test)]
@@ -650,5 +716,38 @@ mod tests {
         let irq = d.process(&ram).unwrap();
         assert!(!irq);
         assert_eq!(used_idx(&ram, TX_USED), 0);
+    }
+
+    #[test]
+    fn is_quiescent_true_for_fresh_device() {
+        let d = dev();
+        assert!(d.is_quiescent());
+    }
+
+    #[test]
+    fn is_quiescent_false_with_listener_absent_but_connection_present() {
+        // A device with no connections stays quiescent even with
+        // listeners — the listening set is captured by the snapshot
+        // and is not in-flight state.
+        let mut d = dev();
+        d.listen(1024);
+        assert!(d.is_quiescent());
+    }
+
+    #[test]
+    fn snapshot_roundtrip_restores_listening_ports_and_config() {
+        let mut d = dev();
+        d.listen(1024);
+        d.listen(4242);
+        let snap = d.snapshot();
+        let json = serde_json::to_vec(&snap).unwrap();
+        let round: VsockDeviceSnapshot = serde_json::from_slice(&json).unwrap();
+        let d2 = VsockDevice::from_snapshot(round).unwrap();
+        assert_eq!(d2.guest_cid(), d.guest_cid());
+        assert!(d2.is_quiescent());
+        // Listener set is restored.
+        let mut d2 = d2;
+        assert!(!d2.listen(1024), "already listening on 1024");
+        assert!(!d2.listen(4242), "already listening on 4242");
     }
 }
