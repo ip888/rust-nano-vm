@@ -342,6 +342,22 @@ impl RecoveryStore {
         })
     }
 
+    /// Owner of the local snapshot whose `durable_store_id` matches
+    /// `durable_id`, if any. Returned as a fresh [`OrgId`] so callers
+    /// can compare without touching the lock twice.
+    ///
+    /// Used by the `/v1/snapshots/import` handler to refuse a
+    /// cross-org import against a durable id that another org had
+    /// previously exported.
+    pub(crate) fn durable_snapshot_owner(&self, durable_id: SnapshotId) -> Option<OrgId> {
+        let state = self.state.lock().ok()?;
+        state
+            .snapshots
+            .values()
+            .find(|intent| intent.durable_store_id == Some(durable_id.0))
+            .map(|intent| OrgId::new(&intent.owner))
+    }
+
     pub(crate) fn mark_snapshot_durable(
         &self,
         local_id: SnapshotId,
