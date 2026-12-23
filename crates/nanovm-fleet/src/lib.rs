@@ -451,6 +451,21 @@ impl ProcessFleet {
         if let Some(parent) = &self.config.cgroup_parent {
             cmd.arg("--cgroup-parent").arg(parent);
         }
+        // G11: tell the worker to enforce SO_PEERCRED against our own
+        // effective UID. The orchestrator is the only process that
+        // should connect to a vmm-ipc socket; a sibling user on the
+        // host must not. We read our own UID via the owner of
+        // `/proc/self/stat` to avoid pulling in a libc or nix dep —
+        // on Linux `/proc/self/*` is owned by the process's effective
+        // UID, which is exactly what SO_PEERCRED will report on the
+        // worker side.
+        if let Some(uid) = own_effective_uid() {
+            cmd.arg("--expected-peer-uid").arg(uid.to_string());
+        } else {
+            tracing::warn!(
+                "could not determine own effective UID; vmm-child peer-UID enforcement skipped"
+            );
+        }
         // CI occasionally races an in-flight relink of the jailer/worker
         // binary and returns ETXTBSY from execve(). Treat that as transient.
         let mut child = None;
@@ -665,6 +680,25 @@ impl ProcessFleet {
 }
 
 static NEXT_SNAPSHOT_NAMESPACE: AtomicU64 = AtomicU64::new(1);
+
+/// Read our own effective UID without a libc/nix dependency. On Linux,
+/// `/proc/self/stat` (and every other `/proc/self/*` entry) is owned by
+/// the calling process's effective UID, which is exactly the value the
+/// kernel will report over `SO_PEERCRED` on the vmm-child side. Returns
+/// `None` on non-Linux hosts or if `/proc` is not mounted (fleet unit
+/// tests on macOS, hypothetical chroot without `/proc`).
+#[cfg(unix)]
+fn own_effective_uid() -> Option<u32> {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata("/proc/self/stat")
+        .ok()
+        .map(|m| m.uid())
+}
+
+#[cfg(not(unix))]
+fn own_effective_uid() -> Option<u32> {
+    None
+}
 
 fn create_snapshot_namespace(root: &Path) -> std::io::Result<PathBuf> {
     std::fs::create_dir_all(root)?;
