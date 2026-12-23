@@ -114,15 +114,18 @@ preserved on the `pre-java-pivot` branch.
   - `Admin` — enforced on `POST /v1/keys`, `DELETE /v1/keys/:id`
     (`crates/control-plane/src/keys.rs:79,117`), and billing
     (`crates/control-plane/src/billing.rs:1612`).
-  - `Developer+` — enforced on `DELETE /v1/vms/:id` and
-    `DELETE /v1/snapshots/:id`
-    (`crates/control-plane/src/routes.rs:1019,1495`).
-  - All other authenticated endpoints (including `fork`,
-    `sandbox invoke`, VM create, snapshot create, list) are
-    gated only by `require_token`; any authenticated role reaches
-    them. `Viewer` is effectively the floor rather than an
-    explicitly checked bound. Adding a `require_role(Role::Viewer)`
-    on the remaining mutating routes is tracked as _G16_ below.
+  - `Developer+` — enforced on `DELETE /v1/vms/:id`,
+    `DELETE /v1/snapshots/:id`, and (added by [PR #351](https://github.com/ip888/rust-nano-vm/pull/351))
+    `POST /v1/vms`, `POST /v1/vms/:id/snapshot`,
+    `POST /v1/snapshots/:id/restore`,
+    `POST /v1/snapshots/:id/fork`, `POST /v1/sandbox/invoke`
+    (`crates/control-plane/src/routes.rs`,
+    `crates/control-plane/src/sandbox.rs`).
+  - All other authenticated endpoints (list, read, exec, health,
+    usage, runtime-token listing) are gated only by
+    `require_token`; any authenticated role reaches them.
+    `Viewer` is the effective floor there. See _G16_ below for
+    the history.
 - **Runtime-issued tokens.** `POST /v1/keys` mints a 256-bit token
   (`/dev/urandom` → base64url, `nv_` prefix) that is shown once.
   (`crates/control-plane/src/auth.rs:756`,
@@ -406,8 +409,9 @@ block; "Low" is hygiene.
   `RNDADDENTROPY` vsock message handled by `guest-agent` before the
   first vCPU re-enters guest mode; document a `post_fork` hook on
   `/v1/sandbox/invoke` so the tenant can rotate heap secrets.
-- **G15 — Auth-off mode grants anonymous callers `Admin`.** When
-  `NANOVM_API_TOKENS` is empty (common for local dev, and the
+- **G15 — Auth-off mode grants anonymous callers `Admin`.**
+  _Status: fix in review on [PR #351](https://github.com/ip888/rust-nano-vm/pull/351)._
+  When `NANOVM_API_TOKENS` is empty (common for local dev, and the
   default for a freshly-deployed Helm release that has not yet been
   configured), the `require_token` middleware falls through without
   requiring a header and injects
@@ -418,10 +422,12 @@ block; "Low" is hygiene.
   (`crates/control-plane/src/auth.rs:800-808`.) The behaviour is
   _documented_ ("useful for local dev; production deployments must
   set `NANOVM_API_TOKENS`") but an enterprise reviewer will still
-  class it as a dangerous default. Mitigation plan: refuse to serve
-  if `NANOVM_API_TOKENS` is empty unless a separate
-  `NANOVM_ALLOW_ANONYMOUS=1` escape hatch is set, and log a WARN at
-  startup in either case.
+  class it as a dangerous default. **PR #351** has
+  `nanovm-control-plane` refuse to start when `NANOVM_API_TOKENS` is
+  empty unless `NANOVM_ALLOW_ANONYMOUS=1` is also set, and wires the
+  Helm chart to emit that flag only on the explicit opt-in
+  `config.apiTokens: "NONE"` shape. Library users of `router()` are
+  unchanged (unit tests, embedded harnesses).
 
 ### Medium
 
@@ -431,14 +437,19 @@ block; "Low" is hygiene.
   plan: document the expected ingress contract (TLS version, cipher
   allow-list, client-cert option) in `docs/production-runbook.md`.
 - **G6 — Bearer-token comparison is a `HashMap` lookup, not a
-  constant-time compare.** `HashMap<String, TokenEntry>` is keyed by
+  constant-time compare.**
+  _Status: fix in review on [PR #351](https://github.com/ip888/rust-nano-vm/pull/351)._
+  `HashMap<String, TokenEntry>` is keyed by
   the plaintext token. Standard-library `HashMap` uses SipHash with
   a per-process random key, which is already resistant to
   cache-/time-based key-guessing over the network, so we don't
-  consider this exploitable today. Mitigation plan: either switch to
-  a keyed hash of the token (store `BLAKE3(token, host-secret)` and
-  compare constant-time with `subtle::ConstantTimeEq`), or move to an
-  HMAC-based scheme at the same time as persisted runtime tokens.
+  consider this exploitable today. **PR #351** replaces the
+  `HashMap::get` lookup with a linear scan over the configured set
+  using `subtle::ConstantTimeEq`. The scan walks every entry
+  unconditionally (no early `break` on match), so response-time
+  variance reveals neither a shared prefix nor the set size. The
+  `id_to_token` map stays HashMap-keyed by the public `TokenId`
+  (no secret in the key).
 - **G7 — Runtime tokens are in-memory only unless
   `NANOVM_TOKEN_STORE_PATH` is set.** A single-replica restart drops
   every runtime token. The persistence shim exists; multi-replica
@@ -478,16 +489,22 @@ block; "Low" is hygiene.
   hash-chain.** A local root can rewrite history. Streaming to the
   configured HTTP sink (already supported) in parallel closes this
   for the honest-sink-operator case.
-- **G16 — RBAC floor is implicit.** `require_role` is called on the
+- **G16 — RBAC floor is implicit.**
+  _Status: fix in review on [PR #351](https://github.com/ip888/rust-nano-vm/pull/351)._
+  `require_role` is called on the
   admin and developer surfaces (see §4.1) but not on the rest of
   the `/v1/*` tree, so there is no explicit "Viewer or higher"
   gate. The effect is that any authenticated token reaches
   `fork` / `sandbox invoke` / VM create / snapshot create, which is
   the intended policy today — but if a role lower than `Viewer` is
   ever added, or the middleware is accidentally replaced with a
-  shim that forgets to inject the role, the gap is silent.
-  Mitigation plan: add an explicit `require_role(Role::Viewer)`
-  guard on every mutating route in `routes.rs`.
+  shim that forgets to inject the role, the gap is silent. **PR
+  #351** adds `require_role(Role::Developer)` to `POST /v1/vms`,
+  `POST /v1/vms/:id/snapshot`, `POST /v1/snapshots/:id/restore`,
+  `POST /v1/snapshots/:id/fork`, and `POST /v1/sandbox/invoke` —
+  raising the floor to `Developer` on routes that execute guest
+  code or allocate backend resources, matching the role
+  descriptions in `docs/rbac.md`.
 
 ## 8. Items we deliberately do NOT treat as mitigations
 
@@ -502,3 +519,7 @@ block; "Low" is hygiene.
 
 - 2026-12-23: initial draft; covers the tree at `cab9c06`. Gaps G1–G14
   listed for Ihor to plan Stage 9B follow-up fixes.
+- 2026-12-23: G6 (constant-time token compare), G15 (fail-closed on
+  empty `NANOVM_API_TOKENS`) and G16 (`Developer` floor on the mutating
+  route set) marked as fix-in-review; mitigation shipping on
+  [PR #351](https://github.com/ip888/rust-nano-vm/pull/351).
