@@ -62,15 +62,17 @@ struct Args {
 
     /// Drop to this UID before `execve()`. Omit to keep the
     /// jailer's own UID. Pair with a distinct UID per VM to close
-    /// G2 from the threat model. NOTE: supplementary groups are
-    /// NOT cleared — launch the jailer under `setpriv
-    /// --clear-groups` (or systemd `SupplementaryGroups=` left
-    /// unset) when relying on per-VM UID isolation.
+    /// G2 from the threat model. When the jailer runs as root,
+    /// Rust's stdlib also calls `setgroups(0, NULL)` so the
+    /// worker loses the operator's supplementary groups — set
+    /// `--run-as-gid` to the kvm group if the worker opens
+    /// `/dev/kvm` after the drop.
     #[arg(long)]
     run_as_uid: Option<u32>,
 
     /// Drop to this GID before `execve()`. Omit to keep the
-    /// jailer's own GID.
+    /// jailer's own GID. On a typical `root:kvm 660` /dev/kvm,
+    /// pass the kvm group here so the worker can still open it.
     #[arg(long)]
     run_as_gid: Option<u32>,
 }

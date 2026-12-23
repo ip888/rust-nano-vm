@@ -79,12 +79,19 @@ pub struct JailerConfig {
     /// compromise from reading sibling VMMs' snapshot files and
     /// sockets.
     ///
-    /// Caveat: `setgroups(2)` is NOT called. Supplementary groups
-    /// the jailer inherited from the operator service user are
-    /// retained by the worker. Launch the jailer with a cleared
-    /// supplementary-group set (systemd `SupplementaryGroups=`
-    /// left unset, or `setpriv --clear-groups` in front) when you
-    /// rely on per-VM UID isolation.
+    /// When the jailer runs as root and `run_as_uid` is set
+    /// without an explicit group list, Rust's stdlib clears
+    /// supplementary groups via `setgroups(0, NULL)` before the
+    /// `setuid` — so the per-VM worker loses the operator's
+    /// supplementary groups, which is what G2 wants. (If the
+    /// jailer lacks CAP_SETGID the stdlib swallows `EPERM`;
+    /// operators who need the guarantee should also run under
+    /// `setpriv --clear-groups`.)
+    ///
+    /// Consequence: the worker loses membership in the `kvm`
+    /// group too. If it opens `/dev/kvm` after the drop, pair
+    /// this with `run_as_gid = Some(<kvm_gid>)` so the primary
+    /// GID retains access, or relax the device permissions.
     pub run_as_uid: Option<u32>,
     /// Numeric GID to drop to before `execve()`. `None` keeps the
     /// jailer's own GID. Rust's stdlib always applies `setgid`
@@ -372,14 +379,23 @@ fn exec_into_worker(cfg: &JailerConfig) -> Result<Infallible, JailerError> {
     // first for readability so the "GID before UID" invariant is
     // obvious at the call site. See G2 in `docs/threat-model.md`.
     //
-    // NOTE: `CommandExt::uid`/`gid` do NOT call `setgroups(2)`. If
-    // the jailer inherits supplementary groups from the operator
-    // service user, the dropped-to-per-VM-UID worker keeps them,
-    // which partially defeats the per-VM isolation. Launch the
-    // jailer with an empty supplementary-group set (systemd
-    // `SupplementaryGroups=` left unset, or `setpriv --clear-groups`
-    // in front) until a `pre_exec` hook lands that calls
-    // `setgroups(0, NULL)` for us.
+    // When the jailer runs as root (euid 0) and we set a UID via
+    // `.uid()` without also setting an explicit group list, Rust's
+    // stdlib calls `setgroups(0, NULL)` before `setuid` — the
+    // supplementary groups the jailer inherited from the operator
+    // service user are dropped on our behalf. That's the behaviour
+    // G2 wants: the per-VM UID worker does not keep membership in
+    // the operator's groups. (If the jailer lacks CAP_SETGID the
+    // stdlib swallows `EPERM`, so this is best-effort rather than
+    // enforced — operators who need the guarantee should still
+    // launch the jailer under `setpriv --clear-groups`.)
+    //
+    // Consequence worth knowing: the dropped-UID worker also loses
+    // membership in the `kvm` group (or whatever group owns
+    // `/dev/kvm` under the typical `root:kvm 660` perms). If the
+    // worker opens `/dev/kvm` after the drop, pass the kvm group
+    // via `--run-as-gid` so the primary GID retains access, or
+    // relax the device permissions.
     if let Some(gid) = cfg.run_as_gid {
         cmd.gid(gid);
     }
