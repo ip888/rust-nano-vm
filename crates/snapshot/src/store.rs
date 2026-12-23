@@ -58,6 +58,7 @@ use std::sync::{
 
 use thiserror::Error;
 
+use crate::signing;
 use crate::{Manifest, SnapshotError};
 
 /// Snapshot id type. Mirrors `vm_core::SnapshotId(u64)` but kept here
@@ -252,6 +253,16 @@ pub(crate) fn validate_downloaded_snapshot(
         }
         .into());
     }
+    // G10: when the deployment opted into snapshot signing, refuse to
+    // hand back a snapshot whose manifest cannot be verified.
+    // Fail-closed: if the backing file exists we require a signature
+    // and check it; if the backing file is absent (mock backends, dry
+    // runs) we do not pretend to verify integrity we cannot measure.
+    if manifest.backing_file_path(dir).exists() {
+        if let Some(key) = signing::env_key().map_err(StoreError::from)? {
+            signing::verify_manifest(&manifest, dir, &key)?;
+        }
+    }
     Ok(())
 }
 
@@ -367,6 +378,19 @@ impl FsSnapshotStore {
                     continue;
                 }
                 fs::copy(entry.path(), staging.join(entry.file_name()))?;
+            }
+            // G10: sign the manifest once every artefact is in staging
+            // but before the completion marker goes down. If the env
+            // key is set and the backing file was copied, re-read the
+            // manifest, sign it over the staged memory.cow, and write
+            // it back. Unsigned manifests remain the default; see
+            // `signing` module docs.
+            if manifest.backing_file_path(&staging).exists() {
+                if let Some(key) = signing::env_key().map_err(StoreError::from)? {
+                    let mut m = Manifest::read_from_dir(&staging)?;
+                    signing::sign_manifest(&mut m, &staging, &key)?;
+                    m.write_to_dir(&staging)?;
+                }
             }
             before_publish(&staging)?;
             fs::write(staging.join(FS_COMPLETION_MARKER), b"nanovm-snapshot-v1\n")?;

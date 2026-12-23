@@ -44,6 +44,7 @@ use thiserror::Error;
 mod runtime;
 #[cfg(feature = "s3")]
 mod s3;
+pub mod signing;
 mod store;
 pub use runtime::{
     CowFaultAction, CowPager, RuntimeError, UffdPagefaultEvent, UFFDIO_REGISTER_MODE_MISSING,
@@ -105,6 +106,19 @@ pub struct Manifest {
     /// so JSON output is deterministic (good for diffing).
     #[serde(default)]
     pub labels: BTreeMap<String, String>,
+    /// Lowercase hex of `SHA256(memory.cow)`, covered by
+    /// [`Self::signature`]. Written by
+    /// [`signing::sign_manifest`](crate::signing::sign_manifest); verified
+    /// by [`signing::verify_manifest`](crate::signing::verify_manifest).
+    /// Backward-compatible: older unsigned manifests have `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_cow_sha256: Option<String>,
+    /// Detached HMAC-SHA256 signature over the manifest's canonical
+    /// bytes and the memory image's SHA-256. See [`signing`] for the
+    /// deployment pattern and the covered bytes. Backward-compatible:
+    /// older unsigned manifests have `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signature: Option<signing::ManifestSignature>,
 }
 
 fn default_backing_file() -> String {
@@ -124,6 +138,8 @@ impl Manifest {
             kernel_cmdline: String::new(),
             backing_file: default_backing_file(),
             labels: BTreeMap::new(),
+            memory_cow_sha256: None,
+            signature: None,
         }
     }
 
@@ -470,6 +486,33 @@ pub enum SnapshotError {
         /// Page count as recorded in (or passed to) the header.
         page_count: u64,
     },
+    /// A snapshot signing / verification step failed in a way that is
+    /// not a tag mismatch: misconfigured key, missing `memory_cow_sha256`,
+    /// unexpected serialization. Distinct from
+    /// [`Self::SignatureMismatch`] so callers can fail-closed on a
+    /// mismatch but recover from a misconfiguration.
+    #[error("snapshot signing error: {reason}")]
+    Signing {
+        /// Human-readable detail.
+        reason: String,
+    },
+    /// The HMAC tag or the memory-image SHA-256 does not match the
+    /// manifest. Always a hard failure — the snapshot has been
+    /// tampered with, or was signed with a different key.
+    #[error("snapshot signature mismatch: {reason}")]
+    SignatureMismatch {
+        /// Which check failed (manifest HMAC vs. memory.cow hash).
+        reason: String,
+    },
+    /// The manifest carries no signature, but the current deployment
+    /// has `NANOVM_SNAPSHOT_SIGNING_KEY` set and requires one.
+    /// Fail-closed: an operator who opted into signing never accepts
+    /// an unsigned snapshot.
+    #[error(
+        "snapshot manifest is unsigned but NANOVM_SNAPSHOT_SIGNING_KEY is set; \
+         refusing to load"
+    )]
+    MissingSignature,
 }
 
 #[cfg(test)]
