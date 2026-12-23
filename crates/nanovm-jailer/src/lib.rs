@@ -81,13 +81,21 @@ pub struct JailerConfig {
     ///
     /// Optional per-VM rootfs. When set, the jailer calls
     /// `chroot(2)` into this directory before `execve`, so the
-    /// worker sees it as `/`. Must be an absolute path, must
-    /// contain the worker binary at the SAME path as
-    /// `vmm_child_binary` (we chroot before exec, so the kernel's
-    /// resolution of the exec target happens inside the new root),
-    /// and the jailer must still have `CAP_SYS_CHROOT` at the
-    /// chroot call (which is why it runs before the UID drop).
+    /// worker sees it as `/`. Must be an absolute path. The
+    /// kernel resolves both the worker binary (`vmm_child_binary`)
+    /// AND the socket path (`socket`) inside the new root once
+    /// chroot has happened, so both must be reachable at the same
+    /// absolute paths inside `chroot_dir`. The jailer must still
+    /// have `CAP_SYS_CHROOT` at the chroot call, which is why it
+    /// runs before the UID drop.
+    ///
     /// Closes the second half of G2 in `docs/threat-model.md`.
+    /// This is `chroot`, not `pivot_root`: it is weaker than a
+    /// proper mount namespace, but combined with the UID drop
+    /// (which strips `CAP_SYS_CHROOT` from the worker) it closes
+    /// the "worker can read sibling snapshot files by path" half
+    /// of G2. Mount-namespace isolation (`CLONE_NEWNS` +
+    /// `pivot_root`) remains a separate follow-up.
     pub chroot_dir: Option<PathBuf>,
     /// When the jailer runs as root and `run_as_uid` is set
     /// without an explicit group list, Rust's stdlib clears
@@ -390,6 +398,12 @@ pub fn apply_isolation_and_exec(cfg: JailerConfig) -> Result<Infallible, JailerE
 /// the empty child cgroup. Best-effort — every step logs at `warn`
 /// on failure and continues; the original exec error is what the
 /// caller cares about.
+///
+/// When `cfg.chroot_dir` was set, the cgroupfs paths this function
+/// touches no longer resolve (they are outside the new root). The
+/// warn-log path handles that — nothing silently succeeds — but the
+/// child cgroup leaks until the next spawn with the same `vm_id`
+/// hits `JailerError::AlreadyExists` and the operator reconciles.
 fn cleanup_after_exec_failure(parent: &Path, child: &Path) {
     let parent_procs = parent.join("cgroup.procs");
     if let Err(e) = fs::write(&parent_procs, std::process::id().to_string()) {
