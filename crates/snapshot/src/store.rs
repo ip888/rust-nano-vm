@@ -58,6 +58,7 @@ use std::sync::{
 
 use thiserror::Error;
 
+use crate::signing;
 use crate::{Manifest, SnapshotError};
 
 /// Snapshot id type. Mirrors `vm_core::SnapshotId(u64)` but kept here
@@ -252,6 +253,21 @@ pub(crate) fn validate_downloaded_snapshot(
         }
         .into());
     }
+    // G10: snapshot signing is fail-closed in two directions.
+    //   - When the deployment opts in (NANOVM_SNAPSHOT_SIGNING_KEY is
+    //     set), every loaded manifest MUST verify: a missing
+    //     `signature` is a hard MissingSignature, and a tag or digest
+    //     mismatch is a SignatureMismatch. `verify_manifest` itself
+    //     validates `backing_file` with `safe_backing_filename`
+    //     before opening the file, so an attacker-controlled
+    //     manifest cannot redirect the sha256 read.
+    //   - When the manifest carries a signature but the deployment
+    //     has not opted in, we still have no key to check with, so we
+    //     accept it; an operator that wants enforcement sets the env
+    //     var.
+    if let Some(key) = signing::env_key().map_err(StoreError::from)? {
+        signing::verify_manifest(&manifest, dir, &key)?;
+    }
     Ok(())
 }
 
@@ -367,6 +383,18 @@ impl FsSnapshotStore {
                     continue;
                 }
                 fs::copy(entry.path(), staging.join(entry.file_name()))?;
+            }
+            // G10: sign the manifest once every artefact is in staging
+            // but before the completion marker goes down. Fail-closed:
+            // once the deployment opts in via
+            // NANOVM_SNAPSHOT_SIGNING_KEY we always sign — if there
+            // is no memory.cow to hash, we refuse to publish rather
+            // than silently commit an unsigned snapshot the
+            // corresponding get() will reject.
+            if let Some(key) = signing::env_key().map_err(StoreError::from)? {
+                let mut m = Manifest::read_from_dir(&staging)?;
+                signing::sign_manifest(&mut m, &staging, &key)?;
+                m.write_to_dir(&staging)?;
             }
             before_publish(&staging)?;
             fs::write(staging.join(FS_COMPLETION_MARKER), b"nanovm-snapshot-v1\n")?;

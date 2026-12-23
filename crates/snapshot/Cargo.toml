@@ -14,6 +14,13 @@ readme = "../../README.md"
 thiserror.workspace = true
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
+# Snapshot manifest signing (G10, opt-in via NANOVM_SNAPSHOT_SIGNING_KEY).
+# `sha2` + `hmac` match the versions already used in control-plane; `subtle`
+# for the constant-time tag compare; `base64` for the env var's encoding.
+sha2 = "0.11"
+hmac = "0.13"
+subtle = "2"
+base64 = { workspace = true }
 # S3 backend is opt-in: enabling `s3` pulls in `aws-sdk-s3` and a
 # couple dozen transitive crates. Keeping it off by default means
 # `cargo build --workspace` stays portable and fast for anyone not
