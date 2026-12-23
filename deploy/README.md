@@ -216,14 +216,18 @@ Drop-in configs live under `deploy/prometheus/` and `deploy/grafana/`:
 |-------------------------------------------------|-----------------------------------------------|
 | `deploy/prometheus/prometheus-scrape.yaml`      | Static + Kubernetes-SD scrape job for nanovm  |
 | `deploy/prometheus/alerts.yaml`                 | 4 production alerts (down / latency / pool / throttle) |
+| `deploy/prometheus/slo-rules.yaml`              | SLO recording rules + multi-window burn-rate alerts (see [`docs/slo.md`](../docs/slo.md)) |
 | `deploy/grafana/dashboards/nanovm-overview.json`| Operator-facing dashboard with the headline 6 panels |
+| `deploy/grafana/dashboards/nanovm-slo.json`     | SLO view: availability, fork success, latency, warm-pool hit rate + 30d error-budget tiles |
 
-The Grafana dashboard expects a Prometheus datasource and a `job`
-template variable that defaults to `nanovm`. Import it via Grafana →
+The Grafana dashboards expect a Prometheus datasource and a `job`
+template variable that defaults to `nanovm`. Import them via Grafana →
 Dashboards → New → Import → upload JSON.
 
 The alerting rules assume a scrape `job_name: nanovm` (matches the
-example scrape config). Rename if yours differs.
+example scrape config). Rename if yours differs. The SLO burn-rate
+alerts depend on the recording rules in `slo-rules.yaml`; load both
+files together.
 
 ### Metrics reference
 

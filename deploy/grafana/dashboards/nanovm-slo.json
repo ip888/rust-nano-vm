@@ -1,0 +1,465 @@
+{
+  "annotations": {
+    "list": [
+      {
+        "builtIn": 1,
+        "datasource": { "type": "grafana", "uid": "-- Grafana --" },
+        "enable": true,
+        "hide": true,
+        "iconColor": "rgba(0, 211, 255, 1)",
+        "name": "Annotations & Alerts",
+        "type": "dashboard"
+      }
+    ]
+  },
+  "description": "SLO view of nanovm-control-plane: availability, fork success rate, mean fork latency, and warm-pool hit rate, each with a 30-day error-budget tile. Companion to docs/slo.md and deploy/prometheus/slo-rules.yaml.",
+  "editable": true,
+  "fiscalYearStartMonth": 0,
+  "graphTooltip": 1,
+  "id": null,
+  "iteration": 1,
+  "links": [
+    {
+      "asDropdown": false,
+      "icon": "doc",
+      "includeVars": false,
+      "keepTime": false,
+      "tags": ["nanovm"],
+      "targetBlank": true,
+      "title": "SLO definitions",
+      "tooltip": "docs/slo.md",
+      "type": "link",
+      "url": "https://github.com/ip888/rust-nano-vm/blob/main/docs/slo.md"
+    },
+    {
+      "asDropdown": false,
+      "icon": "dashboard",
+      "includeVars": false,
+      "keepTime": true,
+      "tags": ["nanovm"],
+      "targetBlank": false,
+      "title": "nanovm overview",
+      "type": "link",
+      "url": "/d/nanovm-overview"
+    }
+  ],
+  "panels": [
+    {
+      "type": "row",
+      "id": 100,
+      "title": "Error budget (30 day)",
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 0 },
+      "collapsed": false,
+      "panels": []
+    },
+    {
+      "type": "stat",
+      "id": 1,
+      "title": "Availability budget remaining",
+      "description": "Fraction of the 30d availability error budget still available. Target 99.9%.",
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "gridPos": { "h": 6, "w": 6, "x": 0, "y": 1 },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit",
+          "min": 0,
+          "max": 1,
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "red", "value": null },
+              { "color": "orange", "value": 0.1 },
+              { "color": "yellow", "value": 0.5 },
+              { "color": "green", "value": 0.75 }
+            ]
+          }
+        }
+      },
+      "options": {
+        "colorMode": "background",
+        "graphMode": "area",
+        "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false }
+      },
+      "targets": [
+        {
+          "expr": "nanovm:slo:availability:budget_remaining_ratio",
+          "refId": "A",
+          "legendFormat": "budget"
+        }
+      ]
+    },
+    {
+      "type": "stat",
+      "id": 2,
+      "title": "Fork success budget remaining",
+      "description": "Fraction of the 30d fork-success error budget still available. Target 99.9%.",
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "gridPos": { "h": 6, "w": 6, "x": 6, "y": 1 },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit",
+          "min": 0,
+          "max": 1,
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "red", "value": null },
+              { "color": "orange", "value": 0.1 },
+              { "color": "yellow", "value": 0.5 },
+              { "color": "green", "value": 0.75 }
+            ]
+          }
+        }
+      },
+      "options": {
+        "colorMode": "background",
+        "graphMode": "area",
+        "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false }
+      },
+      "targets": [
+        {
+          "expr": "nanovm:slo:fork_success:budget_remaining_ratio",
+          "refId": "A",
+          "legendFormat": "budget"
+        }
+      ]
+    },
+    {
+      "type": "stat",
+      "id": 3,
+      "title": "Warm-pool hit budget remaining",
+      "description": "Fraction of the 30d warm-pool hit-rate error budget still available. Target 90%.",
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "gridPos": { "h": 6, "w": 6, "x": 12, "y": 1 },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit",
+          "min": 0,
+          "max": 1,
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "red", "value": null },
+              { "color": "orange", "value": 0.1 },
+              { "color": "yellow", "value": 0.5 },
+              { "color": "green", "value": 0.75 }
+            ]
+          }
+        }
+      },
+      "options": {
+        "colorMode": "background",
+        "graphMode": "area",
+        "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false }
+      },
+      "targets": [
+        {
+          "expr": "nanovm:slo:warm_pool_hit:budget_remaining_ratio",
+          "refId": "A",
+          "legendFormat": "budget"
+        }
+      ]
+    },
+    {
+      "type": "stat",
+      "id": 4,
+      "title": "Fork mean latency (30d)",
+      "description": "Mean fork wall-time over 30d. Target ≤ 80ms (S3a). p95 target is provisional pending histogram buckets.",
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "gridPos": { "h": 6, "w": 6, "x": 18, "y": 1 },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ms",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "green", "value": null },
+              { "color": "yellow", "value": 60 },
+              { "color": "orange", "value": 80 },
+              { "color": "red", "value": 150 }
+            ]
+          }
+        }
+      },
+      "options": {
+        "colorMode": "background",
+        "graphMode": "area",
+        "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false }
+      },
+      "targets": [
+        {
+          "expr": "nanovm:slo:fork_latency_ms:mean_rate30d",
+          "refId": "A",
+          "legendFormat": "mean"
+        }
+      ]
+    },
+    {
+      "type": "row",
+      "id": 101,
+      "title": "S1 — Availability (nanovm_up)",
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 7 },
+      "collapsed": false,
+      "panels": []
+    },
+    {
+      "type": "timeseries",
+      "id": 10,
+      "title": "Availability over time",
+      "description": "Short-window (5m) and long-window (1h, 1d) availability. Dashed line = SLO (99.9%).",
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "gridPos": { "h": 8, "w": 16, "x": 0, "y": 8 },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit",
+          "min": 0.99,
+          "max": 1,
+          "custom": {
+            "drawStyle": "line",
+            "lineInterpolation": "linear",
+            "fillOpacity": 10
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "red", "value": null },
+              { "color": "green", "value": 0.999 }
+            ]
+          }
+        }
+      },
+      "options": {
+        "legend": { "displayMode": "list", "placement": "bottom" },
+        "tooltip": { "mode": "multi" }
+      },
+      "targets": [
+        { "expr": "nanovm:slo:availability:ratio_rate5m", "refId": "A", "legendFormat": "5m" },
+        { "expr": "nanovm:slo:availability:ratio_rate1h", "refId": "B", "legendFormat": "1h" },
+        { "expr": "nanovm:slo:availability:ratio_rate1d", "refId": "C", "legendFormat": "1d" },
+        { "expr": "vector(0.999)", "refId": "D", "legendFormat": "SLO 99.9%" }
+      ]
+    },
+    {
+      "type": "gauge",
+      "id": 11,
+      "title": "Availability (30d)",
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "gridPos": { "h": 8, "w": 8, "x": 16, "y": 8 },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit",
+          "min": 0.99,
+          "max": 1,
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "red", "value": null },
+              { "color": "orange", "value": 0.995 },
+              { "color": "green", "value": 0.999 }
+            ]
+          }
+        }
+      },
+      "targets": [
+        { "expr": "nanovm:slo:availability:ratio_rate30d", "refId": "A" }
+      ]
+    },
+    {
+      "type": "row",
+      "id": 102,
+      "title": "S2 — Fork success rate",
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 16 },
+      "collapsed": false,
+      "panels": []
+    },
+    {
+      "type": "timeseries",
+      "id": 20,
+      "title": "Fork success rate",
+      "description": "successful forks / (successful + 429 throttled + 402 dunning). Dashed line = SLO (99.9%).",
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "gridPos": { "h": 8, "w": 16, "x": 0, "y": 17 },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit",
+          "min": 0.9,
+          "max": 1,
+          "custom": {
+            "drawStyle": "line",
+            "lineInterpolation": "linear",
+            "fillOpacity": 10
+          }
+        }
+      },
+      "targets": [
+        { "expr": "nanovm:slo:fork_success:ratio_rate5m", "refId": "A", "legendFormat": "5m" },
+        { "expr": "nanovm:slo:fork_success:ratio_rate1h", "refId": "B", "legendFormat": "1h" },
+        { "expr": "nanovm:slo:fork_success:ratio_rate1d", "refId": "C", "legendFormat": "1d" },
+        { "expr": "vector(0.999)", "refId": "D", "legendFormat": "SLO 99.9%" }
+      ]
+    },
+    {
+      "type": "timeseries",
+      "id": 21,
+      "title": "Rejections per second",
+      "description": "Breakdown of rejections feeding the success-rate complement.",
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "gridPos": { "h": 8, "w": 8, "x": 16, "y": 17 },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops",
+          "custom": {
+            "drawStyle": "bars",
+            "fillOpacity": 60,
+            "stacking": { "mode": "normal" }
+          }
+        }
+      },
+      "targets": [
+        {
+          "expr": "sum(rate(nanovm_fork_quota_throttled_total{job=\"nanovm\"}[5m]))",
+          "refId": "A",
+          "legendFormat": "quota 429"
+        },
+        {
+          "expr": "sum(rate(nanovm_dunning_blocked_total{job=\"nanovm\"}[5m]))",
+          "refId": "B",
+          "legendFormat": "dunning 402"
+        }
+      ]
+    },
+    {
+      "type": "row",
+      "id": 103,
+      "title": "S3 — Fork latency",
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 25 },
+      "collapsed": false,
+      "panels": []
+    },
+    {
+      "type": "timeseries",
+      "id": 30,
+      "title": "Fork mean latency",
+      "description": "Mean fork wall-time (sum/count). Dashed line = S3a SLO (80ms). p95/p99 targets are provisional until histogram buckets land — see docs/slo.md.",
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "gridPos": { "h": 8, "w": 24, "x": 0, "y": 26 },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ms",
+          "custom": {
+            "drawStyle": "line",
+            "lineInterpolation": "linear",
+            "fillOpacity": 10
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "green", "value": null },
+              { "color": "orange", "value": 80 },
+              { "color": "red", "value": 150 }
+            ]
+          }
+        }
+      },
+      "targets": [
+        { "expr": "nanovm:slo:fork_latency_ms:mean_rate5m", "refId": "A", "legendFormat": "5m" },
+        { "expr": "nanovm:slo:fork_latency_ms:mean_rate1h", "refId": "B", "legendFormat": "1h" },
+        { "expr": "nanovm:slo:fork_latency_ms:mean_rate1d", "refId": "C", "legendFormat": "1d" },
+        { "expr": "vector(80)", "refId": "D", "legendFormat": "SLO 80ms" }
+      ]
+    },
+    {
+      "type": "row",
+      "id": 104,
+      "title": "S4 — Warm-pool hit rate",
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 34 },
+      "collapsed": false,
+      "panels": []
+    },
+    {
+      "type": "timeseries",
+      "id": 40,
+      "title": "Warm-pool hit rate",
+      "description": "Fraction of forks served from the warm pool. Dashed line = SLO (90%).",
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "gridPos": { "h": 8, "w": 16, "x": 0, "y": 35 },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit",
+          "min": 0,
+          "max": 1,
+          "custom": {
+            "drawStyle": "line",
+            "lineInterpolation": "linear",
+            "fillOpacity": 10
+          }
+        }
+      },
+      "targets": [
+        { "expr": "nanovm:slo:warm_pool_hit:ratio_rate5m", "refId": "A", "legendFormat": "5m" },
+        { "expr": "nanovm:slo:warm_pool_hit:ratio_rate1h", "refId": "B", "legendFormat": "1h" },
+        { "expr": "nanovm:slo:warm_pool_hit:ratio_rate1d", "refId": "C", "legendFormat": "1d" },
+        { "expr": "vector(0.90)", "refId": "D", "legendFormat": "SLO 90%" }
+      ]
+    },
+    {
+      "type": "timeseries",
+      "id": 41,
+      "title": "Hits vs misses",
+      "description": "Raw hit/miss rates feeding the ratio above.",
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "gridPos": { "h": 8, "w": 8, "x": 16, "y": 35 },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops",
+          "custom": {
+            "drawStyle": "line",
+            "fillOpacity": 10,
+            "stacking": { "mode": "none" }
+          }
+        }
+      },
+      "targets": [
+        {
+          "expr": "rate(nanovm_warm_pool_hits_total{job=\"nanovm\"}[5m])",
+          "refId": "A",
+          "legendFormat": "hits"
+        },
+        {
+          "expr": "rate(nanovm_warm_pool_misses_total{job=\"nanovm\"}[5m])",
+          "refId": "B",
+          "legendFormat": "misses"
+        }
+      ]
+    }
+  ],
+  "refresh": "30s",
+  "schemaVersion": 38,
+  "style": "dark",
+  "tags": ["nanovm", "slo"],
+  "templating": {
+    "list": [
+      {
+        "current": {},
+        "hide": 0,
+        "includeAll": false,
+        "label": "Prometheus",
+        "multi": false,
+        "name": "DS_PROMETHEUS",
+        "options": [],
+        "query": "prometheus",
+        "refresh": 1,
+        "regex": "",
+        "skipUrlSync": false,
+        "type": "datasource"
+      }
+    ]
+  },
+  "time": { "from": "now-7d", "to": "now" },
+  "timepicker": {},
+  "timezone": "",
+  "title": "nanovm — SLOs & error budgets",
+  "uid": "nanovm-slo",
+  "version": 1,
+  "weekStart": ""
+}
