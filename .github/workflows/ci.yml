@@ -20,7 +20,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: actions/setup-java@v5
+      - uses: actions/setup-java@v6
         with:
           distribution: temurin
           java-version: '17'
@@ -32,7 +32,7 @@ jobs:
       - name: Maven publication dry-run
         working-directory: clients/java
         run: mvn -B deploy -DaltDeploymentRepository=local::default::file:target/repository
-      - uses: gradle/actions/setup-gradle@v5
+      - uses: gradle/actions/setup-gradle@v6
         with:
           gradle-version: '8.14.3'
       - name: Gradle tests and publication dry-run
@@ -137,7 +137,7 @@ jobs:
       - uses: actions/checkout@v7
       - name: Install toolchain
         run: rustup show
-      - uses: azure/setup-helm@v4
+      - uses: azure/setup-helm@v5
         with:
           version: v3.16.4
       - name: Static + chart gate
