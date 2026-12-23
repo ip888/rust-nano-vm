@@ -1,7 +1,6 @@
 import type { Metadata } from "next";
 import Link from "next/link";
 import { AssessmentLeadForm } from "./AssessmentLeadForm";
-import { parseExternalUrl } from "@/app/lib/assessment-lead";
 
 export const dynamic = "force-dynamic";
 
@@ -68,11 +67,9 @@ const steps = [
 ];
 
 export default function AssessmentPage() {
-  const developmentFallback =
-    process.env.NODE_ENV === "development" &&
-    !parseExternalUrl(process.env.ASSESSMENT_WEBHOOK_URL, {
-      allowLocalhost: true,
-    });
+  const webhookConfigured = Boolean(
+    process.env.ASSESSMENT_WEBHOOK_URL?.trim(),
+  );
 
   return (
     <>
@@ -218,7 +215,7 @@ export default function AssessmentPage() {
             qualification details; do not attach or paste application code,
             artifacts, credentials, secrets, or production data.
           </p>
-          <AssessmentLeadForm developmentFallback={developmentFallback} />
+          <AssessmentLeadForm webhookConfigured={webhookConfigured} />
         </section>
 
         <footer className="mt-16 border-t border-[var(--color-border)] pt-8 text-sm text-[var(--color-fg-faint)]">

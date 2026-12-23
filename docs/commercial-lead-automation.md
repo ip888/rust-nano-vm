@@ -1,9 +1,15 @@
 # Assessment lead automation
 
-The public assessment form posts structured qualification data to
-`POST /api/assessment`. The web application is the intake boundary; the
-configured webhook receiver owns email, CRM, task, and calendar automation.
-The receiver can be n8n, Make, Zapier, or a custom CRM endpoint.
+The assessment form always collects the same bounded qualification fields.
+When `ASSESSMENT_WEBHOOK_URL` is unset, it opens a prefilled email to
+`support@nanovm.app` in the visitor's default mail client. The visitor must
+review and send that email to complete submission. No webhook, automation
+product, CRM, or calendar integration is required.
+
+When `ASSESSMENT_WEBHOOK_URL` is configured, the form posts the structured
+qualification data to `POST /api/assessment` instead. This receiver mode is
+optional and can use a custom endpoint or an operator-selected automation
+product.
 
 ## Server configuration
 
@@ -12,12 +18,12 @@ prefix.
 
 | Variable | Required | Purpose |
 | --- | --- | --- |
-| `ASSESSMENT_WEBHOOK_URL` | Yes in deployed environments | Absolute receiver URL. HTTPS is required outside development; `http://localhost` and loopback HTTP are accepted by `next dev`. |
+| `ASSESSMENT_WEBHOOK_URL` | No | Optional absolute receiver URL. HTTPS is required outside development; `http://localhost` and loopback HTTP are accepted by `next dev`. When unset, the form uses email intake. |
 | `ASSESSMENT_WEBHOOK_TOKEN` | Receiver-dependent | Optional bearer token. Store it as a secret and configure the receiver to verify it. |
 | `ASSESSMENT_WEBHOOK_TIMEOUT_MS` | No | Receiver timeout. Defaults to `8000`; accepted values are 1000-20000 milliseconds. |
 | `ASSESSMENT_BOOKING_URL` | No | Public HTTPS calendar/booking URL shown after success. No provider is hard-coded. |
 
-For the Fly app:
+Only if an operator wants webhook delivery, configure it for the Fly app:
 
 ```sh
 fly secrets set \
@@ -29,9 +35,10 @@ fly secrets set \
   -a nanovm-web
 ```
 
-The app intentionally fails closed when a webhook is unavailable or rejects
-the request. A visitor sees an error, not the success page. In development,
-an unconfigured receiver is replaced by an explicit `mailto:` option.
+The app intentionally fails closed when a configured webhook is unavailable
+or rejects the request. A visitor sees an error, not the success page.
+With no configured webhook, the site does not post to the API or show a
+success page; it clearly tells the visitor to send the generated email.
 
 ## Webhook contract
 
@@ -65,9 +72,9 @@ queueing or writing the lead record). Return a 4xx/5xx otherwise. Do not
 return lead or CRM details in the response; the website does not persist
 them. Deduplicate with `requestId`.
 
-## Reusable receiver workflow
+## Optional reusable receiver workflow
 
-Import or translate
+For operators who opt into webhook delivery, import or translate
 [`examples/commercial-lead-automation/assessment-receiver.yaml`](../examples/commercial-lead-automation/assessment-receiver.yaml)
 into the chosen automation product. The sequence is deliberately
 provider-neutral:
@@ -89,7 +96,8 @@ provider-neutral:
 
 Configure idempotent CRM writes, exponential retries for transient
 provider errors, a dead-letter queue, and an owner-visible failure alert.
-The public endpoint does not store retries.
+The public endpoint does not store retries. These automation steps are not
+part of the email-first intake requirement.
 
 ## Intake boundaries
 

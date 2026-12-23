@@ -11,6 +11,7 @@ import {
   parseExternalUrl,
   readJsonBody,
 } from "./assessment-lead";
+import { buildAssessmentMailto } from "./assessment-mailto";
 
 const validLead = {
   fullName: "Ada Lovelace",
@@ -53,6 +54,46 @@ describe("assessment lead schema", () => {
         website: "spam.example",
       }).success,
     ).toBe(false);
+  });
+});
+
+describe("email intake", () => {
+  it("encodes a readable prefilled assessment email", () => {
+    const href = buildAssessmentMailto(
+      assessmentLeadSchema.parse({
+        ...validLead,
+        company: "A&B Systems",
+        notes: "Includes readiness + cost questions.",
+      }),
+    );
+    const url = new URL(href);
+
+    expect(url.protocol).toBe("mailto:");
+    expect(url.pathname).toBe("support@nanovm.app");
+    expect(url.searchParams.get("subject")).toBe(
+      "JVM assessment request: A&B Systems (Spring Boot)",
+    );
+    expect(url.searchParams.get("body")).toContain(
+      "Current cold-start baseline: 12 seconds p50",
+    );
+    expect(url.searchParams.get("body")).toContain(
+      "Additional qualification notes: Includes readiness + cost questions.",
+    );
+    expect(href).toContain("A%26B%20Systems");
+    expect(href).toContain("readiness%20%2B%20cost%20questions");
+  });
+
+  it("removes line breaks from the subject", () => {
+    const href = buildAssessmentMailto(
+      assessmentLeadSchema.parse({
+        ...validLead,
+        company: "Example\r\nBcc: attacker@example.test",
+      }),
+    );
+
+    expect(new URL(href).searchParams.get("subject")).toBe(
+      "JVM assessment request: Example Bcc: attacker@example.test (Spring Boot)",
+    );
   });
 });
 
