@@ -264,8 +264,13 @@ impl Hypervisor for MockHypervisor {
         // the process lifetime, which is fine for tests and short
         // demo runs — the consumer is expected to upload + delete.
         let meta = self.snapshot_meta(snap)?;
+        // Namespace by PID so parallel worker processes (each with its
+        // own `SnapshotId::next()` counter that resets at 1) don't race
+        // on the same `manifest.json`. Adoption works across workers
+        // because consumers always receive the absolute path.
         let dir = std::env::temp_dir()
             .join("nanovm-mock-snapshots")
+            .join(std::process::id().to_string())
             .join(snap.0.to_string());
         std::fs::create_dir_all(&dir)
             .map_err(|e| VmError::Backend(format!("mock: snapshot_export_dir mkdir: {e}")))?;
