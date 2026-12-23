@@ -16,16 +16,17 @@
 //!   sum + count of fork wall-time in milliseconds (rate gives mean
 //!   latency: `rate(sum) / rate(count)`).
 //! - `nanovm_fork_latency_ms_bucket{le="…"}` — Prometheus histogram
-//!   buckets at 1, 2, 5, 10, 20, 50, 100, 200, 500, 1000 ms +Inf,
-//!   suitable for `histogram_quantile(0.95, …)`. Companion to the
-//!   sum/count pair; the three together are the full histogram the
-//!   Prometheus text format defines.
-//! - `nanovm_fork_attempts_total{status="2xx"|"4xx"}` — every `/fork`
-//!   request Classification by HTTP status class, so the fork-success
-//!   SLO can divide exactly rather than inferring the denominator
-//!   from (success + throttle + dunning). 5xx is a known gap — only
-//!   paths that reach the metrics layer bump the counter, so
-//!   pre-handler panics / middleware aborts are not yet counted.
+//!   buckets at 1, 2, 5, 10, 20, 50, 100, 200, 500, 1000 ms, plus
+//!   `+Inf`, suitable for `histogram_quantile(0.95, …)`. Companion
+//!   to the sum/count pair; the three together are the full
+//!   histogram the Prometheus text format defines.
+//! - `nanovm_fork_attempts_total{status="2xx"|"4xx"|"5xx"}` — every
+//!   `/fork` request classified by HTTP status class, so the
+//!   fork-success SLO can divide exactly rather than inferring the
+//!   denominator from (success + throttle + dunning). 5xx is a
+//!   known gap today — only paths that reach the metrics layer bump
+//!   the counter, so pre-handler panics / middleware aborts are not
+//!   yet counted.
 //! - `nanovm_warm_pool_hits_total` / `nanovm_warm_pool_misses_total` —
 //!   `/fork` calls served from the pre-warmed pool vs. ones that fell
 //!   through to a cold restore. Hit-rate is the warm-pool's headline
@@ -104,7 +105,7 @@ pub struct Metrics {
     /// for sub-millisecond warm-pool pops and tens-of-ms cold restores.
     fork_latency_ms_bucket: [AtomicU64; FORK_LATENCY_BUCKETS_MS.len()],
     /// Classified fork-attempt counter. Labels are HTTP status classes
-    /// ("2xx", "4xx"); cardinality is bounded by the enum below in
+    /// ("2xx", "4xx", "5xx"); cardinality is bounded by the filter in
     /// `record_fork_attempt`.
     fork_attempts_total: Mutex<HashMap<String, u64>>,
     /// `/fork` calls served from the warm pool.
@@ -171,17 +172,22 @@ impl Metrics {
         if let Ok(mut map) = self.fork_latency_ms_sum_by_org.lock() {
             *map.entry(org.to_owned()).or_insert(0) += latency_ms;
         }
-        self.fork_latency_ms_sum
-            .fetch_add(latency_ms, Ordering::Relaxed);
-        self.fork_latency_ms_count.fetch_add(1, Ordering::Relaxed);
-        // Cumulative histogram: bump every bucket whose upper bound
-        // the observation does NOT exceed. The `+Inf` bucket is the
-        // count field above; nothing to bump here for it.
+        // Cumulative histogram: bump every finite bucket whose upper
+        // bound the observation does NOT exceed, THEN the count (which
+        // doubles as the `+Inf` bucket), THEN the sum. Order matters:
+        // a concurrent scrape that lands mid-write must never see
+        // `_bucket{le="+Inf"} > _bucket{le=<finite>}` for an
+        // observation that fits a finite bucket — the Prometheus
+        // histogram contract requires monotonic non-decreasing
+        // cumulative counts across `le`.
         for (i, &le) in FORK_LATENCY_BUCKETS_MS.iter().enumerate() {
             if latency_ms <= le {
                 self.fork_latency_ms_bucket[i].fetch_add(1, Ordering::Relaxed);
             }
         }
+        self.fork_latency_ms_count.fetch_add(1, Ordering::Relaxed);
+        self.fork_latency_ms_sum
+            .fetch_add(latency_ms, Ordering::Relaxed);
         self.record_fork_attempt("2xx");
     }
 
