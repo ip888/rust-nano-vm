@@ -59,6 +59,22 @@ struct Args {
     /// cgroup we landed in (read from `/proc/self/cgroup`).
     #[arg(long)]
     cgroup_parent: Option<PathBuf>,
+
+    /// Drop to this UID before `execve()`. Omit to keep the
+    /// jailer's own UID. Pair with a distinct UID per VM to close
+    /// G2 from the threat model. When the jailer runs as root,
+    /// Rust's stdlib also calls `setgroups(0, NULL)` so the
+    /// worker loses the operator's supplementary groups — set
+    /// `--run-as-gid` to the kvm group if the worker opens
+    /// `/dev/kvm` after the drop.
+    #[arg(long)]
+    run_as_uid: Option<u32>,
+
+    /// Drop to this GID before `execve()`. Omit to keep the
+    /// jailer's own GID. On a typical `root:kvm 660` /dev/kvm,
+    /// pass the kvm group here so the worker can still open it.
+    #[arg(long)]
+    run_as_gid: Option<u32>,
 }
 
 fn main() -> anyhow::Result<()> {
@@ -89,6 +105,8 @@ fn main() -> anyhow::Result<()> {
         socket: args.socket,
         vmm_child_binary: args.vmm_child_binary,
         cgroup_parent: args.cgroup_parent,
+        run_as_uid: args.run_as_uid,
+        run_as_gid: args.run_as_gid,
     };
     // apply_isolation_and_exec returns Infallible on success
     // (process replaced). Anything reaching us here is an error.
