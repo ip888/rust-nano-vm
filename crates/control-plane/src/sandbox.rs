@@ -30,7 +30,7 @@ use axum::{
 use serde::{Deserialize, Serialize};
 use vm_core::{GuestExecRequest, Hypervisor, SnapshotId, VmId};
 
-use crate::auth::OrgId;
+use crate::auth::{require_role, OrgId, Role};
 use crate::error::ApiError;
 use crate::routes::AppState;
 
@@ -224,8 +224,10 @@ impl DispatchOutcome {
 pub(crate) async fn sandbox_invoke(
     State(state): State<AppState>,
     Extension(org): Extension<OrgId>,
+    Extension(role): Extension<Role>,
     body: Result<Json<SandboxInvokeRequest>, JsonRejection>,
 ) -> Result<Json<SandboxResult>, ApiError> {
+    require_role(role, Role::Viewer)?;
     let Json(req) = body?;
     let snapshot_id = resolve_snapshot(req.snapshot)?;
 

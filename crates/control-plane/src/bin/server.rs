@@ -158,10 +158,34 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let tokens = Arc::new(ApiTokens::from_env());
     if tokens.is_empty() {
+        // Previously, an empty NANOVM_API_TOKENS silently fell through
+        // to anonymous Admin on every endpoint (threat-model G15). A
+        // fresh Helm deploy that had not yet set the env var would
+        // therefore expose POST /v1/keys, DELETE /v1/snapshots/:id and
+        // the billing portal to any unauthenticated caller. The
+        // control plane now refuses to start without tokens unless the
+        // operator sets NANOVM_ALLOW_ANONYMOUS=1 explicitly — same
+        // escape-hatch shape as other fail-closed defaults in this
+        // tree. Local dev, unit tests, the Java SDK's embedded mock,
+        // and the Testcontainers driver set the flag and keep working.
+        let allow_anonymous = std::env::var("NANOVM_ALLOW_ANONYMOUS")
+            .ok()
+            .is_some_and(|v| !v.trim().is_empty() && v.trim() != "0");
+        if !allow_anonymous {
+            return Err(
+                "NANOVM_API_TOKENS is empty and NANOVM_ALLOW_ANONYMOUS is not set. \
+                 Refusing to serve: anonymous callers would otherwise reach every \
+                 /v1/* endpoint as role=admin. Set NANOVM_API_TOKENS to a \
+                 comma-separated list of bearer tokens, or set \
+                 NANOVM_ALLOW_ANONYMOUS=1 to explicitly accept the risk (local \
+                 dev / embedded test harness only)."
+                    .into(),
+            );
+        }
         warn!(
-            "NANOVM_API_TOKENS is empty — /v1/* is unauthenticated. \
-             Set this env var to a comma-separated list of bearer tokens \
-             before exposing this service to the network."
+            "NANOVM_API_TOKENS is empty and NANOVM_ALLOW_ANONYMOUS=1 — /v1/* is \
+             serving unauthenticated callers as role=admin. DO NOT use this \
+             configuration on a reachable network."
         );
     } else {
         info!(count = tokens.len(), "bearer-token auth enabled");

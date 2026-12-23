@@ -80,6 +80,7 @@ use axum::{
 };
 use base64::Engine;
 use serde::{Deserialize, Serialize};
+use subtle::ConstantTimeEq;
 
 use crate::error::ApiError;
 use crate::time::rfc3339_now;
@@ -541,22 +542,13 @@ impl ApiTokens {
     /// org. Kept for back-compat with call sites that don't yet care
     /// about the org; new code prefers [`org_for`](Self::org_for).
     pub fn accepts(&self, presented: &str) -> bool {
-        self.store
-            .read()
-            .expect("api tokens lock")
-            .by_token
-            .contains_key(presented)
+        self.resolve(presented).is_some()
     }
 
     /// Returns the org `presented` belongs to, or `None` if the token
     /// isn't in the set.
     pub fn org_for(&self, presented: &str) -> Option<OrgId> {
-        self.store
-            .read()
-            .expect("api tokens lock")
-            .by_token
-            .get(presented)
-            .map(|e| e.org.clone())
+        self.resolve(presented).map(|(org, _)| org)
     }
 
     /// Returns the `(org, role)` pair the presented token maps to, or
@@ -564,13 +556,26 @@ impl ApiTokens {
     /// to inject both extensions in one lookup. Handlers that only
     /// need the org can keep using [`org_for`](Self::org_for); anything
     /// that will grow role checks eventually should switch to this.
+    ///
+    /// The comparison against each configured token is constant-time
+    /// (`subtle::ConstantTimeEq`) and the scan always walks every
+    /// entry, so an attacker learns neither "which token prefix is
+    /// close" nor "how many tokens are configured" from response-time
+    /// variance. HashMap-keyed-by-plaintext would short-circuit on the
+    /// first matching bucket; the linear scan is O(N) in the token-set
+    /// size (expected: tens, not millions) and runs once per
+    /// authenticated request.
     pub fn resolve(&self, presented: &str) -> Option<(OrgId, Role)> {
-        self.store
-            .read()
-            .expect("api tokens lock")
-            .by_token
-            .get(presented)
-            .map(|e| (e.org.clone(), e.role))
+        let store = self.store.read().expect("api tokens lock");
+        let mut found: Option<(OrgId, Role)> = None;
+        let presented_bytes = presented.as_bytes();
+        for (token, entry) in store.by_token.iter() {
+            let matches: bool = token.as_bytes().ct_eq(presented_bytes).into();
+            if matches && found.is_none() {
+                found = Some((entry.org.clone(), entry.role));
+            }
+        }
+        found
     }
 
     /// Issue a new runtime token for `org`. Returns the plaintext token
@@ -1228,6 +1233,31 @@ mod tests {
         std::fs::write(&path, "{ not valid json").unwrap();
         let t = ApiTokens::from_csv("acme:env-tok").with_persistence(path);
         assert!(t.accepts("env-tok"));
+    }
+
+    #[test]
+    fn resolve_rejects_prefix_of_configured_token() {
+        // Regression: the old HashMap-keyed lookup short-circuited on
+        // the full key; the constant-time scan must still only match
+        // the exact byte sequence, never a prefix.
+        let t = ApiTokens::from_csv("acme:longsecret");
+        assert!(t.resolve("long").is_none());
+        assert!(t.resolve("longsecre").is_none());
+        assert!(t.resolve("longsecrett").is_none());
+        assert_eq!(
+            t.resolve("longsecret"),
+            Some((OrgId::new("acme"), Role::Admin))
+        );
+    }
+
+    #[test]
+    fn resolve_rejects_unknown_token_in_populated_set() {
+        // Multi-token walk must reject tokens that never appear.
+        let t = ApiTokens::from_csv("a:aaa,b:bbb,c:ccc");
+        assert!(t.resolve("nope").is_none());
+        assert_eq!(t.resolve("aaa").map(|(o, _)| o), Some(OrgId::new("a")));
+        assert_eq!(t.resolve("bbb").map(|(o, _)| o), Some(OrgId::new("b")));
+        assert_eq!(t.resolve("ccc").map(|(o, _)| o), Some(OrgId::new("c")));
     }
 
     #[test]

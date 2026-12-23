@@ -305,6 +305,58 @@ async fn legacy_token_no_role_suffix_still_admin() {
 }
 
 #[tokio::test]
+async fn viewer_can_create_vm_and_snapshot_and_fork() {
+    // G16 made the Viewer floor explicit on the mutating surface.
+    // Every authenticated token must still reach create / snapshot /
+    // fork / sandbox — the floor is "Viewer or higher", not "Developer".
+    let app = app_with_roles();
+
+    let (status, body) = send(
+        app.clone(),
+        Method::POST,
+        "/v1/vms",
+        Some(serde_json::json!({})),
+        "viewer-tok",
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "viewer should be allowed to create VMs; body: {body}"
+    );
+    let vm_id = body["id"].as_u64().expect("vm id");
+
+    let (status, snap) = send(
+        app.clone(),
+        Method::POST,
+        &format!("/v1/vms/{vm_id}/snapshot"),
+        None,
+        "viewer-tok",
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "viewer should be allowed to snapshot; body: {snap}"
+    );
+    let snap_id = snap["id"].as_u64().expect("snap id");
+
+    let (status, body) = send(
+        app.clone(),
+        Method::POST,
+        &format!("/v1/snapshots/{snap_id}/fork"),
+        None,
+        "viewer-tok",
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "viewer should be allowed to fork; body: {body}"
+    );
+}
+
+#[tokio::test]
 async fn empty_token_set_disables_auth_and_grants_admin() {
     // With no tokens configured (auth-disabled dev mode), the middleware
     // injects Admin so every handler stays reachable — otherwise every
