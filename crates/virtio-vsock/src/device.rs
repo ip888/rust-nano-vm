@@ -306,11 +306,14 @@ impl VsockDevice {
                 .is_none_or(|q| q.next_avail_idx() == 0 && q.next_used_idx() == 0)
     }
 
-    /// Serializable snapshot of the device. Panics (debug-mode) when
-    /// the device is not quiescent — the host-side caller must
-    /// enforce the check before serializing.
+    /// Serializable snapshot of the device. Panics when the device
+    /// is not quiescent — the host-side caller must enforce the
+    /// check before serializing; a non-quiescent snapshot would
+    /// silently drop in-flight state. A hard `assert!` (not
+    /// `debug_assert!`) is used deliberately so release builds
+    /// also catch a caller that skips the gate.
     pub fn snapshot(&self) -> VsockDeviceSnapshot {
-        debug_assert!(
+        assert!(
             self.is_quiescent(),
             "virtio-vsock: snapshot of non-quiescent device"
         );
@@ -350,6 +353,15 @@ pub struct VsockDeviceSnapshot {
     table_config: crate::TableConfig,
     listening: Vec<u32>,
     transport: crate::mmio::MmioTransportSnapshot,
+}
+
+impl VsockDeviceSnapshot {
+    /// The guest context id this device advertised. Read by the
+    /// host-side adopt path so an imported snapshot's
+    /// `VmConfig.vsock_cid` can be aligned with the on-disk state.
+    pub fn guest_cid(&self) -> u64 {
+        self.guest_cid
+    }
 }
 
 #[cfg(test)]
@@ -725,7 +737,7 @@ mod tests {
     }
 
     #[test]
-    fn is_quiescent_false_with_listener_absent_but_connection_present() {
+    fn is_quiescent_true_with_only_a_listener() {
         // A device with no connections stays quiescent even with
         // listeners — the listening set is captured by the snapshot
         // and is not in-flight state.

@@ -2089,22 +2089,6 @@ impl Hypervisor for KvmHypervisor {
                     "vm-kvm: snapshot of a flat-binary VM is not supported",
                 ));
             }
-            if let Some(backend) = vm.runtime.vsock.as_ref() {
-                // The snapshot path can capture vsock register state
-                // and listener ports, but not in-flight connections
-                // or queued packets. Refuse a non-quiescent device
-                // with a message that points at the quiescence
-                // requirement; the caller must close any live
-                // connection (e.g. the guest-agent's) and let the
-                // queues drain before snapshotting.
-                if !backend.lock_device().is_quiescent() {
-                    return Err(VmError::Unsupported(
-                        "vm-kvm: snapshot of a VM with a live vsock connection \
-                         or pending vsock I/O is not supported; close the agent \
-                         connection and let the queues drain first",
-                    ));
-                }
-            }
             if vm.state != VmState::Running {
                 return Err(VmError::Backend(
                     "vm-kvm: snapshot requires a Running VM".into(),
@@ -2128,14 +2112,37 @@ impl Hypervisor for KvmHypervisor {
             let network = net_quiesced.as_ref().map(|(_, state)| state.clone());
             // Capture vsock state while the vCPU is parked, so the
             // device's queue cursors and transport registers don't
-            // move under us. Quiescence was validated above; snapshot
-            // returns a value independent of the live device so the
-            // lock can be released immediately.
-            let vsock_snapshot = vm
-                .runtime
-                .vsock
-                .as_ref()
-                .map(|backend| backend.lock_device().snapshot());
+            // move under us. The quiescence check runs here, under
+            // the device mutex and after vCPU pause, so a guest
+            // MMIO write can't land between check and capture. We
+            // also refuse to snapshot if a host-side RPC is
+            // in-flight — rpc_in_flight is set across the whole
+            // request/response window.
+            let vsock_snapshot = if let Some(backend) = vm.runtime.vsock.as_ref() {
+                if backend
+                    .rpc_in_flight
+                    .load(std::sync::atomic::Ordering::SeqCst)
+                {
+                    self.resume_vcpu(thread);
+                    return Err(VmError::Unsupported(
+                        "vm-kvm: snapshot while a host→guest vsock RPC is in flight \
+                         is not supported; wait for the RPC to complete",
+                    ));
+                }
+                let device = backend.lock_device();
+                if !device.is_quiescent() {
+                    drop(device);
+                    self.resume_vcpu(thread);
+                    return Err(VmError::Unsupported(
+                        "vm-kvm: snapshot of a VM with a live vsock connection \
+                         or pending vsock I/O is not supported; close the agent \
+                         connection and let the queues drain first",
+                    ));
+                }
+                Some(device.snapshot())
+            } else {
+                None
+            };
             // The vCPU is parked: capture machine + memory consistently.
             let machine = vmstate::MachineState::capture(&vm.runtime.vm_fd);
             let mem_bytes = vm.runtime.boot_plan.memory_size_bytes();
@@ -2449,6 +2456,34 @@ impl Hypervisor for KvmHypervisor {
             return Err(VmError::Backend(
                 "vm-kvm: adopt: Linux snapshot is missing network.json".to_owned(),
             ));
+        }
+        // Align vsock_cid with on-disk vsock.json so the restored
+        // runtime and the cmdline agree on whether the VM has a
+        // vsock device, and on which cid. Without this, an
+        // adopted snapshot whose VM_CONFIG_FILE was stripped of
+        // its vsock_cid (or that was serialized before vsock was
+        // enabled on the originating VM) would restore a
+        // VsockBackend but boot without the matching
+        // `virtio_mmio.device=` cmdline.
+        let adopted_vsock = Self::read_vsock_snapshot(&target)?;
+        match (&adopted_vsock, base_config.vsock_cid) {
+            (Some(snap), None) => {
+                let cid: u32 = snap.guest_cid().try_into().map_err(|_| {
+                    VmError::Backend(format!(
+                        "vm-kvm: adopt: vsock.json guest_cid {} does not fit in u32",
+                        snap.guest_cid()
+                    ))
+                })?;
+                base_config.vsock_cid = Some(cid);
+            }
+            (Some(snap), Some(cfg_cid)) if u64::from(cfg_cid) != snap.guest_cid() => {
+                return Err(VmError::Backend(format!(
+                    "vm-kvm: adopt: vm.config vsock_cid {cfg_cid} disagrees with \
+                     vsock.json guest_cid {}",
+                    snap.guest_cid()
+                )));
+            }
+            _ => {}
         }
         let (network, config) = match network_snapshot {
             Some(snapshot) => {
