@@ -144,6 +144,8 @@ struct NetworkSnapshot {
 #[cfg(feature = "kvm")]
 const NETWORK_SNAPSHOT_FILE: &str = "network.json";
 #[cfg(feature = "kvm")]
+const VSOCK_SNAPSHOT_FILE: &str = "vsock.json";
+#[cfg(feature = "kvm")]
 const VM_CONFIG_FILE: &str = "vm-config.json";
 
 #[cfg(feature = "kvm")]
@@ -1654,6 +1656,23 @@ impl KvmHypervisor {
         }
     }
 
+    fn read_vsock_snapshot(dir: &Path) -> VmResult<Option<virtio_vsock::VsockDeviceSnapshot>> {
+        let path = dir.join(VSOCK_SNAPSHOT_FILE);
+        match std::fs::read(&path) {
+            Ok(bytes) => serde_json::from_slice(&bytes).map(Some).map_err(|e| {
+                VmError::Backend(format!(
+                    "vm-kvm: parse vsock snapshot {}: {e}",
+                    path.display()
+                ))
+            }),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(VmError::Backend(format!(
+                "vm-kvm: read vsock snapshot {}: {error}",
+                path.display()
+            ))),
+        }
+    }
+
     /// Request a pause, kick the vCPU out of `KVM_RUN`, and wait for the
     /// thread to park with its captured state. Returns that state; the
     /// caller must call [`resume_vcpu`](Self::resume_vcpu) afterwards.
@@ -1707,6 +1726,7 @@ impl KvmHypervisor {
         dir: &Path,
         cfg: &VmConfig,
         network_state: Option<virtio_net_dev::NetDeviceSnapshot>,
+        vsock_state: Option<virtio_vsock::VsockDeviceSnapshot>,
     ) -> VmResult<(KvmVmRuntime, VcpuFd)> {
         // Lazy CoW mapping: pages fault in from the snapshot file as the
         // guest touches them, and writes go to private anonymous copies.
@@ -1808,13 +1828,26 @@ impl KvmHypervisor {
         };
         #[cfg(feature = "virtio-net-smoltcp")]
         let port_proxies = Self::build_port_proxies(cfg, &net_smoltcp)?;
+        let vsock = vsock_state
+            .map(|snap| {
+                let device = virtio_vsock::VsockDevice::from_snapshot(snap)
+                    .map_err(|e| VmError::Backend(format!("vm-kvm: restore vsock state: {e}")))?;
+                Ok::<_, VmError>(VsockBackend {
+                    device: Arc::new(Mutex::new(device)),
+                    guest_mem: boot_plan.guest_mem.clone(),
+                    vm_fd: Arc::clone(&vm_fd),
+                    irq: VSOCK_MMIO_IRQ,
+                    rpc_in_flight: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                })
+            })
+            .transpose()?;
         let runtime = KvmVmRuntime {
             vm_fd,
             boot_plan,
             entry_point: GuestAddress(0),
             serial_output: Arc::new(Mutex::new(Vec::new())),
             real_mode: false,
-            vsock: None,
+            vsock,
             net,
             #[cfg(feature = "virtio-net-smoltcp")]
             net_smoltcp,
@@ -2056,12 +2089,6 @@ impl Hypervisor for KvmHypervisor {
                     "vm-kvm: snapshot of a flat-binary VM is not supported",
                 ));
             }
-            if vm.runtime.vsock.is_some() {
-                return Err(VmError::Unsupported(
-                    "vm-kvm: snapshot of a VM with a vsock device is not yet supported \
-                     (device-state capture lands in a later slice)",
-                ));
-            }
             if vm.state != VmState::Running {
                 return Err(VmError::Backend(
                     "vm-kvm: snapshot requires a Running VM".into(),
@@ -2083,6 +2110,39 @@ impl Hypervisor for KvmHypervisor {
                 .as_ref()
                 .map(|net| net.quiesce_for_snapshot());
             let network = net_quiesced.as_ref().map(|(_, state)| state.clone());
+            // Capture vsock state while the vCPU is parked, so the
+            // device's queue cursors and transport registers don't
+            // move under us. The quiescence check runs here, under
+            // the device mutex and after vCPU pause, so a guest
+            // MMIO write can't land between check and capture. We
+            // also refuse to snapshot if a host-side RPC is
+            // in-flight — rpc_in_flight is set across the whole
+            // request/response window.
+            let vsock_snapshot = if let Some(backend) = vm.runtime.vsock.as_ref() {
+                if backend
+                    .rpc_in_flight
+                    .load(std::sync::atomic::Ordering::SeqCst)
+                {
+                    self.resume_vcpu(thread);
+                    return Err(VmError::Unsupported(
+                        "vm-kvm: snapshot while a host→guest vsock RPC is in flight \
+                         is not supported; wait for the RPC to complete",
+                    ));
+                }
+                let device = backend.lock_device();
+                if !device.is_quiescent() {
+                    drop(device);
+                    self.resume_vcpu(thread);
+                    return Err(VmError::Unsupported(
+                        "vm-kvm: snapshot of a VM with a live vsock connection \
+                         or pending vsock I/O is not supported; close the agent \
+                         connection and let the queues drain first",
+                    ));
+                }
+                Some(device.snapshot())
+            } else {
+                None
+            };
             // The vCPU is parked: capture machine + memory consistently.
             let machine = vmstate::MachineState::capture(&vm.runtime.vm_fd);
             let mem_bytes = vm.runtime.boot_plan.memory_size_bytes();
@@ -2134,6 +2194,13 @@ impl Hypervisor for KvmHypervisor {
                     std::fs::write(dir.join(NETWORK_SNAPSHOT_FILE), bytes).map_err(|e| {
                         VmError::Backend(format!("vm-kvm: write network state: {e}"))
                     })?;
+                }
+                if let Some(vsock) = vsock_snapshot.as_ref() {
+                    let bytes = serde_json::to_vec_pretty(vsock).map_err(|e| {
+                        VmError::Backend(format!("vm-kvm: serialize vsock state: {e}"))
+                    })?;
+                    std::fs::write(dir.join(VSOCK_SNAPSHOT_FILE), bytes)
+                        .map_err(|e| VmError::Backend(format!("vm-kvm: write vsock state: {e}")))?;
                 }
                 Ok(())
             })();
@@ -2190,15 +2257,17 @@ impl Hypervisor for KvmHypervisor {
         for forward in &mut config.port_forwards {
             forward.host_port = 0;
         }
-        let (runtime, vcpu) = self.restore_runtime(&manifest, &dir, &config, network)?;
+        let vsock_state = Self::read_vsock_snapshot(&dir)?;
+        let (runtime, vcpu) =
+            self.restore_runtime(&manifest, &dir, &config, network, vsock_state)?;
         let id = VmId::next();
         let thread = self.spawn_vcpu_thread(id, vcpu, &runtime);
         // G4 post-fork entropy and fork-id announcement, after the
         // vCPU thread is spawned so the guest-agent has a chance to
-        // boot and connect out over vsock. Today the snapshot path
-        // refuses VMs with a vsock device, so `runtime.vsock` is
-        // always None on this branch and the reseed is a no-op; the
-        // hook is in place for when snapshot-with-vsock lands.
+        // boot and connect out over vsock. Only runs on restored
+        // snapshots that carried vsock state; a snapshot without
+        // vsock leaves `runtime.vsock` None and the reseed is a
+        // no-op.
         // Errors are non-fatal — a restored fork with stale entropy
         // is still functional, and the guest kernel continues to mix
         // in interrupt entropy on its own.
@@ -2387,6 +2456,34 @@ impl Hypervisor for KvmHypervisor {
             return Err(VmError::Backend(
                 "vm-kvm: adopt: Linux snapshot is missing network.json".to_owned(),
             ));
+        }
+        // Align vsock_cid with on-disk vsock.json so the restored
+        // runtime and the cmdline agree on whether the VM has a
+        // vsock device, and on which cid. Without this, an
+        // adopted snapshot whose VM_CONFIG_FILE was stripped of
+        // its vsock_cid (or that was serialized before vsock was
+        // enabled on the originating VM) would restore a
+        // VsockBackend but boot without the matching
+        // `virtio_mmio.device=` cmdline.
+        let adopted_vsock = Self::read_vsock_snapshot(&target)?;
+        match (&adopted_vsock, base_config.vsock_cid) {
+            (Some(snap), None) => {
+                let cid: u32 = snap.guest_cid().try_into().map_err(|_| {
+                    VmError::Backend(format!(
+                        "vm-kvm: adopt: vsock.json guest_cid {} does not fit in u32",
+                        snap.guest_cid()
+                    ))
+                })?;
+                base_config.vsock_cid = Some(cid);
+            }
+            (Some(snap), Some(cfg_cid)) if u64::from(cfg_cid) != snap.guest_cid() => {
+                return Err(VmError::Backend(format!(
+                    "vm-kvm: adopt: vm.config vsock_cid {cfg_cid} disagrees with \
+                     vsock.json guest_cid {}",
+                    snap.guest_cid()
+                )));
+            }
+            _ => {}
         }
         let (network, config) = match network_snapshot {
             Some(snapshot) => {
