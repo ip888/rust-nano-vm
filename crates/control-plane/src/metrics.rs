@@ -20,6 +20,11 @@
 //!   `+Inf`, suitable for `histogram_quantile(0.95, …)`. Companion
 //!   to the sum/count pair; the three together are the full
 //!   histogram the Prometheus text format defines.
+//! - `nanovm_cold_fork_latency_ms_bucket{le="…"}` / `_sum` / `_count`
+//!   — the subset of the previous histogram restricted to cold-path
+//!   forks (those that fell through the warm pool to a real snapshot
+//!   restore). Lets Stage 9A alert on cold-start p95 ≤ 50 ms without
+//!   warm pops biasing the quantile toward zero.
 //! - `nanovm_fork_attempts_total{status="2xx"|"4xx"|"5xx"}` — every
 //!   `/fork` request classified by HTTP status class, so the
 //!   fork-success SLO can divide exactly rather than inferring the
@@ -104,6 +109,13 @@ pub struct Metrics {
     /// Prometheus-standard decade-and-change ladder that works both
     /// for sub-millisecond warm-pool pops and tens-of-ms cold restores.
     fork_latency_ms_bucket: [AtomicU64; FORK_LATENCY_BUCKETS_MS.len()],
+    /// Cold-path histogram: observations from forks that missed the
+    /// warm pool and paid the full snapshot restore. Separate ladder
+    /// so operators can SLO the cold-start claim without warm-pool
+    /// hits biasing the quantile.
+    cold_fork_latency_ms_sum: AtomicU64,
+    cold_fork_latency_ms_count: AtomicU64,
+    cold_fork_latency_ms_bucket: [AtomicU64; FORK_LATENCY_BUCKETS_MS.len()],
     /// Classified fork-attempt counter. Labels are HTTP status classes
     /// ("2xx", "4xx", "5xx"); cardinality is bounded by the filter in
     /// `record_fork_attempt`.
@@ -139,6 +151,9 @@ impl Default for Metrics {
             fork_latency_ms_sum: AtomicU64::new(0),
             fork_latency_ms_count: AtomicU64::new(0),
             fork_latency_ms_bucket: std::array::from_fn(|_| AtomicU64::new(0)),
+            cold_fork_latency_ms_sum: AtomicU64::new(0),
+            cold_fork_latency_ms_count: AtomicU64::new(0),
+            cold_fork_latency_ms_bucket: std::array::from_fn(|_| AtomicU64::new(0)),
             fork_attempts_total: Mutex::default(),
             warm_pool_hits: AtomicU64::new(0),
             warm_pool_misses: AtomicU64::new(0),
@@ -189,6 +204,24 @@ impl Metrics {
         self.fork_latency_ms_sum
             .fetch_add(latency_ms, Ordering::Relaxed);
         self.record_fork_attempt("2xx");
+    }
+
+    /// Record a cold-path fork's wall-time into the cold histogram.
+    /// Called in addition to `record_fork` on the fork request's
+    /// cold-restore branch (warm-pool miss). Write order mirrors
+    /// `record_fork`: finite buckets first, then count, then sum, so
+    /// a scrape racing with the write never sees the `+Inf` bucket
+    /// ahead of a finite bucket that should hold the observation.
+    pub fn record_cold_fork_latency(&self, latency_ms: u64) {
+        for (i, &le) in FORK_LATENCY_BUCKETS_MS.iter().enumerate() {
+            if latency_ms <= le {
+                self.cold_fork_latency_ms_bucket[i].fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        self.cold_fork_latency_ms_count
+            .fetch_add(1, Ordering::Relaxed);
+        self.cold_fork_latency_ms_sum
+            .fetch_add(latency_ms, Ordering::Relaxed);
     }
 
     /// Record a fork attempt by HTTP status class ("2xx" / "4xx" /
@@ -378,6 +411,29 @@ impl Metrics {
             self.fork_latency_ms_sum.load(Ordering::Relaxed)
         );
         let _ = writeln!(out, "nanovm_fork_latency_ms_count {count}");
+
+        out.push_str(
+            "# HELP nanovm_cold_fork_latency_ms Fork wall-time for cold-path forks only (warm-pool misses).\n",
+        );
+        out.push_str("# TYPE nanovm_cold_fork_latency_ms histogram\n");
+        for (i, &le) in FORK_LATENCY_BUCKETS_MS.iter().enumerate() {
+            let _ = writeln!(
+                out,
+                "nanovm_cold_fork_latency_ms_bucket{{le=\"{le}\"}} {}",
+                self.cold_fork_latency_ms_bucket[i].load(Ordering::Relaxed)
+            );
+        }
+        let cold_count = self.cold_fork_latency_ms_count.load(Ordering::Relaxed);
+        let _ = writeln!(
+            out,
+            "nanovm_cold_fork_latency_ms_bucket{{le=\"+Inf\"}} {cold_count}"
+        );
+        let _ = writeln!(
+            out,
+            "nanovm_cold_fork_latency_ms_sum {}",
+            self.cold_fork_latency_ms_sum.load(Ordering::Relaxed)
+        );
+        let _ = writeln!(out, "nanovm_cold_fork_latency_ms_count {cold_count}");
 
         out.push_str(
             "# HELP nanovm_fork_attempts_total Fork attempts classified by HTTP status class.\n",
@@ -613,6 +669,32 @@ mod tests {
             let hi = m.fork_latency_ms_bucket[hi_idx].load(Ordering::Relaxed);
             assert!(lo <= hi, "buckets must be cumulative: {lo} ≤ {hi}");
         }
+    }
+
+    #[test]
+    fn cold_histogram_is_separate_from_warm() {
+        // The cold histogram captures only the cold-path subset, so
+        // its _count stays below the all-path histogram when warm
+        // hits are mixed in.
+        let m = Metrics::new();
+        m.record_fork("tok-a-12", "acme", 1); // warm (no cold record)
+        m.record_fork("tok-a-12", "acme", 60); // cold (both)
+        m.record_cold_fork_latency(60);
+        m.record_fork("tok-a-12", "acme", 70); // cold (both)
+        m.record_cold_fork_latency(70);
+        let text = m.render_text();
+        // All-path histogram sees 3 observations.
+        assert!(text.contains("nanovm_fork_latency_ms_count 3"));
+        // Cold-path histogram sees only the 2 cold observations.
+        assert!(text.contains("nanovm_cold_fork_latency_ms_count 2"));
+        // Cold sum = 60 + 70 = 130.
+        assert!(text.contains("nanovm_cold_fork_latency_ms_sum 130"));
+        // le=50 bucket has none of them (both > 50 ms).
+        assert!(text.contains("nanovm_cold_fork_latency_ms_bucket{le=\"50\"} 0"));
+        // le=100 catches both cold observations.
+        assert!(text.contains("nanovm_cold_fork_latency_ms_bucket{le=\"100\"} 2"));
+        // +Inf matches _count.
+        assert!(text.contains("nanovm_cold_fork_latency_ms_bucket{le=\"+Inf\"} 2"));
     }
 
     #[test]

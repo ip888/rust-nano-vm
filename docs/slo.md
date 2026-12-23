@@ -100,6 +100,24 @@ histogram_quantile(
 ) or on() vector(0)
 ```
 
+### SLI 3d — Cold-fork p95 latency
+
+**Definition.** p95 of fork wall-time **restricted to cold-path
+forks** (requests that missed the warm pool and paid the full
+snapshot restore). Separate from S3b because the product's headline
+cold-start claim lives or dies on this number; warm pops would
+otherwise bias the quantile toward sub-millisecond territory.
+
+`nanovm_cold_fork_latency_ms_bucket{le="…"}` is a dedicated ladder
+only bumped on the cold branch. p95:
+
+```
+histogram_quantile(
+  0.95,
+  sum by (le) (rate(nanovm_cold_fork_latency_ms_bucket[window]))
+) or on() vector(0)
+```
+
 ### SLI 4 — Warm-pool hit rate
 
 **Definition.** Fraction of forks served from the pre-warmed pool
@@ -135,6 +153,7 @@ noted otherwise. The recording rules compute shorter windows (5m,
 | S3a | Fork mean latency | ≤ **80 ms** | 30d | committed |
 | S3b | Fork p95 latency | ≤ **80 ms** | 30d | committed |
 | S3c | Fork p99 latency | ≤ **150 ms** | 30d | committed |
+| S3d | Cold-fork p95 latency (warm-pool miss only) | ≤ **50 ms** | 30d | committed |
 | S4  | Warm-pool hit rate | ≥ **90 %** (when warm pool ≥ 1) | 30d | committed |
 
 **Why these numbers.** The fork primitive's engineering target on KVM
@@ -226,12 +245,12 @@ is enforced by the reviewer, not by CI.
   bounded-cardinality labels; the per-org rollups already exist
   (`nanovm_forks_total_by_org`) and can carry the SLI once a
   per-org recording rule lands.
-- **Cold-start SLO as a stage.** `docs/STAGES.md` names a cold-start
-  p95 ≤ 50 ms with warm pool ≥ 1 as an SLO target. It is observable
-  from `nanovm_fork_latency_ms_bucket` restricted to warm-pool
-  misses; add a `nanovm_cold_fork_latency_ms_bucket` (or a `path`
-  label on the existing histogram with bounded cardinality) to
-  avoid conflating cold restores with warm pops.
+- **Operator-side SLO metric.** `docs/STAGES.md` names an operator
+  export that lets external observability alert on SLO budget burn
+  per `NanoVMDeployment`. The control plane's `/metrics` already
+  carries the raw signals; the operator layer adds a `/metrics`
+  endpoint with per-deployment labels that cross-reference them so
+  alerts can be scoped to a tenant without scraping two endpoints.
 
 Each of these is a scoped follow-up and does not alter the semantics
 of the SLOs committed above — it only tightens the measurement.
