@@ -7,9 +7,9 @@ backend is the fastest way to exercise the full lifecycle.
 ## Global flags
 
 - `-v, --verbose` — repeat for more detail (`-vv`, `-vvv`).
-- `--control-plane <URL>` — base URL of the control plane. Defaults
-  to `http://127.0.0.1:8080`, overridable with
-  `$NANOVM_CONTROL_PLANE`.
+- `--server <URL>` — base URL of the `nanovm-control-plane` server.
+  Defaults to `http://127.0.0.1:8080`, overridable with
+  `$NANOVM_SERVER`.
 - `--token <TOKEN>` — bearer token presented to `/v1/*`. Required when
   the server has `NANOVM_API_TOKENS` set. Also read from
   `$NANOVM_TOKEN`.

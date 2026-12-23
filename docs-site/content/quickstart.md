@@ -15,7 +15,7 @@ For the real KVM backend, see [KVM host setup](kvm-host.md) first.
 - Linux x86_64 host. macOS and Windows are not supported by the real
   backend; the mock backend runs on Linux only because other crates in
   the workspace depend on Linux APIs.
-- `git`, `curl` and a working C toolchain.
+- `git` and `curl`.
 
 ## Build
 
@@ -44,7 +44,7 @@ KVM. Keep this process running in a separate shell.
 ## Create a sandbox and snapshot it
 
 ```sh
-export NANOVM_CONTROL_PLANE=http://127.0.0.1:8080
+export NANOVM_SERVER=http://127.0.0.1:8080
 ./target/release/nanovm run --memory-mib 256 --vcpus 1
 # Prints: vm-<id>
 

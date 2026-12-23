@@ -24,19 +24,33 @@ the guest signals ready; the fork itself still costs 2–7 ms.
 
 ## Harnesses
 
-- `crates/bench/src/bin/` — kernel cold-boot, snapshot restore, and
-  parallel fork-many (tinyconfig guest).
-- `crates/api-bench/` — control-plane HTTP benchmarks.
-- `scripts/` and `benchmarks/` in the repo hold the Petclinic
-  JVM-profile harness.
+Bins under `crates/bench/`:
+
+- `nanovm-boot-bench` — cold boot vs snapshot restore, side by side.
+- `nanovm-fork-bench` — the sequential snapshot/fork data plane.
+- `nanovm-parallel-fork-bench` — N concurrent restores from one warm
+  snapshot via `std::thread::spawn`.
+- `nanovm-jvm-bench` — Petclinic snapshot/fork (warm, cold, or both).
+- `nanovm-java-demo` — Petclinic demo helper.
+
+The `api-bench` crate adds control-plane HTTP benchmarks.
 
 ## Running on your hardware
 
+All KVM-backed bins require `/dev/kvm` and must be built with
+`--features kvm`:
+
 ```sh
-# Tinyconfig guest, 100 cold and 100 restore runs, plus fork-many.
-cargo run --release -p bench --bin boot-bench -- --runs 100
-cargo run --release -p bench --bin restore-bench -- --runs 100
-cargo run --release -p bench --bin fork-many -- --count 50
+# Cold boot vs restore, 20 runs each, side-by-side.
+cargo run --release -p bench --features kvm --bin nanovm-boot-bench -- \
+    --mode both --runs 20
+
+# N parallel restores from one warm snapshot.
+cargo run --release -p bench --features kvm --bin nanovm-parallel-fork-bench -- \
+    --forks 50
+
+# Petclinic warm snapshot/fork.
+cargo run --release -p bench --features kvm --bin nanovm-jvm-bench
 ```
 
 Treat the Broadwell numbers as the **floor**. Modern Xeon / Ryzen

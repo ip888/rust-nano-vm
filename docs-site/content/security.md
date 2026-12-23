@@ -19,19 +19,15 @@ list is versioned in-tree so every change is reviewable.
 - Dependabot keeps crate and GitHub-Actions dependencies up to date.
 - The `kvm` feature stays opt-in; CI builds and tests the default
   workspace on hosted runners.
-- SBOM and signed-release work is tracked in pull request
-  [#344 — Add signed releases with SBOMs](https://github.com/ip888/Rust-nano-vm/pull/344)
-  and its design doc
-  [`docs/signed-releases.md`](https://github.com/ip888/Rust-nano-vm/blob/main/docs/signed-releases.md).
+- SBOM and signed-release work is in flight as PR
+  [#344 — Add signed releases with SBOMs](https://github.com/ip888/Rust-nano-vm/pull/344);
+  the design doc will land at `docs/signed-releases.md` when it merges.
 
 ## Threat model
 
-The living threat model is PR
-[#347 — threat model](https://github.com/ip888/Rust-nano-vm/pull/347),
-landing as
-[`docs/threat-model.md`](https://github.com/ip888/Rust-nano-vm/blob/main/docs/threat-model.md).
-Individual gap threads (G1–G16) carry the follow-up fixes; the
-in-flight set is tracked in the project chat.
+The living threat model will land as `docs/threat-model.md` via PR
+[#347 — threat model](https://github.com/ip888/Rust-nano-vm/pull/347).
+Individual gap threads (G1–G16) carry the follow-up fixes.
 
 ## RBAC
 
