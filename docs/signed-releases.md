@@ -34,7 +34,7 @@ syft rust-nano-vm-<version>-<target>/nanovm
 IMAGE=ghcr.io/ip888/nanovm-control-plane-kvm:<version>
 
 cosign verify "${IMAGE}" \
-  --certificate-identity-regexp '^https://github.com/ip888/Rust-nano-vm/\.github/workflows/docker\.yml@refs/tags/v.*$' \
+  --certificate-identity-regexp '^https://github.com/ip888/rust-nano-vm/\.github/workflows/docker\.yml@refs/tags/v.*$' \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com
 ```
 
@@ -46,7 +46,7 @@ For pushes from `main` (the `edge` / `main` tags), replace the
 ```sh
 cosign verify-attestation "${IMAGE}" \
   --type spdx \
-  --certificate-identity-regexp '^https://github.com/ip888/Rust-nano-vm/\.github/workflows/docker\.yml@.*$' \
+  --certificate-identity-regexp '^https://github.com/ip888/rust-nano-vm/\.github/workflows/docker\.yml@.*$' \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com \
   | jq -r '.payload | @base64d | fromjson | .predicate' > sbom.spdx.json
 ```
