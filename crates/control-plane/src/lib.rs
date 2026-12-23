@@ -47,6 +47,7 @@ mod api;
 mod audit;
 #[cfg(feature = "audit-sink")]
 pub mod audit_sink;
+pub mod admin_rate_limit;
 mod auth;
 #[cfg(feature = "billing")]
 pub mod billing;
@@ -69,6 +70,7 @@ pub mod warm_pool;
 pub use api::{openapi_spec, VmConfigDefaults};
 pub use audit::AuditLog;
 pub use auth::{ApiTokens, IssuedToken, OrgId, Role, RuntimeTokenInfo, TokenId};
+pub use admin_rate_limit::AdminRateLimit;
 pub use fork_quota::ForkQuota;
 pub use metrics::Metrics;
 pub use ownership::{OwnershipMap, OwnershipStoreError};

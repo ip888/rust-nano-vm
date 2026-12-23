@@ -3136,3 +3136,76 @@ async fn cors_layer_with_explicit_origin_echoes_that_origin_only() {
         "non-listed origin must NOT be echoed"
     );
 }
+
+// ---- G13: admin rate limit ------------------------------------------------
+
+/// Build a router with a tight admin-rate-limit bucket so the test can
+/// exhaust it in a handful of requests without waiting a wall-clock
+/// second.
+fn app_with_tight_admin_rate_limit(
+    tokens: ApiTokens,
+    rps: f64,
+    burst: u32,
+) -> Router {
+    let hv: Arc<dyn vm_core::Hypervisor> = Arc::new(MockHypervisor::new());
+    let state = AppState::new(hv)
+        .with_admin_rate_limit(Arc::new(control_plane::AdminRateLimit::new(rps, burst)));
+    router().layer(Extension(Arc::new(tokens))).with_state(state)
+}
+
+#[tokio::test]
+async fn admin_rate_limit_caps_burst_of_key_issuance() {
+    // G13: a leaked admin bearer must not be able to mint runtime
+    // tokens at line rate. A bucket of (0.01 rps, burst 2) lets the
+    // first two POSTs through; the third hits 429.
+    let tokens = ApiTokens::from_csv("acme:acme-bs");
+    let app = app_with_tight_admin_rate_limit(tokens, 0.01, 2);
+
+    let (s, _) = send_with(app.clone(), Method::POST, "/v1/keys", None, Some("acme-bs")).await;
+    assert_eq!(s, StatusCode::CREATED);
+    let (s, _) = send_with(app.clone(), Method::POST, "/v1/keys", None, Some("acme-bs")).await;
+    assert_eq!(s, StatusCode::CREATED);
+    let (s, body) =
+        send_with(app, Method::POST, "/v1/keys", None, Some("acme-bs")).await;
+    assert_eq!(s, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(body["error"]["code"], "admin_rate_limited");
+}
+
+#[tokio::test]
+async fn admin_rate_limit_is_per_org_not_shared() {
+    // G13: one org exhausting its admin bucket must not block another.
+    let tokens = ApiTokens::from_csv("acme:acme-bs,globex:globex-bs");
+    let app = app_with_tight_admin_rate_limit(tokens, 0.01, 1);
+
+    let (s, _) = send_with(app.clone(), Method::POST, "/v1/keys", None, Some("acme-bs")).await;
+    assert_eq!(s, StatusCode::CREATED);
+    // acme is empty now.
+    let (s, _) = send_with(app.clone(), Method::POST, "/v1/keys", None, Some("acme-bs")).await;
+    assert_eq!(s, StatusCode::TOO_MANY_REQUESTS);
+    // globex is still full.
+    let (s, _) = send_with(app, Method::POST, "/v1/keys", None, Some("globex-bs")).await;
+    assert_eq!(s, StatusCode::CREATED);
+}
+
+#[tokio::test]
+async fn admin_rate_limit_also_covers_delete_key() {
+    // G13: revokes share the bucket so an attacker can't issue+revoke
+    // in a loop to drain the audit log without hitting the rate cap.
+    let tokens = ApiTokens::from_csv("acme:acme-bs");
+    let app = app_with_tight_admin_rate_limit(tokens, 0.01, 1);
+
+    // Burn the single token with an issue.
+    let (s, _) = send_with(app.clone(), Method::POST, "/v1/keys", None, Some("acme-bs")).await;
+    assert_eq!(s, StatusCode::CREATED);
+    // Delete now also 429s even though it targets a (bogus) id.
+    let (s, body) = send_with(
+        app,
+        Method::DELETE,
+        "/v1/keys/nvk_bogus",
+        None,
+        Some("acme-bs"),
+    )
+    .await;
+    assert_eq!(s, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(body["error"]["code"], "admin_rate_limited");
+}

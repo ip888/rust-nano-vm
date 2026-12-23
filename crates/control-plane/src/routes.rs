@@ -84,6 +84,12 @@ pub struct AppState {
     /// Per-token fork rate limiter. Shared `Arc` so handlers can poll
     /// without contending on `AppState`'s clone.
     fork_quota: Arc<crate::ForkQuota>,
+    /// Per-org leaky bucket for admin writes (`POST /v1/keys`,
+    /// `DELETE /v1/keys/:id`). Closes G13 from `docs/threat-model.md`:
+    /// a leaked admin token can no longer mint runtime tokens at
+    /// line rate. Defaults come from `NANOVM_ADMIN_RPS` /
+    /// `NANOVM_ADMIN_BURST` (see [`crate::AdminRateLimit`]).
+    pub(crate) admin_rate_limit: Arc<crate::AdminRateLimit>,
     /// VM endpoints returned by the backend. These remain process-local and
     /// are rebuilt from fresh backend handles during restart reconciliation;
     /// persisted host ports are never trusted across a process boundary.
@@ -169,6 +175,7 @@ impl AppState {
             hypervisor,
             fork_usage: Arc::new(Mutex::new(HashMap::new())),
             fork_quota,
+            admin_rate_limit: Arc::new(crate::AdminRateLimit::from_env()),
             vm_endpoints: Arc::new(Mutex::new(HashMap::new())),
             snapshot_operations: Arc::new(Mutex::new(HashMap::new())),
             http_client: reqwest::Client::builder()
@@ -385,6 +392,13 @@ impl AppState {
     /// running.
     pub fn with_backend_label(mut self, label: &'static str) -> Self {
         self.backend_label = label;
+        self
+    }
+
+    /// Replace the per-org admin rate limit (G13). Useful in tests that
+    /// want a tight bucket without juggling env vars.
+    pub fn with_admin_rate_limit(mut self, limit: Arc<crate::AdminRateLimit>) -> Self {
+        self.admin_rate_limit = limit;
         self
     }
 

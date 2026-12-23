@@ -586,9 +586,17 @@ block; "Low" is hygiene.
   revealing whether the caller targeted the right route. A generic
   "not found" body across every resource would close the oracle; worth
   doing when we rework error shapes.
-- **G13 — No rate limiting on `POST /v1/keys`.** An `Admin` role for
-  one org can mint tokens as fast as they like. The audit log catches
-  it; still, a per-org leaky bucket would be cheap defence in depth.
+- **G13 — No rate limiting on `POST /v1/keys`.**
+  _Status: **RESOLVED** by [PR #TBD](https://github.com/ip888/rust-nano-vm/pulls)._
+  A new per-org leaky bucket (`crate::AdminRateLimit`) is applied
+  to both `POST /v1/keys` and `DELETE /v1/keys/:id`. Defaults come
+  from `NANOVM_ADMIN_RPS` (1.0/s) and `NANOVM_ADMIN_BURST` (floor
+  5) and can be disabled by setting `NANOVM_ADMIN_RPS=0` when a
+  shared rate-limiter (Envoy/ingress) sits in front. Over-cap
+  requests get `429 Too Many Requests` with a `Retry-After` header
+  and the stable code `admin_rate_limited`. Revokes share the
+  issuance bucket so an attacker cannot cycle issue+revoke to
+  drain the audit log without being throttled.
 - **G14 — The audit log is append-only to a local file but has no
   hash-chain.** A local root can rewrite history. Streaming to the
   configured HTTP sink (already supported) in parallel closes this
