@@ -19,9 +19,9 @@ list is versioned in-tree so every change is reviewable.
 - Dependabot keeps crate and GitHub-Actions dependencies up to date.
 - The `kvm` feature stays opt-in; CI builds and tests the default
   workspace on hosted runners.
-- SBOM and signed-release work is in flight as PR
-  [#344 — Add signed releases with SBOMs](https://github.com/ip888/Rust-nano-vm/pull/344);
-  the design doc will land at `docs/signed-releases.md` when it merges.
+- SBOM and signed-release work shipped in PR #344; design and
+  verification notes:
+  [`docs/signed-releases.md`](https://github.com/ip888/Rust-nano-vm/blob/main/docs/signed-releases.md).
 
 ## Threat model
 
