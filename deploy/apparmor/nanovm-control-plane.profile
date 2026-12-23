@@ -30,8 +30,13 @@ profile nanovm-control-plane /usr/local/bin/nanovm-control-plane {
   # the ephemeral emptyDirs at /var/run/nanovm and /tmp. Anything else is
   # read-only — matches the chart's `readOnlyRootFilesystem: true`.
   /usr/local/bin/nanovm-control-plane mr,
-  /usr/local/bin/nanovm-jailer        mrix,
-  /usr/local/bin/nanovm-vmm-child     mrix,
+  # `Px` switches to the worker sub-profile across execve; `ix`
+  # (inherit-exec) would keep the child in THIS profile, which is far
+  # more permissive than the worker needs. Discrete-profile transition
+  # fails loud if the sub-profile is not loaded, which is the right
+  # failure mode for an operator who forgot step 2 of the README.
+  /usr/local/bin/nanovm-jailer        Px -> nanovm-vmm-child,
+  /usr/local/bin/nanovm-vmm-child     Px -> nanovm-vmm-child,
   /etc/ssl/certs/**                   r,
   /etc/resolv.conf                    r,
   /etc/hosts                          r,
@@ -69,14 +74,18 @@ profile nanovm-control-plane /usr/local/bin/nanovm-control-plane {
   /tmp/                                  rw,
   /tmp/**                                rwk,
 
-  # /dev/kvm access for the fleet backend. Remove this line on mock-backend
-  # deployments.
-  /dev/kvm                            rw,
+  # /dev/kvm is used by the worker, not the control plane. Keep the
+  # entry off this profile; the worker sub-profile grants it.
   /dev/null                           rw,
   /dev/urandom                        r,
   /dev/random                         r,
 
   # --- Networking ---------------------------------------------------------
+  # `network vsock stream` requires AppArmor parser >= 3.0 (Ubuntu
+  # 22.04 / Debian 12 / Fedora 36+). On older parsers this rule is
+  # rejected with a parse error. If you must run on 20.04 LTS or an
+  # older RHEL / Oracle Linux, remove the vsock line and add it back
+  # once you have upgraded the parser.
   network inet  stream,
   network inet6 stream,
   network unix  stream,
@@ -90,8 +99,11 @@ profile nanovm-control-plane /usr/local/bin/nanovm-control-plane {
   deny capability sys_module,
   deny capability sys_rawio,
   deny capability sys_boot,
+  deny capability sys_chroot,
+  deny capability sys_ptrace,
   deny capability mac_admin,
   deny capability mac_override,
+  deny capability dac_override,
   deny capability audit_control,
   deny capability audit_write,
 
@@ -105,14 +117,12 @@ profile nanovm-control-plane /usr/local/bin/nanovm-control-plane {
   deny umount,
   deny pivot_root,
   deny ptrace,
-  deny capability sys_chroot,
-  deny capability sys_ptrace,
 
   # --- Profile transitions ------------------------------------------------
-  # The fleet backend `execve`s `nanovm-jailer`, which then execs
-  # `nanovm-vmm-child`. Both inherit the `nanovm-vmm-child` sub-profile
-  # (see sibling file). `ix` keeps us in the control-plane profile for
-  # anything else that re-execs the same binary (crash-restart).
+  # The exec-with-profile-switch happens via the `Px ->` rules above
+  # on nanovm-jailer and nanovm-vmm-child. `change_profile` is kept as
+  # an explicit permission in case the worker ever uses
+  # `aa_change_profile(2)`; it is not needed for the execve path.
   signal send set=(term, int) peer=nanovm-vmm-child,
   change_profile -> nanovm-vmm-child,
 }

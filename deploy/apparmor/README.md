@@ -6,8 +6,16 @@ the seccomp deny-list (`crates/vm-kvm/src/seccomp.rs`) and the
 `readOnlyRootFilesystem` / dropped-capability posture the Helm chart
 ships with. The profiles deny writes outside
 `/var/lib/nanovm/{snapshots,fleet-snapshots,runtime,audit}/`,
-`/var/run/nanovm/`, and `/tmp/`; deny mount, pivot_root, and ptrace;
-and transition the fleet workers into their own sub-profile.
+`/var/lib/nanovm/{ownership.sqlite,recovery-state.json,tokens.json}`,
+`/var/run/nanovm/`, and `/tmp/` (control plane only); deny mount,
+pivot_root, and ptrace; and transition the fleet workers into their
+own sub-profile via `Px ->` on the jailer and worker exec rules.
+
+Parser version: the profiles use `network vsock stream`, which
+requires AppArmor **parser 3.0 or newer** (Ubuntu 22.04 / Debian 12 /
+Fedora 36+). On older hosts the whole profile is rejected with a
+parse error — upgrade the parser or strip the `vsock` line before
+loading.
 
 Two profiles ship:
 
@@ -50,7 +58,8 @@ mounts `/etc/apparmor.d/` from a ConfigMap and runs
 `apparmor_parser -r` as an init container — the canonical pattern is
 documented in [kubernetes.io/docs/tutorials/security/apparmor](https://kubernetes.io/docs/tutorials/security/apparmor/).
 
-On Kubernetes 1.30+, prefer the typed field:
+On Kubernetes 1.31+ (GA), prefer the typed field; on 1.30 the field
+is beta and gated by the `AppArmorFields` feature gate:
 
 ```yaml
 containers:

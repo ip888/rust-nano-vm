@@ -38,8 +38,6 @@ profile nanovm-vmm-child /usr/local/bin/nanovm-vmm-child {
   # --- Per-VM runtime dir (vsock, UDS, scratch) -------------------------
   /var/run/nanovm/                    rw,
   /var/run/nanovm/**                  rwk,
-  /tmp/                               rw,
-  /tmp/**                             rwk,
 
   # --- /proc + /sys needed for KVM/cgroup introspection -----------------
   /proc/self/**                       r,
@@ -48,19 +46,25 @@ profile nanovm-vmm-child /usr/local/bin/nanovm-vmm-child {
   /sys/devices/system/cpu/**          r,
 
   # --- Networking --------------------------------------------------------
+  # `network vsock stream` requires AppArmor parser >= 3.0; see the
+  # sibling control-plane profile for the version matrix.
   network inet  stream,
   network unix  stream,
   network vsock stream,
 
   # --- Capabilities ------------------------------------------------------
+  # Do NOT deny sys_chroot here: the jailer legitimately calls
+  # chroot(2) on the worker's rootfs before handing off. Add a scoped
+  # allow + deny-afterwards only once the jailer gains a hook to drop
+  # the capability post-chroot.
   deny capability sys_admin,
   deny capability sys_module,
   deny capability sys_rawio,
   deny capability sys_boot,
   deny capability sys_ptrace,
-  deny capability sys_chroot,
   deny capability mac_admin,
   deny capability mac_override,
+  deny capability dac_override,
 
   # --- Mirror of the seccomp deny-list for a second line of defence ----
   deny mount,
