@@ -1383,6 +1383,7 @@ impl KvmHypervisor {
                 virtio_vsock::TableConfig {
                     local_cid: virtio_vsock::HOST_CID,
                     default_buf_alloc: VSOCK_DEFAULT_BUF_ALLOC,
+                    ..Default::default()
                 },
             );
             // Accept guest-initiated connections to the agent port. The

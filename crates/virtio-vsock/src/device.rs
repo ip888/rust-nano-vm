@@ -420,6 +420,7 @@ mod tests {
             TableConfig {
                 local_cid: HOST_CID,
                 default_buf_alloc: 64 * 1024,
+                max_connections: 1024,
             },
         )
     }
