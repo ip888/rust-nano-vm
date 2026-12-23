@@ -1,7 +1,15 @@
 # Fork-time entropy and secret rotation (G4)
 
-**Status:** initial design. Lands in increments; this document covers
-the first slice (proto + guest-agent) and the host-side plumbing stub.
+**Status: prepared, not closed.** This PR lands the proto RPCs, the
+guest-agent handlers, and the host-side plumbing. On production
+today the hook is a no-op because the snapshot path refuses VMs
+with a vsock device (`crates/vm-kvm/src/lib.rs:1987-1992`). G4 only
+closes once **either** snapshot-with-vsock lands **or** a VMGenID
+device lands — see "What closing G4 for real takes" below. Until
+one of those ships, tenants still have to follow threat-model.md
+§6.4 (snapshot before outbound TLS; fetch per-tenant secrets
+post-fork; don't generate long-lived keys in the first few ms
+after fork).
 
 ## Problem
 
@@ -53,22 +61,71 @@ new unsafe code in the guest.
 ### 1. Kernel RNG reseed (`ReseedEntropy { seed }`)
 
 Host reads 32 bytes from host `/dev/urandom`, sends them as the `seed`
-field of a new `ReseedEntropy` request. The guest-agent writes those
-bytes to `/dev/urandom`. The kernel mixes them into the pool;
-subsequent reads of `/dev/{u,}random` are no longer byte-identical
-across forks sharing the same pre-fork pool state.
+field of a new `ReseedEntropy` request. The guest-agent:
 
-Trade-off vs. `RNDADDENTROPY` ioctl on `/dev/random` (which credits
-entropy to the pool counter): writing to `/dev/urandom` is a plain
-`write(2)` with no ioctl and no `CAP_SYS_ADMIN` dependency, and it
-preserves the guest-agent's `#![forbid(unsafe_code)]`. The entropy
-credit distinction only affects blocking behaviour of `/dev/random`
-during early boot, which does not apply to a restored snapshot.
-See `random(4)`: "Writing to /dev/random or /dev/urandom will update
-the entropy pool with the data written, but will not result in a
-higher entropy count." Security guarantee is identical: the kernel
-CRNG state is updated with the fresh bytes and cannot be predicted
-from pre-fork state.
+1. Writes those bytes to `/dev/urandom`. Per `random(4)` this mixes
+   into the kernel's **input pool**.
+2. Issues `RNDRESEEDCRNG` ioctl (Linux 5.14+; `_IO('R', 7)`) to
+   force the ChaCha20 CRNG to reseed from the input pool
+   immediately.
+
+**Both steps are required.** Writing alone is not enough: Linux's
+output stream (`/dev/urandom`, `getrandom(2)`) runs on a per-CPU
+ChaCha CRNG that reseeds from the input pool only on a schedule
+(every ~5 min, or on explicit `RNDRESEEDCRNG`). Without the
+ioctl, two forks that share pre-fork CRNG state can keep producing
+the same bytes until the next scheduled reseed. With it, the first
+userspace `getrandom(2)` after the RPC lands sees reseeded output.
+
+On older kernels (< 5.14) the ioctl returns `ENOTTY`; the agent
+treats that as a soft failure (the input-pool write still
+happened, and `add_interrupt_randomness` from boot interrupts
+pushes the CRNG toward divergence within milliseconds). V1 target
+is Linux 5.10+ (Ubuntu 22.04 LTS). Modern distros ship 5.15+ where
+the ioctl is universally available.
+
+The agent does one, tightly-scoped `unsafe` call for this ioctl
+(`libc::ioctl`, no user-memory argument). It is the single
+`#[allow(unsafe_code)]` site in the binary; every other function
+stays safe (`#![deny(unsafe_code)]` at crate root).
+
+### 1a. Userspace PRNGs the kernel reseed does **not** fix
+
+`java.security.SecureRandom` defaults depend on the JDK and
+configuration:
+
+- **"NativePRNG"** (OpenJDK default on Linux) reads from
+  `/dev/urandom` on every `nextBytes`. Transparent beneficiary of
+  the kernel reseed — once the CRNG reseeds, its output changes.
+- **"NativePRNGBlocking" / "NativePRNGNonBlocking"**: same — read
+  from `/dev/random` / `/dev/urandom` on demand.
+- **"SHA1PRNG"**: seeds **once** at instantiation from
+  `/dev/urandom`, then runs a SHA-1-based deterministic state
+  machine. Two forks that instantiated `SecureRandom.getInstance("SHA1PRNG")`
+  before snapshot share state. Kernel reseed does **not** help.
+- **"DRBG"** (JDK 9+ `SP800-90Ar1`): seeds at instantiation, reseeds
+  from `/dev/urandom` only after `reseed_interval` requests (default
+  2^48 — effectively never for a long-lived process). Also
+  unaffected by the kernel reseed in practice.
+- **`java.util.Random` / `ThreadLocalRandom`**: not cryptographic;
+  pure userspace state, never reads the kernel pool.
+
+The **`NotifyFork` RPC** (§2) is what addresses this: applications
+observe the new `fork_id` and call `SecureRandom.getInstanceStrong()`
+or `instance.setSeed(someFreshSeed)` to re-seed their cached DRBGs
+and PRNGs. A JVM shim (follow-up PR) will plumb this into Spring
+Boot / Micronaut / Quarkus as a `@ForkListener` bean, with concrete
+guidance per instance type:
+
+| Provider        | On fork_id change |
+|-----------------|-------------------|
+| NativePRNG*     | No action needed (reads /dev/urandom on demand). |
+| SHA1PRNG        | Replace the instance: `new SecureRandom()` — the shim's default. |
+| DRBG            | Call `instance.reseed()` (JDK 9+ API). |
+| java.util.Random | Replace or call `setSeed(nanoTime() XOR forkIdHash)`. |
+
+Without the shim, tenants have to do this themselves — the design
+note and threat-model.md both call it out until the shim ships.
 
 ### 2. Fork notification (`NotifyFork { fork_id }`)
 
@@ -134,3 +191,54 @@ measurement.
   avoid snapshotting live outbound TLS, per §6.4.
 - Java fork-listener shim (`clients/java-fork-hook`).
 - Measured latency numbers (blocked on snapshot + vsock).
+
+## What closing G4 for real takes
+
+Today the production code path can't exercise either RPC, because
+the snapshot path refuses VMs with a vsock device. Two options to
+actually close the gap; we pick **one** and land it in its own PR.
+
+**Option A: snapshot-with-vsock** (`snapshot-vsock-state` branch).
+  - **What**: serialize `VsockDevice` state (virtqueues,
+    established connection, pending rx bytes) during snapshot;
+    restore it in `restore_runtime`. Reconnection to the
+    guest-agent on fork still relies on the agent reconnecting
+    out, so the serialized state is small. Lift the
+    `vm.runtime.vsock.is_some()` early-return in `snapshot()`.
+  - **Cost**: moderate. The vsock device-state surface is contained
+    in `crates/virtio-vsock/`. Mostly serde + careful
+    invalidation of host-side fd state across restore.
+  - **Pros**: unlocks every other per-fork RPC too (write_file,
+    exec, fork-id reads).
+  - **Cons**: no benefit for guests that don't run the
+    nanovm-agent (e.g. tenant images that only link the JVM shim
+    later).
+
+**Option B: VMGenID virtio-mmio device** (`vmgenid-device` branch).
+  - **What**: a tiny virtio-mmio device whose backing memory holds
+    a 16-byte identifier. On restore the host writes a fresh id
+    and raises its IRQ; Linux's `drivers/virt/vmgenid.c` consumes
+    the write and reseeds the kernel CRNG with no userspace
+    round-trip. Spec: Microsoft VMGenCounter; Linux driver as of
+    5.18.
+  - **Cost**: lower than A on paper — it's a one-register virtio
+    device with no queue. The firmware/ACPI story is simpler for
+    us because we don't go through ACPI (we're virtio-mmio +
+    kernel cmdline), so we can expose the id directly on an MMIO
+    region and bind the kernel driver by device-tree-style
+    binding.
+  - **Pros**: zero-RTT reseed, works even without the guest-agent.
+  - **Cons**: only addresses the **kernel RNG** half of G4.
+    Userspace Java PRNGs (SHA1PRNG, DRBG) still need the
+    `NotifyFork` path, so the vsock RPC does not go away.
+
+**Recommended next step**: Option A, because (i) it's the smaller
+delta against this PR (vsock plumbing is already in-tree,
+virtio-rng/vmgenid is new code), and (ii) it unlocks both halves
+of G4 (kernel reseed **and** fork_id notification) rather than
+just the kernel half. Option B remains worth doing as a defense in
+depth once A lands, since it closes the window on fork #1 where
+the guest-agent hasn't yet connected.
+
+Both options are tracked in separate follow-up branches; this PR
+stays focused on the mechanism.

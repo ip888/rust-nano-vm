@@ -51,7 +51,10 @@
 //! `ExecStdin` and `Signal` for any pid reply with `NoSuchProcess` in
 //! sequential mode — there is no concurrently running child.
 
-#![forbid(unsafe_code)]
+// The RNDRESEEDCRNG ioctl in `handle_reseed_entropy` is the single
+// authorised use of `unsafe` in this binary — see its site. Every
+// other function must stay safe; the deny-lint catches new unsafe.
+#![deny(unsafe_code)]
 
 use std::collections::HashMap;
 use std::io::{self, BufRead, Read, Write};
@@ -700,8 +703,41 @@ fn handle_reseed_entropy(seed: Vec<u8>) -> Result<ResponseBody, RpcError> {
     reseed_entropy_at(&urandom_path(), seed)
 }
 
+/// Linux RNDRESEEDCRNG ioctl: `_IO('R', 7)`. Forces the kernel
+/// ChaCha20 CRNG to reseed from the input pool now, rather than at
+/// the next scheduled reseed interval (~5 minutes). A plain write
+/// to `/dev/urandom` only mixes bytes into the input pool; without
+/// this ioctl, two forks can keep producing the same `/dev/urandom`
+/// output stream until the periodic reseed fires. Introduced in
+/// Linux 5.14. Available via `CAP_SYS_ADMIN`, which PID 1 of the
+/// guest already has.
+const RNDRESEEDCRNG: libc::c_ulong = 0x5207;
+
+/// Best-effort RNDRESEEDCRNG. Returns `Ok(true)` when the kernel
+/// reseeded, `Ok(false)` when the ioctl is not supported (older
+/// kernels return ENOTTY — treated as a soft failure, the write
+/// into the input pool still happened), and `Err` for any other
+/// failure.
+fn reseed_crng_now(fd: std::os::unix::io::RawFd) -> std::io::Result<bool> {
+    // SAFETY: `fd` is a borrowed, valid file descriptor obtained
+    // from `File::open`. RNDRESEEDCRNG takes no argument; passing a
+    // null pointer (via no vararg) is the kernel's expected calling
+    // convention. The call does not read or write user memory.
+    #[allow(unsafe_code)]
+    let ret = unsafe { libc::ioctl(fd, RNDRESEEDCRNG) };
+    if ret == 0 {
+        return Ok(true);
+    }
+    let err = std::io::Error::last_os_error();
+    if matches!(err.raw_os_error(), Some(libc::ENOTTY) | Some(libc::EINVAL)) {
+        return Ok(false);
+    }
+    Err(err)
+}
+
 fn reseed_entropy_at(path: &str, seed: Vec<u8>) -> Result<ResponseBody, RpcError> {
     use std::io::Write as _;
+    use std::os::unix::io::AsRawFd as _;
     if seed.is_empty() {
         return Err(RpcError {
             code: ErrorCode::BadRequest,
@@ -738,6 +774,14 @@ fn reseed_entropy_at(path: &str, seed: Vec<u8>) -> Result<ResponseBody, RpcError
     // Best-effort fsync — not required for the pool mix to take
     // effect, but it flushes the file-backed test path.
     let _ = file.sync_all();
+    // Force the ChaCha20 CRNG to reseed from the input pool now.
+    // Without this, writes to /dev/urandom only update the input
+    // pool; the output stream of /dev/urandom keeps running on the
+    // pre-fork CRNG state until the next scheduled reseed (~5 min).
+    // Best-effort — ENOTTY/EINVAL on older kernels or test file
+    // targets (a regular file) is fine, the input-pool write still
+    // landed.
+    let _ = reseed_crng_now(file.as_raw_fd());
     Ok(ResponseBody::EntropyMixed { bytes })
 }
 

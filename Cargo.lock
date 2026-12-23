@@ -1528,6 +1528,7 @@ dependencies = [
 name = "guest-agent"
 version = "0.0.3"
 dependencies = [
+ "libc",
  "proto",
  "serde_json",
  "vsock",
