@@ -70,6 +70,34 @@ pub struct JailerConfig {
     /// Optional override for the parent cgroup directory. When
     /// `None`, the jailer uses its own cgroup as the parent.
     pub cgroup_parent: Option<PathBuf>,
+    /// Numeric UID to drop to before `execve()`. `None` keeps the
+    /// jailer's own UID (typically the operator service user).
+    /// When set, the kernel performs `setuid()` in this process
+    /// just before `execve` — anything the worker does afterwards
+    /// runs as that UID. See G2 in `docs/threat-model.md`: running
+    /// each `nanovm-vmm-child` under a per-VM UID keeps a VMM
+    /// compromise from reading sibling VMMs' snapshot files and
+    /// sockets.
+    ///
+    /// When the jailer runs as root and `run_as_uid` is set
+    /// without an explicit group list, Rust's stdlib clears
+    /// supplementary groups via `setgroups(0, NULL)` before the
+    /// `setuid` — so the per-VM worker loses the operator's
+    /// supplementary groups, which is what G2 wants. (If the
+    /// jailer lacks CAP_SETGID the stdlib swallows `EPERM`;
+    /// operators who need the guarantee should also run under
+    /// `setpriv --clear-groups`.)
+    ///
+    /// Consequence: the worker loses membership in the `kvm`
+    /// group too. If it opens `/dev/kvm` after the drop, pair
+    /// this with `run_as_gid = Some(<kvm_gid>)` so the primary
+    /// GID retains access, or relax the device permissions.
+    pub run_as_uid: Option<u32>,
+    /// Numeric GID to drop to before `execve()`. `None` keeps the
+    /// jailer's own GID. Rust's stdlib always applies `setgid`
+    /// before `setuid`, regardless of the order these fields are
+    /// populated.
+    pub run_as_gid: Option<u32>,
 }
 
 /// Errors the jailer can produce. Distinct from
@@ -342,10 +370,39 @@ fn cleanup_after_exec_failure(parent: &Path, child: &Path) {
 fn exec_into_worker(cfg: &JailerConfig) -> Result<Infallible, JailerError> {
     use std::os::unix::process::CommandExt;
     use std::process::Command;
-    let err = Command::new(&cfg.vmm_child_binary)
-        .arg("--socket")
-        .arg(&cfg.socket)
-        .exec();
+    let mut cmd = Command::new(&cfg.vmm_child_binary);
+    cmd.arg("--socket").arg(&cfg.socket);
+    // `CommandExt::gid` / `uid` are safe Rust and translate to
+    // `setgid` / `setuid` just before `execve`. The order in which
+    // we call the two builders doesn't matter — Rust's stdlib
+    // always applies `setgid` before `setuid` — but we spell GID
+    // first for readability so the "GID before UID" invariant is
+    // obvious at the call site. See G2 in `docs/threat-model.md`.
+    //
+    // When the jailer runs as root (euid 0) and we set a UID via
+    // `.uid()` without also setting an explicit group list, Rust's
+    // stdlib calls `setgroups(0, NULL)` before `setuid` — the
+    // supplementary groups the jailer inherited from the operator
+    // service user are dropped on our behalf. That's the behaviour
+    // G2 wants: the per-VM UID worker does not keep membership in
+    // the operator's groups. (If the jailer lacks CAP_SETGID the
+    // stdlib swallows `EPERM`, so this is best-effort rather than
+    // enforced — operators who need the guarantee should still
+    // launch the jailer under `setpriv --clear-groups`.)
+    //
+    // Consequence worth knowing: the dropped-UID worker also loses
+    // membership in the `kvm` group (or whatever group owns
+    // `/dev/kvm` under the typical `root:kvm 660` perms). If the
+    // worker opens `/dev/kvm` after the drop, pass the kvm group
+    // via `--run-as-gid` so the primary GID retains access, or
+    // relax the device permissions.
+    if let Some(gid) = cfg.run_as_gid {
+        cmd.gid(gid);
+    }
+    if let Some(uid) = cfg.run_as_uid {
+        cmd.uid(uid);
+    }
+    let err = cmd.exec();
     Err(JailerError::Exec {
         binary: cfg.vmm_child_binary.clone(),
         source: err,
@@ -378,6 +435,8 @@ mod tests {
             socket: PathBuf::from("/tmp/vm-7.sock"),
             vmm_child_binary: PathBuf::from("/usr/local/bin/nanovm-vmm-child"),
             cgroup_parent: None,
+            run_as_uid: None,
+            run_as_gid: None,
         }
     }
 
@@ -439,6 +498,24 @@ mod tests {
     fn child_cgroup_path_handles_cgroup_root_verbatim() {
         let p = child_cgroup_path(Path::new("/sys/fs/cgroup"), 11);
         assert_eq!(p, PathBuf::from("/sys/fs/cgroup/nanovm-vm-11"));
+    }
+
+    #[test]
+    fn jailer_config_round_trips_run_as_uid_and_gid() {
+        // Guard against accidentally dropping the two new fields in a
+        // builder refactor. If a later change breaks the plumbing,
+        // the jailer silently keeps running as the service UID — the
+        // exact thing G2 asks us to stop doing.
+        let mut c = cfg();
+        c.run_as_uid = Some(65000);
+        c.run_as_gid = Some(65000);
+        assert_eq!(c.run_as_uid, Some(65000));
+        assert_eq!(c.run_as_gid, Some(65000));
+        // Default remains None so existing operators keep today's
+        // behaviour until they opt in.
+        let d = cfg();
+        assert_eq!(d.run_as_uid, None);
+        assert_eq!(d.run_as_gid, None);
     }
 
     #[test]

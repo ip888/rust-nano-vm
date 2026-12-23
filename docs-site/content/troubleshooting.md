@@ -17,12 +17,21 @@ snapshot ids survive restarts.
 
 See [`docs/restart-recovery.md`](https://github.com/ip888/Rust-nano-vm/blob/main/docs/restart-recovery.md).
 
+## Control plane refuses to start: `NANOVM_API_TOKENS is empty`
+
+Since PR #351 the server refuses to start without tokens unless
+`NANOVM_ALLOW_ANONYMOUS=1` is set explicitly. Set
+`NANOVM_API_TOKENS` to a comma-separated list of bearer tokens for
+production; use `NANOVM_ALLOW_ANONYMOUS=1` only for local dev and
+the embedded test harness.
+
 ## `401 Unauthorized` on `/v1/*`
 
-The server has `NANOVM_API_TOKENS` set. Pass a matching bearer token
-with `--token` on the CLI, `$NANOVM_TOKEN`, the SDK's
-`apiToken(...)`, or the Testcontainers builder. The token is sent
-only to the configured base URL.
+The server has `NANOVM_API_TOKENS` set and the request is missing
+or has the wrong token. Pass a matching bearer token with `--token`
+on the CLI, `$NANOVM_TOKEN`, the SDK's `apiToken(...)`, or the
+Testcontainers builder. The token is sent only to the configured
+base URL.
 
 ## `cargo build` fails on a non-Linux host
 

@@ -305,6 +305,92 @@ async fn legacy_token_no_role_suffix_still_admin() {
 }
 
 #[tokio::test]
+async fn viewer_cannot_create_snapshot_restore_fork_or_sandbox() {
+    // G16 enforces a Developer floor on routes that execute code or
+    // allocate backend resources: create / snapshot / restore / fork /
+    // sandbox. A Viewer token must be refused with role_required. The
+    // existing "every other authenticated route" rows (list, read,
+    // health, usage) stay at the Viewer floor and are covered by the
+    // tests above.
+    let app = app_with_roles();
+
+    for (method, uri) in [
+        (Method::POST, "/v1/vms".to_string()),
+        (Method::POST, "/v1/vms/1/snapshot".to_string()),
+        (Method::POST, "/v1/snapshots/1/restore".to_string()),
+        (Method::POST, "/v1/snapshots/1/fork".to_string()),
+        (Method::POST, "/v1/sandbox/invoke".to_string()),
+    ] {
+        let (status, body) = send(
+            app.clone(),
+            method.clone(),
+            &uri,
+            Some(serde_json::json!({})),
+            "viewer-tok",
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::FORBIDDEN,
+            "{method} {uri} should return 403 for viewer; body: {body}"
+        );
+        assert_eq!(body["error"]["code"], "role_required");
+    }
+}
+
+#[tokio::test]
+async fn developer_can_create_snapshot_and_fork() {
+    // A Developer token clears the floor on every mutating route the
+    // previous test asserted a Viewer cannot reach. End-to-end flow:
+    // create → snapshot → fork.
+    let app = app_with_roles();
+
+    let (status, body) = send(
+        app.clone(),
+        Method::POST,
+        "/v1/vms",
+        Some(serde_json::json!({})),
+        "dev-tok",
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "developer should be allowed to create VMs; body: {body}"
+    );
+    let vm_id = body["id"].as_u64().expect("vm id");
+
+    let (status, snap) = send(
+        app.clone(),
+        Method::POST,
+        &format!("/v1/vms/{vm_id}/snapshot"),
+        None,
+        "dev-tok",
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "developer should be allowed to snapshot; body: {snap}"
+    );
+    let snap_id = snap["id"].as_u64().expect("snap id");
+
+    let (status, body) = send(
+        app.clone(),
+        Method::POST,
+        &format!("/v1/snapshots/{snap_id}/fork"),
+        None,
+        "dev-tok",
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "developer should be allowed to fork; body: {body}"
+    );
+}
+
+#[tokio::test]
 async fn empty_token_set_disables_auth_and_grants_admin() {
     // With no tokens configured (auth-disabled dev mode), the middleware
     // injects Admin so every handler stays reachable — otherwise every

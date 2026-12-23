@@ -33,13 +33,30 @@ backend; nothing in `cargo build --workspace` needs `/dev/kvm`.
 ```sh
 NANOVM_CONTROL_PLANE_ADDR=127.0.0.1:8080 \
 NANOVM_BACKEND=mock \
+NANOVM_API_TOKENS=dev \
   ./target/release/nanovm-control-plane
 ```
 
 The control plane is configured by environment variables. `mock` is
 the default backend when `NANOVM_BACKEND` is unset; it simulates the
 hypervisor in-process so you can run every CLI and HTTP flow without
-KVM. Keep this process running in a separate shell.
+KVM.
+
+!!! warning "Tokens are required by default"
+    The server refuses to start without `NANOVM_API_TOKENS`. For
+    local dev you can set it to any value, or set
+    `NANOVM_ALLOW_ANONYMOUS=1` to accept the risk explicitly — the
+    latter should never be used on a reachable network, since every
+    `/v1/*` route is then served to anonymous callers as
+    `role=admin`.
+
+Keep the server process running in a separate shell. The rest of the
+quickstart assumes `NANOVM_TOKEN=dev` matches whatever you set on the
+server.
+
+```sh
+export NANOVM_TOKEN=dev
+```
 
 ## Create a sandbox and snapshot it
 

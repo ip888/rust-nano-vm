@@ -163,8 +163,8 @@
     {
       "type": "stat",
       "id": 4,
-      "title": "Fork mean latency (30d)",
-      "description": "Mean fork wall-time over 30d. Target ≤ 80ms (S3a). p95 target is provisional pending histogram buckets.",
+      "title": "Fork p95 latency (30d)",
+      "description": "p95 fork wall-time over 30d (S3b). Target ≤ 80ms. Mean and p99 are plotted on the latency timeseries below.",
       "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
       "gridPos": { "h": 6, "w": 6, "x": 18, "y": 1 },
       "fieldConfig": {
@@ -188,9 +188,9 @@
       },
       "targets": [
         {
-          "expr": "nanovm:slo:fork_latency_ms:mean_rate30d",
+          "expr": "nanovm:slo:fork_latency_ms:p95_rate30d",
           "refId": "A",
-          "legendFormat": "mean"
+          "legendFormat": "p95"
         }
       ]
     },
@@ -339,8 +339,8 @@
     {
       "type": "timeseries",
       "id": 30,
-      "title": "Fork mean latency",
-      "description": "Mean fork wall-time (sum/count). Dashed line = S3a SLO (80ms). p95/p99 targets are provisional until histogram buckets land — see docs/slo.md.",
+      "title": "Fork latency — mean, p95, p99",
+      "description": "Mean, p95, and p99 fork wall-time. Dashed lines = S3a (mean ≤ 80ms), S3b (p95 ≤ 80ms), S3c (p99 ≤ 150ms).",
       "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
       "gridPos": { "h": 8, "w": 24, "x": 0, "y": 26 },
       "fieldConfig": {
@@ -362,10 +362,11 @@
         }
       },
       "targets": [
-        { "expr": "nanovm:slo:fork_latency_ms:mean_rate5m", "refId": "A", "legendFormat": "5m" },
-        { "expr": "nanovm:slo:fork_latency_ms:mean_rate1h", "refId": "B", "legendFormat": "1h" },
-        { "expr": "nanovm:slo:fork_latency_ms:mean_rate1d", "refId": "C", "legendFormat": "1d" },
-        { "expr": "vector(80)", "refId": "D", "legendFormat": "SLO 80ms" }
+        { "expr": "nanovm:slo:fork_latency_ms:mean_rate1h", "refId": "A", "legendFormat": "mean 1h" },
+        { "expr": "nanovm:slo:fork_latency_ms:p95_rate1h", "refId": "B", "legendFormat": "p95 1h" },
+        { "expr": "nanovm:slo:fork_latency_ms:p99_rate1h", "refId": "C", "legendFormat": "p99 1h" },
+        { "expr": "vector(80)", "refId": "D", "legendFormat": "SLO 80ms" },
+        { "expr": "vector(150)", "refId": "E", "legendFormat": "SLO 150ms" }
       ]
     },
     {

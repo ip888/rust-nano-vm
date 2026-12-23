@@ -33,6 +33,18 @@ application image. An "image" here is NanoVM configuration
 (kernel/rootfs or server defaults), or an already-warmed snapshot; it
 is not an OCI image name.
 
+The control plane refuses to start without `NANOVM_API_TOKENS` by
+default (or an explicit `NANOVM_ALLOW_ANONYMOUS=1` for local dev);
+pass the bearer token to the builder:
+
+```java
+NanoVmContainer.builder()
+    .controlPlane(URI.create("http://127.0.0.1:8080"))
+    .apiToken(System.getenv("NANOVM_API_TOKEN"))
+    .snapshotId("snap-01J…")
+    .build();
+```
+
 ## Fork a pre-warmed snapshot
 
 ```java

@@ -68,6 +68,13 @@ spec:
               value: {{ $backend | quote }}
             - name: NANOVM_BACKEND_LABEL
               value: {{ ternary "kvm-fleet" "mock" $fleet | quote }}
+            {{- if eq .Values.config.apiTokens "NONE" }}
+            # apiTokens: NONE opted into auth-disabled mode in values.yaml.
+            # The binary refuses to start without this explicit flag
+            # (threat-model G15). DO NOT set this on a reachable deployment.
+            - name: NANOVM_ALLOW_ANONYMOUS
+              value: "1"
+            {{- end }}
             {{- with .Values.config.auditPath }}
             - name: NANOVM_AUDIT_LOG
               value: {{ . | quote }}

@@ -19,7 +19,8 @@
 //!
 //! - `execve`, `execveat` — process spawning is a textbook escape
 //!   pivot. The VMM has no reason to exec anything.
-//! - `ptrace` — debugger-based escape into adjacent processes.
+//! - `ptrace`, `process_vm_readv`, `process_vm_writev` — reaching
+//!   into another process's address space.
 //! - `mount`, `umount2` — host filesystem manipulation.
 //! - `kexec_load`, `kexec_file_load` — kernel replacement.
 //! - `init_module`, `finit_module`, `delete_module` — kernel module
@@ -27,6 +28,21 @@
 //! - `reboot` — should never be reachable from a sandbox.
 //! - `setns`, `unshare` — namespace pivoting.
 //! - `chroot`, `pivot_root` — root-fs manipulation.
+//! - `bpf` — installing eBPF programs into the host kernel.
+//! - `add_key`, `request_key`, `keyctl` — kernel keyring access.
+//! - `perf_event_open` — perf counters are a classic side-channel
+//!   and sampling-based introspection primitive.
+//! - `swapon`, `swapoff` — swap configuration.
+//! - `migrate_pages`, `move_pages` — NUMA page migration tricks.
+//!
+//! The entries from `ptrace` down through `pivot_root` are the
+//! original list; the entries below were added as defence-in-depth
+//! that complements but does NOT close G1 from
+//! `docs/threat-model.md`. G1 is specifically about argument-level
+//! filtering of `ioctl`, `clone`, `openat` and `socket` plus a
+//! landlock ruleset; those still need real-KVM validation and
+//! remain open. `userfaultfd` is deliberately *not* denied — the
+//! snapshot CoW pager uses it legitimately.
 //!
 //! Match action is [`SeccompAction::KillProcess`]: the kernel
 //! delivers `SIGSYS` and reaps the entire **thread group** — i.e.
@@ -52,21 +68,44 @@ use vm_core::{VmError, VmResult};
 /// re-resolves correctly on x86_64 and aarch64.
 fn denied_syscalls() -> &'static [libc::c_long] {
     &[
+        // Process-pivot: the VMM never execs.
         libc::SYS_execve,
         libc::SYS_execveat,
+        // Cross-process memory / debugger pivots.
         libc::SYS_ptrace,
+        libc::SYS_process_vm_readv,
+        libc::SYS_process_vm_writev,
+        // Host filesystem manipulation.
         libc::SYS_mount,
         libc::SYS_umount2,
+        // Kernel replacement.
         libc::SYS_kexec_load,
         libc::SYS_kexec_file_load,
+        // Kernel module manipulation.
         libc::SYS_init_module,
         libc::SYS_finit_module,
         libc::SYS_delete_module,
+        // Reboot / namespace pivoting.
         libc::SYS_reboot,
         libc::SYS_setns,
         libc::SYS_unshare,
+        // Root-fs pivot.
         libc::SYS_chroot,
         libc::SYS_pivot_root,
+        // eBPF program install — host-kernel attack surface.
+        libc::SYS_bpf,
+        // Kernel keyring.
+        libc::SYS_add_key,
+        libc::SYS_request_key,
+        libc::SYS_keyctl,
+        // perf counters / side-channel sampling.
+        libc::SYS_perf_event_open,
+        // Swap configuration.
+        libc::SYS_swapon,
+        libc::SYS_swapoff,
+        // NUMA page migration.
+        libc::SYS_migrate_pages,
+        libc::SYS_move_pages,
     ]
 }
 
@@ -170,6 +209,44 @@ mod tests {
                 "duplicate syscall in deny list: {sysno}"
             );
         }
+    }
+
+    #[test]
+    fn deny_list_covers_defence_in_depth_additions() {
+        // Regression guard for the deny-list expansion that
+        // complements (but does not close) G1 in
+        // docs/threat-model.md. If a later refactor removes one of
+        // these syscalls, the threat-model narrative becomes
+        // incorrect. Re-list the additions explicitly rather than
+        // just asserting length.
+        let list: std::collections::HashSet<libc::c_long> =
+            denied_syscalls().iter().copied().collect();
+        for sysno in [
+            libc::SYS_bpf,
+            libc::SYS_add_key,
+            libc::SYS_request_key,
+            libc::SYS_keyctl,
+            libc::SYS_perf_event_open,
+            libc::SYS_process_vm_readv,
+            libc::SYS_process_vm_writev,
+            libc::SYS_swapon,
+            libc::SYS_swapoff,
+            libc::SYS_migrate_pages,
+            libc::SYS_move_pages,
+        ] {
+            assert!(list.contains(&sysno), "deny-list missing syscall {sysno}");
+        }
+    }
+
+    #[test]
+    fn deny_list_does_not_include_userfaultfd() {
+        // The snapshot CoW pager relies on userfaultfd(2). Denying it
+        // would break restore + fork. Guard against an accidental
+        // addition.
+        assert!(
+            !denied_syscalls().contains(&libc::SYS_userfaultfd),
+            "userfaultfd is required by the snapshot CoW pager and must not be denied"
+        );
     }
 
     #[test]

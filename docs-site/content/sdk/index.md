@@ -19,10 +19,13 @@ unsupported server protocol.
 
 ## Authentication
 
-When the server has `NANOVM_API_TOKENS` set, every `/v1/*` route
-requires a `Bearer` token. The token is sent only to the configured
-base URL. The CLI reads it from `--token` or `$NANOVM_TOKEN`; the Java
-SDK reads it from `apiToken()` or `apiTokenFromEnvironment()`.
+Every `/v1/*` route requires a `Bearer` token. The control plane
+refuses to start without `NANOVM_API_TOKENS` unless the operator sets
+`NANOVM_ALLOW_ANONYMOUS=1` — the latter is intended for local dev
+and the embedded test harness, never a reachable network. The token
+is sent only to the configured base URL. The CLI reads it from
+`--token` or `$NANOVM_TOKEN`; the Java SDK reads it from
+`apiToken()` or `apiTokenFromEnvironment()`.
 
 ## Versioning
 
