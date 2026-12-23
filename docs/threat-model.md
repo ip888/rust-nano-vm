@@ -410,7 +410,7 @@ block; "Low" is hygiene.
   first vCPU re-enters guest mode; document a `post_fork` hook on
   `/v1/sandbox/invoke` so the tenant can rotate heap secrets.
 - **G15 — Auth-off mode grants anonymous callers `Admin`.**
-  _Status: fix in review on [PR #351](https://github.com/ip888/rust-nano-vm/pull/351)._
+  _Status: **RESOLVED** by [PR #351](https://github.com/ip888/rust-nano-vm/pull/351) (merged 2026-12-23)._
   When `NANOVM_API_TOKENS` is empty (common for local dev, and the
   default for a freshly-deployed Helm release that has not yet been
   configured), the `require_token` middleware falls through without
@@ -438,7 +438,7 @@ block; "Low" is hygiene.
   allow-list, client-cert option) in `docs/production-runbook.md`.
 - **G6 — Bearer-token comparison is a `HashMap` lookup, not a
   constant-time compare.**
-  _Status: fix in review on [PR #351](https://github.com/ip888/rust-nano-vm/pull/351)._
+  _Status: **RESOLVED** by [PR #351](https://github.com/ip888/rust-nano-vm/pull/351) (merged 2026-12-23)._
   `HashMap<String, TokenEntry>` is keyed by
   the plaintext token. Standard-library `HashMap` uses SipHash with
   a per-process random key, which is already resistant to
@@ -490,7 +490,7 @@ block; "Low" is hygiene.
   configured HTTP sink (already supported) in parallel closes this
   for the honest-sink-operator case.
 - **G16 — RBAC floor is implicit.**
-  _Status: fix in review on [PR #351](https://github.com/ip888/rust-nano-vm/pull/351)._
+  _Status: **RESOLVED** by [PR #351](https://github.com/ip888/rust-nano-vm/pull/351) (merged 2026-12-23)._
   `require_role` is called on the
   admin and developer surfaces (see §4.1) but not on the rest of
   the `/v1/*` tree, so there is no explicit "Viewer or higher"
@@ -521,5 +521,5 @@ block; "Low" is hygiene.
   listed for Ihor to plan Stage 9B follow-up fixes.
 - 2026-12-23: G6 (constant-time token compare), G15 (fail-closed on
   empty `NANOVM_API_TOKENS`) and G16 (`Developer` floor on the mutating
-  route set) marked as fix-in-review; mitigation shipping on
-  [PR #351](https://github.com/ip888/rust-nano-vm/pull/351).
+  route set) **resolved** by [PR #351](https://github.com/ip888/rust-nano-vm/pull/351)
+  (merged 2026-12-23).
