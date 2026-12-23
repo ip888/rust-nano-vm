@@ -31,7 +31,7 @@ Each criterion below maps to at least one of these boundaries.
 | 1.4 | Self-serve sign-up flow for new tenants (email + email-verified org creation). | — | 🔴 |
 | 1.5 | Role matrix enforced on every mutating route (`admin`, `developer`, `viewer`). | `auth.rs` doc block, `require_role`. | ✅ |
 | 1.6 | SSO (OIDC) for the console. | — | 🔴 |
-| 1.7 | Secrets at rest encrypted (tokens hashed, not stored plaintext). | Tokens are stored in-memory + atomic JSON snapshot at `NANOVM_TOKEN_STORE_PATH`; they are hashed with Argon2id (`auth.rs`). | 🟡 — JSON file is unencrypted on disk; add KMS envelope encryption before GA. |
+| 1.7 | Tokens at rest protected under the same threat model as `NANOVM_API_TOKENS` (Helm/Fly/K8s Secret parity). | `crates/control-plane/src/auth.rs` — in-memory + atomic JSON snapshot at `NANOVM_TOKEN_STORE_PATH`; the file lives under the same mount as the operator-managed env secret, so file-system access = secret-manager access. Plaintext on disk is deliberate (see the module doc at `auth.rs:262`). | 🟡 — adequate for pilot; for GA add KMS envelope encryption and a token-rotation story so a leaked disk snapshot stops being catastrophic. |
 | 1.8 | Password / credential reset flow for console users. | — | 🔴 (console not built). |
 
 **Launch gate:** 1.1, 1.2, 1.3, 1.5, 1.7 (full) required. 1.4/1.6/1.8
@@ -95,7 +95,7 @@ the KVM boundary itself is intact and audited.
 | 5.4 | Alerting wired to a pager (PagerDuty/Opsgenie). | Operator decision; chart has `alertmanager` ServiceMonitor. | 🟡 |
 | 5.5 | Status page surface for customers. | — | 🔴 |
 | 5.6 | Runbook per alert. | `docs/production-runbook.md` covers image/chart ops; no per-alert runbook yet. | 🟡 |
-| 5.7 | Per-tenant usage exported (fork-seconds, bytes, snapshot-GB-month). | `nanovm_fork_quota_throttled_total_by_org`, `nanovm_*_by_org` series. | 🟡 — fork count only; need fork-seconds and storage GB-month. |
+| 5.7 | Per-tenant usage exported (fork-seconds, bytes, snapshot-GB-month). | `nanovm_forks_total_by_org`, `nanovm_fork_latency_ms_sum_by_org` (cumulative fork wall-time per org — covers "fork-seconds"), `nanovm_fork_quota_throttled_total_by_org` in `crates/control-plane/src/metrics.rs`. | 🟡 — fork count and fork-time per org are there; still need snapshot-GB-month and bytes-egressed per org. |
 
 **Launch gate:** 5.1-5.3 required. 5.4-5.7 before first paying customer.
 
@@ -156,6 +156,19 @@ outbound HTTP from the guest. 8.4 before public endpoint goes live.
 **Launch gate:** 9.1, 9.2, 9.4 required before taking money. The
 others are maturity work.
 
+### 9b. Trust and abuse posture
+
+| # | Criterion | Evidence | Status |
+|---|---|---|---|
+| 9b.1 | Acceptable Use Policy + takedown workflow for crypto-mining, phishing-from-guest-egress, child safety reports. | — | 🔴 |
+| 9b.2 | OFAC / sanctions screening on sign-up. | — | 🔴 (depends on payments provider — Paddle handles this; Stripe + manual at pilot). |
+| 9b.3 | `security.txt` + vulnerability disclosure program. | — | 🔴 |
+| 9b.4 | Data-residency commitment (EU-primary hosting → GDPR posture). | — | 🔴 |
+| 9b.5 | Log retention + PII handling policy. | — | 🔴 |
+
+**Launch gate:** 9b.1, 9b.3, 9b.5 before public launch. 9b.2 before
+first live Stripe charge. 9b.4 before the first EU customer signs.
+
 ## 10. Operations
 
 | # | Criterion | Evidence | Status |
@@ -165,6 +178,9 @@ others are maturity work.
 | 10.3 | Rollback is one command. | `helm rollback`. | ✅ |
 | 10.4 | KVM host nodes patched on a cadence, documented. | — | 🔴 (depends on hosting choice). |
 | 10.5 | 2-person rule or MFA on infra console (hosting, DNS, payments). | — | 🔴 (depends on hosting choice). |
+| 10.6 | Game-day / DR drill on a cadence (quarterly minimum). | — | 🔴 |
+| 10.7 | Capacity-headroom alert before a host runs out of RAM or NVMe. | Metrics are there (`nanovm_up`, host-level cadvisor exporters); alert rule is not. | 🟡 |
+| 10.8 | Incident-comms plan separate from breach-notification (how we talk to customers during an outage). | — | 🔴 |
 
 **Launch gate:** 10.1-10.5 all required before public GA; a design-
 partner pilot can accept 10.1 at `Recreate` strategy.

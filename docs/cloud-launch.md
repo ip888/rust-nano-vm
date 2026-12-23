@@ -170,8 +170,14 @@ No public sign-up. Billing can run in "measure but don't invoice"
 mode. Goal: prove the data plane under real workloads.
 
 **Required gates** (from production-readiness.md): 1.1–1.3, 1.5,
-1.7, 2.1–2.4, 2.7–2.9, 3.1–3.6, 4.1–4.4, 5.1–5.3, 6.1, 6.5–6.7,
-8.1–8.2, 10.1–10.3.
+1.7, 2.1, 2.2, 2.4, 2.7–2.9, 3.1–3.6, 4.1–4.4, 5.1–5.3, 6.1,
+6.5–6.7, 8.1–8.2, 10.1–10.3.
+
+**Must close before Phase 0 ships:** 2.3 (seccomp default-on) is a
+launch-gate per §2 of production-readiness.md; it moves out of
+"required for Phase 0" only once the security thread closes it.
+The remaining §2 open items (2.5, 2.6) are defence-in-depth and
+can land during Phase 0.
 
 **Explicitly deferred:** self-serve sign-up, SSO, status page, DPA,
 tax.
