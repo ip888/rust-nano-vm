@@ -1,12 +1,17 @@
 # Assessment automation: human-only external actions
 
-The repository supplies the website intake and a provider-neutral receiver
-pattern. It does not create external accounts, grant OAuth access, accept
-terms, or incur charges on the user's behalf.
+The repository supplies an email-first website intake and an optional
+provider-neutral webhook receiver pattern. The email path needs no Make,
+Notion, Cal.com, CRM, or other external automation account. The repository
+does not create external accounts, grant OAuth access, accept terms, or incur
+charges on the user's behalf.
 
-After merge, an account owner must decide and complete each applicable item:
+Email-first intake requires only that an owner monitor
+`support@nanovm.app`, respond to sent requests, and apply the organization's
+normal retention and data-correction process. The following items apply only
+if the owner intentionally enables optional webhook/automation delivery:
 
-- [ ] Create or select the n8n/Make/Zapier/custom receiver account.
+- [ ] Create or select an automation or custom receiver account.
 - [ ] Review the provider's terms, data-processing agreement, retention,
   residency, subprocessor, and abuse policies.
 - [ ] Create the inbound webhook and configure its access control. Rotate the
@@ -22,7 +27,7 @@ After merge, an account owner must decide and complete each applicable item:
 - [ ] Select the public booking/calendar provider. Review its terms and
   privacy controls, authorize the calendar account, and set availability.
 - [ ] Set `ASSESSMENT_BOOKING_URL` to the resulting public booking URL.
-- [ ] Set `ASSESSMENT_WEBHOOK_URL`, optional
+- [ ] Optionally set `ASSESSMENT_WEBHOOK_URL`,
   `ASSESSMENT_WEBHOOK_TOKEN`, and optional
   `ASSESSMENT_WEBHOOK_TIMEOUT_MS` in Fly secrets/config.
 - [ ] Confirm the acknowledgement and booking links do not expose private
@@ -51,4 +56,6 @@ curl -i https://nanovm.app/api/assessment \
 ```
 
 Use a purpose-built test receiver first; do not paste real secrets or
-production application data into the form.
+production application data into the form. This command verifies optional
+webhook mode; without a configured webhook, test the public form and confirm
+that its generated email reaches `support@nanovm.app` after the user sends it.
