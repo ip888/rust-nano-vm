@@ -574,6 +574,8 @@ fn dispatch_oneshot(body: proto::RequestBody) -> Result<ResponseBody, RpcError> 
     use proto::RequestBody;
     match body {
         RequestBody::Ping => Ok(ResponseBody::Pong),
+        RequestBody::ReseedEntropy { seed } => handle_reseed_entropy(seed),
+        RequestBody::NotifyFork { fork_id } => handle_notify_fork(fork_id),
         RequestBody::Exec {
             program,
             args,
@@ -678,6 +680,115 @@ fn handle_read_file(path: String) -> Result<ResponseBody, RpcError> {
         message: format!("read {path}: {e}"),
     })?;
     Ok(ResponseBody::FileContent { content })
+}
+
+/// Path the agent writes entropy bytes to. Overridable for tests via
+/// `NANOVM_AGENT_URANDOM_PATH`. Writes to `/dev/urandom` mix into the
+/// kernel pool without crediting entropy, per `random(4)` — the same
+/// mechanism the Linux VMGenID driver uses on resume.
+fn urandom_path() -> String {
+    std::env::var("NANOVM_AGENT_URANDOM_PATH").unwrap_or_else(|_| "/dev/urandom".to_string())
+}
+
+/// Path the agent writes the per-fork identifier to. Overridable for
+/// tests via `NANOVM_AGENT_FORK_ID_PATH`.
+fn fork_id_path() -> String {
+    std::env::var("NANOVM_AGENT_FORK_ID_PATH").unwrap_or_else(|_| "/run/nanovm/fork_id".to_string())
+}
+
+fn handle_reseed_entropy(seed: Vec<u8>) -> Result<ResponseBody, RpcError> {
+    reseed_entropy_at(&urandom_path(), seed)
+}
+
+fn reseed_entropy_at(path: &str, seed: Vec<u8>) -> Result<ResponseBody, RpcError> {
+    use std::io::Write as _;
+    if seed.is_empty() {
+        return Err(RpcError {
+            code: ErrorCode::BadRequest,
+            message: "reseed_entropy: seed must be non-empty".into(),
+        });
+    }
+    // Cap: the kernel accepts large writes, but a multi-megabyte seed
+    // would be a protocol smell. 4 KiB covers every real use (VMGenID
+    // ships 16 bytes; Firecracker's entropy device feeds 32-64 at a
+    // time).
+    const MAX_SEED_BYTES: usize = 4096;
+    if seed.len() > MAX_SEED_BYTES {
+        return Err(RpcError {
+            code: ErrorCode::BadRequest,
+            message: format!(
+                "reseed_entropy: seed length {} exceeds max {}",
+                seed.len(),
+                MAX_SEED_BYTES
+            ),
+        });
+    }
+    let bytes = seed.len() as u64;
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .open(path)
+        .map_err(|e| RpcError {
+            code: ErrorCode::Io,
+            message: format!("reseed_entropy: open {path}: {e}"),
+        })?;
+    file.write_all(&seed).map_err(|e| RpcError {
+        code: ErrorCode::Io,
+        message: format!("reseed_entropy: write {path}: {e}"),
+    })?;
+    // Best-effort fsync — not required for the pool mix to take
+    // effect, but it flushes the file-backed test path.
+    let _ = file.sync_all();
+    Ok(ResponseBody::EntropyMixed { bytes })
+}
+
+fn handle_notify_fork(fork_id: String) -> Result<ResponseBody, RpcError> {
+    notify_fork_at(&fork_id_path(), fork_id)
+}
+
+fn notify_fork_at(path: &str, fork_id: String) -> Result<ResponseBody, RpcError> {
+    // Sanity-bound the identifier: reject a payload that is obviously
+    // not a fork id to keep /run/nanovm small. UUID-length strings are
+    // the expected shape, but applications may use their own tokens;
+    // allow up to 256 bytes.
+    const MAX_FORK_ID_BYTES: usize = 256;
+    if fork_id.is_empty() {
+        return Err(RpcError {
+            code: ErrorCode::BadRequest,
+            message: "notify_fork: fork_id must be non-empty".into(),
+        });
+    }
+    if fork_id.len() > MAX_FORK_ID_BYTES {
+        return Err(RpcError {
+            code: ErrorCode::BadRequest,
+            message: format!(
+                "notify_fork: fork_id length {} exceeds max {}",
+                fork_id.len(),
+                MAX_FORK_ID_BYTES
+            ),
+        });
+    }
+    // Atomic replace: write to a sibling temp file, then rename.
+    // `rename(2)` on the same filesystem is atomic — watchers get the
+    // old-or-new content, never a torn half-write.
+    if let Some(parent) = std::path::Path::new(path).parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent).map_err(|e| RpcError {
+                code: ErrorCode::Io,
+                message: format!("notify_fork: create {}: {e}", parent.display()),
+            })?;
+        }
+    }
+    let tmp = format!("{path}.new");
+    std::fs::write(&tmp, fork_id.as_bytes()).map_err(|e| RpcError {
+        code: ErrorCode::Io,
+        message: format!("notify_fork: write {tmp}: {e}"),
+    })?;
+    std::fs::rename(&tmp, path).map_err(|e| RpcError {
+        code: ErrorCode::Io,
+        message: format!("notify_fork: rename {tmp} -> {path}: {e}"),
+    })?;
+    kmsg_log(&format!("nanovm-agent: fork_id={fork_id}\n"));
+    Ok(ResponseBody::ForkNotified)
 }
 
 fn handle_stat(path: String) -> Result<ResponseBody, RpcError> {
@@ -856,6 +967,91 @@ mod tests {
         }
 
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn reseed_entropy_writes_bytes_to_target() {
+        let path = format!(
+            "/tmp/nanovm-agent-urandom-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos(),
+        );
+        std::fs::write(&path, b"").unwrap();
+        let seed = (0u8..32).collect::<Vec<_>>();
+        let result = reseed_entropy_at(&path, seed.clone()).unwrap();
+        match result {
+            ResponseBody::EntropyMixed { bytes } => assert_eq!(bytes, 32),
+            other => panic!("expected EntropyMixed, got {other:?}"),
+        }
+        // The real /dev/urandom swallows writes without storing them,
+        // but our test target is a plain file — verify the write
+        // happened.
+        let got = std::fs::read(&path).unwrap();
+        assert_eq!(got, seed);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn reseed_entropy_rejects_empty_seed() {
+        let path = format!("/tmp/nanovm-agent-urandom-empty-{}", std::process::id());
+        std::fs::write(&path, b"").unwrap();
+        let err = reseed_entropy_at(&path, vec![]).unwrap_err();
+        assert_eq!(err.code, ErrorCode::BadRequest);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn reseed_entropy_rejects_oversize_seed() {
+        let path = format!("/tmp/nanovm-agent-urandom-big-{}", std::process::id());
+        std::fs::write(&path, b"").unwrap();
+        let err = reseed_entropy_at(&path, vec![0u8; 8192]).unwrap_err();
+        assert_eq!(err.code, ErrorCode::BadRequest);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn reseed_entropy_reports_io_error_for_missing_target() {
+        let err = reseed_entropy_at("/no/such/urandom/target", vec![1, 2, 3]).unwrap_err();
+        assert_eq!(err.code, ErrorCode::Io);
+    }
+
+    #[test]
+    fn notify_fork_writes_id_atomically_and_creates_parent() {
+        let dir = format!(
+            "/tmp/nanovm-agent-fork-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos(),
+        );
+        let path = format!("{dir}/fork_id");
+        let id = "11111111-2222-3333-4444-555555555555".to_string();
+        let result = notify_fork_at(&path, id.clone()).unwrap();
+        assert!(matches!(result, ResponseBody::ForkNotified));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), id);
+        // Second write should atomically replace.
+        let id2 = "66666666-7777-8888-9999-000000000000".to_string();
+        notify_fork_at(&path, id2.clone()).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), id2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn notify_fork_rejects_empty_id() {
+        let path = format!("/tmp/nanovm-agent-fork-empty-{}", std::process::id());
+        let err = notify_fork_at(&path, String::new()).unwrap_err();
+        assert_eq!(err.code, ErrorCode::BadRequest);
+    }
+
+    #[test]
+    fn notify_fork_rejects_oversize_id() {
+        let path = format!("/tmp/nanovm-agent-fork-big-{}", std::process::id());
+        let err = notify_fork_at(&path, "x".repeat(257)).unwrap_err();
+        assert_eq!(err.code, ErrorCode::BadRequest);
     }
 
     #[test]

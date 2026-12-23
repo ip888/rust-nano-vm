@@ -638,6 +638,69 @@ fn rpc_response_body(resp: proto::Response) -> VmResult<proto::ResponseBody> {
     }
 }
 
+/// Mix fresh host entropy into the guest's kernel RNG pool and
+/// announce a new per-fork identifier to the guest-agent. Call this
+/// once per restored snapshot, before the vCPU runs guest code, so
+/// that the very first userspace read of `/dev/{u,}random` sees the
+/// mixed-in bytes and applications watching `/run/nanovm/fork_id`
+/// observe the new id before they start.
+///
+/// Returns `Ok(())` when both RPCs land. When the guest-agent has not
+/// connected over vsock within the RPC's own timeout (15s), the
+/// underlying `rpc_oneshot` surfaces a `VmError::Backend` — the
+/// caller decides whether to treat that as fatal for the restore.
+/// See `docs/fork-entropy-design.md` for the full G4 design.
+#[cfg(feature = "kvm")]
+fn post_fork_reseed(backend: &VsockBackend, fork_id: &str) -> VmResult<u64> {
+    use std::time::Duration;
+
+    let mut seed = [0u8; 32];
+    read_host_entropy(&mut seed)?;
+
+    let body = rpc_oneshot(
+        backend,
+        proto::RequestBody::ReseedEntropy {
+            seed: seed.to_vec(),
+        },
+        Duration::from_secs(5),
+    )?;
+    let bytes = match body {
+        proto::ResponseBody::EntropyMixed { bytes } => bytes,
+        other => {
+            return Err(VmError::Backend(format!(
+                "vm-kvm: unexpected reseed_entropy response: {other:?}"
+            )))
+        }
+    };
+
+    let body = rpc_oneshot(
+        backend,
+        proto::RequestBody::NotifyFork {
+            fork_id: fork_id.to_string(),
+        },
+        Duration::from_secs(5),
+    )?;
+    match body {
+        proto::ResponseBody::ForkNotified => Ok(bytes),
+        other => Err(VmError::Backend(format!(
+            "vm-kvm: unexpected notify_fork response: {other:?}"
+        ))),
+    }
+}
+
+/// Read N bytes from host `/dev/urandom`. Uses the file interface
+/// rather than `getrandom(2)` to avoid pulling in a new dependency —
+/// `/dev/urandom` has been non-blocking since Linux 1.3.30 and is
+/// always available in our KVM-host build.
+#[cfg(feature = "kvm")]
+fn read_host_entropy(buf: &mut [u8]) -> VmResult<()> {
+    use std::io::Read as _;
+    let mut file = std::fs::File::open("/dev/urandom")
+        .map_err(|e| VmError::Backend(format!("vm-kvm: open /dev/urandom: {e}")))?;
+    file.read_exact(buf)
+        .map_err(|e| VmError::Backend(format!("vm-kvm: read /dev/urandom: {e}")))
+}
+
 /// Streaming exec over vsock: drives a guest `ExecStart` and yields
 /// [`vm_core::ExecFrame`]s as the agent's response frames arrive.
 ///
@@ -2120,6 +2183,20 @@ impl Hypervisor for KvmHypervisor {
         }
         let (runtime, vcpu) = self.restore_runtime(&manifest, &dir, &config, network)?;
         let id = VmId::next();
+        // G4 post-fork entropy and fork-id announcement. Today the
+        // snapshot path refuses VMs with a vsock device, so
+        // `runtime.vsock` is always None on this branch and the
+        // reseed is a no-op; the hook is in place for when
+        // snapshot-with-vsock lands. Errors from the RPC are
+        // non-fatal — a restored fork with stale entropy is still
+        // functional, and the guest kernel continues to mix in
+        // interrupt entropy on its own.
+        if let Some(backend) = runtime.vsock.clone() {
+            let fork_id = format!("nanovm-fork-{}", id.0);
+            if let Err(e) = post_fork_reseed(&backend, &fork_id) {
+                eprintln!("vm-kvm: post-fork reseed failed (non-fatal): {e}");
+            }
+        }
         let thread = self.spawn_vcpu_thread(id, vcpu, &runtime);
         let endpoints = Self::runtime_endpoints(&runtime);
         let mut inner = self.lock_inner()?;
