@@ -60,6 +60,10 @@ sha2 = { version = "0.11", optional = true }
 # the tree via reqwest/rustls; declaring 0.2 explicitly keeps the API
 # stable across upstream churn (0.3+ renamed the entry point).
 getrandom = { version = "0.4", optional = true }
+# Constant-time byte comparison for bearer tokens. Already in the
+# dep tree via cryptography crates; declaring it directly keeps the
+# auth module's use explicit.
+subtle = "2"
 
 [features]
 default = []

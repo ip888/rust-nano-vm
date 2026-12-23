@@ -29,6 +29,11 @@ when `caller >= min`.
 | `GET /v1/billing/portal`          | `Admin`       | `403 { error.code = "role_required" }` |
 | `DELETE /v1/vms/:id`              | `Developer`   | `403 { error.code = "role_required" }` |
 | `DELETE /v1/snapshots/:id`        | `Developer`   | `403 { error.code = "role_required" }` |
+| `POST /v1/vms`                    | `Developer`   | `403 { error.code = "role_required" }` |
+| `POST /v1/vms/:id/snapshot`       | `Developer`   | `403 { error.code = "role_required" }` |
+| `POST /v1/snapshots/:id/restore`  | `Developer`   | `403 { error.code = "role_required" }` |
+| `POST /v1/snapshots/:id/fork`     | `Developer`   | `403 { error.code = "role_required" }` |
+| `POST /v1/sandbox/invoke`         | `Developer`   | `403 { error.code = "role_required" }` |
 | every other authenticated route   | `Viewer`      | (any authenticated caller passes)    |
 
 The `role_required` error code is machine-readable — SDKs and dashboards
@@ -78,7 +83,13 @@ privilege-escalate.
   `Admin` too. A follow-up will accept an optional `role` body field so
   a dashboard-minted "read-only CI token" can be scoped down.
 - Auth-disabled dev mode (empty `NANOVM_API_TOKENS`) injects `Admin`
-  so every handler stays reachable for local `cargo run`.
+  so every handler stays reachable for local `cargo run`. The
+  `nanovm-control-plane` binary refuses to start in auth-disabled
+  mode unless `NANOVM_ALLOW_ANONYMOUS=1` is also set (threat-model
+  G15); see `docs/threat-model.md`. Library-level users of the
+  `router()` + `ApiTokens::default()` combination (unit tests, the
+  Java SDK's embedded mock, Testcontainers harnesses that wire the
+  router directly) are unaffected.
 
 ## What role enforcement does NOT do
 
