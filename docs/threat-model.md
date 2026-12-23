@@ -541,10 +541,19 @@ block; "Low" is hygiene.
   `NANOVM_API_TOKENS` (preprovisioned) or point every replica at
   the same backing store.
 - **G8 — No AppArmor / SELinux profile is shipped.** Defence-in-depth
-  on top of seccomp + cgroups. Mitigation plan: ship an AppArmor
-  profile template under `deploy/apparmor/` that matches the seccomp
-  deny-list and denies filesystem writes outside
-  `/var/lib/nanovm/{snapshots,runtime}/`.
+  on top of seccomp + cgroups.
+  **Status (2026-12-23):** AppArmor templates shipped under
+  [`deploy/apparmor/`](../deploy/apparmor/): one profile for the
+  control plane and a `change_profile`-reached sub-profile for the
+  per-VM worker. Both deny `mount`, `umount`, `pivot_root`, `ptrace`,
+  and every filesystem write outside
+  `/var/lib/nanovm/{snapshots,fleet-snapshots,runtime,audit}/`,
+  `/var/run/nanovm/`, and `/tmp/`. The profiles are not auto-applied
+  — on bare metal the operator loads them with `apparmor_parser`;
+  on Kubernetes they are referenced via the beta annotation or
+  (1.30+) `securityContext.appArmorProfile.type=Localhost`. SELinux
+  equivalent is still a gap; tracked in
+  [`deploy/apparmor/README.md`](../deploy/apparmor/README.md).
 - **G9 — No SBOM in release artefacts yet; no cosign-signed images.**
   Tracked by the Stage 9B sibling PR ("Add signed releases with
   SBOMs"); listed here for cross-reference.
