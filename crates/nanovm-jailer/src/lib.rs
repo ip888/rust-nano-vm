@@ -78,10 +78,18 @@ pub struct JailerConfig {
     /// each `nanovm-vmm-child` under a per-VM UID keeps a VMM
     /// compromise from reading sibling VMMs' snapshot files and
     /// sockets.
+    ///
+    /// Caveat: `setgroups(2)` is NOT called. Supplementary groups
+    /// the jailer inherited from the operator service user are
+    /// retained by the worker. Launch the jailer with a cleared
+    /// supplementary-group set (systemd `SupplementaryGroups=`
+    /// left unset, or `setpriv --clear-groups` in front) when you
+    /// rely on per-VM UID isolation.
     pub run_as_uid: Option<u32>,
     /// Numeric GID to drop to before `execve()`. `None` keeps the
-    /// jailer's own GID. Applied before `run_as_uid` so the
-    /// `setgid()` still has the permission to succeed.
+    /// jailer's own GID. Rust's stdlib always applies `setgid`
+    /// before `setuid`, regardless of the order these fields are
+    /// populated.
     pub run_as_gid: Option<u32>,
 }
 
@@ -357,12 +365,21 @@ fn exec_into_worker(cfg: &JailerConfig) -> Result<Infallible, JailerError> {
     use std::process::Command;
     let mut cmd = Command::new(&cfg.vmm_child_binary);
     cmd.arg("--socket").arg(&cfg.socket);
-    // Drop to the per-VM GID first, then UID. `CommandExt::gid` /
-    // `uid` are safe Rust and translate to `setgid` / `setuid` in
-    // the current process just before `execve`. Order matters: once
-    // UID is dropped the process no longer has the privilege to
-    // `setgid` to a different group, so we set GID while we still
-    // have CAP_SETGID. See G2 in `docs/threat-model.md`.
+    // `CommandExt::gid` / `uid` are safe Rust and translate to
+    // `setgid` / `setuid` just before `execve`. The order in which
+    // we call the two builders doesn't matter — Rust's stdlib
+    // always applies `setgid` before `setuid` — but we spell GID
+    // first for readability so the "GID before UID" invariant is
+    // obvious at the call site. See G2 in `docs/threat-model.md`.
+    //
+    // NOTE: `CommandExt::uid`/`gid` do NOT call `setgroups(2)`. If
+    // the jailer inherits supplementary groups from the operator
+    // service user, the dropped-to-per-VM-UID worker keeps them,
+    // which partially defeats the per-VM isolation. Launch the
+    // jailer with an empty supplementary-group set (systemd
+    // `SupplementaryGroups=` left unset, or `setpriv --clear-groups`
+    // in front) until a `pre_exec` hook lands that calls
+    // `setgroups(0, NULL)` for us.
     if let Some(gid) = cfg.run_as_gid {
         cmd.gid(gid);
     }

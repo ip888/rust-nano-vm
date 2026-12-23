@@ -36,10 +36,13 @@
 //! - `migrate_pages`, `move_pages` — NUMA page migration tricks.
 //!
 //! The entries from `ptrace` down through `pivot_root` are the
-//! original list from the first pass of this filter; the rest were
-//! added as part of G1 (threat-model) once we verified a healthy
-//! VMM never issues them. `userfaultfd` is deliberately *not*
-//! denied — the snapshot CoW pager uses it legitimately.
+//! original list; the entries below were added as defence-in-depth
+//! that complements but does NOT close G1 from
+//! `docs/threat-model.md`. G1 is specifically about argument-level
+//! filtering of `ioctl`, `clone`, `openat` and `socket` plus a
+//! landlock ruleset; those still need real-KVM validation and
+//! remain open. `userfaultfd` is deliberately *not* denied — the
+//! snapshot CoW pager uses it legitimately.
 //!
 //! Match action is [`SeccompAction::KillProcess`]: the kernel
 //! delivers `SIGSYS` and reaps the entire **thread group** — i.e.
@@ -209,10 +212,11 @@ mod tests {
     }
 
     #[test]
-    fn deny_list_covers_new_g1_additions() {
-        // Regression guard for the G1 expansion: if a later refactor
-        // removes one of these syscalls from the deny-list, the
-        // threat-model narrative in docs/threat-model.md becomes
+    fn deny_list_covers_defence_in_depth_additions() {
+        // Regression guard for the deny-list expansion that
+        // complements (but does not close) G1 in
+        // docs/threat-model.md. If a later refactor removes one of
+        // these syscalls, the threat-model narrative becomes
         // incorrect. Re-list the additions explicitly rather than
         // just asserting length.
         let list: std::collections::HashSet<libc::c_long> =

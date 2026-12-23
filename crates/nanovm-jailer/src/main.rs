@@ -62,12 +62,15 @@ struct Args {
 
     /// Drop to this UID before `execve()`. Omit to keep the
     /// jailer's own UID. Pair with a distinct UID per VM to close
-    /// G2 from the threat model.
+    /// G2 from the threat model. NOTE: supplementary groups are
+    /// NOT cleared — launch the jailer under `setpriv
+    /// --clear-groups` (or systemd `SupplementaryGroups=` left
+    /// unset) when relying on per-VM UID isolation.
     #[arg(long)]
     run_as_uid: Option<u32>,
 
     /// Drop to this GID before `execve()`. Omit to keep the
-    /// jailer's own GID. Applied before `--run-as-uid`.
+    /// jailer's own GID.
     #[arg(long)]
     run_as_gid: Option<u32>,
 }
