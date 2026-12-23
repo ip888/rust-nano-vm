@@ -66,6 +66,17 @@ impl OperatorMetrics {
         }
     }
 
+    /// Drop a deployment from the observed gauge set. Called from the
+    /// reconciler on the deletion-timestamp branch so the gauge
+    /// tracks reality — otherwise deployments that have been deleted
+    /// (and names that have been recreated) accumulate forever and
+    /// the per-tenant alert path over-reports membership.
+    pub fn forget_deployment(&self, namespace: &str, name: &str) {
+        if let Ok(mut set) = self.deployments_observed.lock() {
+            set.remove(&(namespace.to_owned(), name.to_owned()));
+        }
+    }
+
     /// Render the Prometheus text exposition.
     pub fn render_text(&self) -> String {
         let mut out = String::with_capacity(256);
@@ -171,6 +182,20 @@ mod tests {
         assert!(a_pos < b_pos, "deployments must be alphabetical");
         // Idempotent — only one line per deployment.
         assert_eq!(text.matches("namespace=\"tenant-a\"").count(), 1);
+    }
+
+    #[test]
+    fn forget_deployment_removes_from_observed_set() {
+        let m = OperatorMetrics::new();
+        m.record_deployment_observed("tenant-a", "api");
+        m.record_deployment_observed("tenant-b", "api");
+        m.forget_deployment("tenant-a", "api");
+        let text = m.render_text();
+        assert!(!text.contains("namespace=\"tenant-a\""));
+        assert!(text.contains("namespace=\"tenant-b\""));
+        // Idempotent — forgetting an absent deployment is a no-op.
+        m.forget_deployment("tenant-a", "api");
+        m.forget_deployment("never-recorded", "x");
     }
 
     #[test]

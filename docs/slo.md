@@ -245,12 +245,12 @@ is enforced by the reviewer, not by CI.
   bounded-cardinality labels; the per-org rollups already exist
   (`nanovm_forks_total_by_org`) and can carry the SLI once a
   per-org recording rule lands.
-- **Operator-side SLO metric.** `docs/STAGES.md` names an operator
-  export that lets external observability alert on SLO budget burn
-  per `NanoVMDeployment`. The control plane's `/metrics` already
-  carries the raw signals; the operator layer adds a `/metrics`
-  endpoint with per-deployment labels that cross-reference them so
-  alerts can be scoped to a tenant without scraping two endpoints.
+- **Richer operator-side SLO metrics.** The operator already exposes
+  `/metrics` with per-`NanoVMDeployment` labels so alerts can be
+  scoped to a tenant without scraping two endpoints. A follow-up can
+  add derived per-deployment SLI recording rules (e.g. budget
+  remaining joined by `{deployment=…}`) so a tenant-scoped dashboard
+  needs no join-by-label math.
 
 Each of these is a scoped follow-up and does not alter the semantics
 of the SLOs committed above — it only tightens the measurement.

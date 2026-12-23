@@ -4,8 +4,10 @@ use nanovm_operator::metrics::OperatorMetrics;
 use nanovm_operator::render::RenderOptions;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
+use tokio::time::timeout;
 
 #[derive(Parser)]
 #[command(
@@ -41,6 +43,22 @@ enum Cmd {
     },
 }
 
+/// Per-connection I/O budget. A legitimate Prometheus scrape or
+/// `/healthz` probe completes well under a second on a local link;
+/// anything slower is almost certainly a stuck client or a
+/// slow-loris probe. Dropping the socket at the deadline bounds the
+/// cost of such connections.
+const HTTP_IO_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Classification of the three routes this server answers. Picking
+/// it up front rather than re-matching on the path later keeps the
+/// content-type and route decision in one place.
+enum Route {
+    Metrics,
+    Health,
+    NotFound,
+}
+
 /// Tiny hand-rolled HTTP server for `/healthz` and `/metrics`.
 ///
 /// Scope-limited to GETs on those two paths; anything else gets a 404.
@@ -55,39 +73,65 @@ async fn serve_http(addr: String, metrics: Arc<OperatorMetrics>) -> anyhow::Resu
         let (mut sock, _) = listener.accept().await?;
         let metrics = metrics.clone();
         tokio::spawn(async move {
-            // Read enough of the request line to classify the path.
-            // The buffer is small on purpose: a legitimate scrape or
-            // health check fits in well under 1 KiB, and we only need
-            // the method + path + first blank line to answer.
+            // Read until end-of-headers (`\r\n\r\n`) or the buffer
+            // fills, whichever comes first — a legitimate scrape or
+            // probe fits in a couple of hundred bytes but TCP does
+            // not guarantee the request arrives in a single segment.
+            // The whole exchange is bounded by `HTTP_IO_TIMEOUT` so
+            // a slow or stuck client cannot hold the task open.
             let mut buf = [0u8; 1024];
-            let n = match sock.read(&mut buf).await {
-                Ok(n) if n > 0 => n,
-                _ => return,
+            let mut filled = 0usize;
+            let read_headers = async {
+                while filled < buf.len() {
+                    match sock.read(&mut buf[filled..]).await {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            filled += n;
+                            if buf[..filled].windows(4).any(|w| w == b"\r\n\r\n") {
+                                break;
+                            }
+                        }
+                        Err(_) => return false,
+                    }
+                }
+                true
             };
-            let req = String::from_utf8_lossy(&buf[..n]);
+            if !matches!(timeout(HTTP_IO_TIMEOUT, read_headers).await, Ok(true)) {
+                return;
+            }
+            let req = String::from_utf8_lossy(&buf[..filled]);
             let path = req.split_whitespace().nth(1).unwrap_or("/");
-            let body = match path {
-                p if p == "/metrics" || p.starts_with("/metrics?") => metrics.render_text(),
-                p if p == "/healthz" || p.starts_with("/healthz?") || p == "/" => "ok\n".to_owned(),
-                _ => {
-                    let _ = sock
-                        .write_all(b"HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n")
-                        .await;
+            let route = match path {
+                p if p == "/metrics" || p.starts_with("/metrics?") => Route::Metrics,
+                p if p == "/healthz" || p.starts_with("/healthz?") || p == "/" => Route::Health,
+                _ => Route::NotFound,
+            };
+            let (body, content_type) = match route {
+                Route::Metrics => (metrics.render_text(), "text/plain; version=0.0.4"),
+                Route::Health => ("ok\n".to_owned(), "text/plain"),
+                Route::NotFound => {
+                    let _ = timeout(
+                        HTTP_IO_TIMEOUT,
+                        sock.write_all(
+                            b"HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+                        ),
+                    )
+                    .await;
                     return;
                 }
-            };
-            let content_type = if path.starts_with("/metrics") {
-                "text/plain; version=0.0.4"
-            } else {
-                "text/plain"
             };
             let header = format!(
                 "HTTP/1.1 200 OK\r\ncontent-type: {}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
                 content_type,
                 body.len()
             );
-            let _ = sock.write_all(header.as_bytes()).await;
-            let _ = sock.write_all(body.as_bytes()).await;
+            if timeout(HTTP_IO_TIMEOUT, sock.write_all(header.as_bytes()))
+                .await
+                .is_err()
+            {
+                return;
+            }
+            let _ = timeout(HTTP_IO_TIMEOUT, sock.write_all(body.as_bytes())).await;
         });
     }
 }
