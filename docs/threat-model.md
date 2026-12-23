@@ -1,0 +1,504 @@
+# nanovm threat model
+
+_Status: initial draft, 2026-12-23. Covers `rust-nano-vm` as of commit
+`cab9c06` (post-Stage 8 Kubernetes operator, pre-Stage 9 security
+hardening)._
+
+This document is written for enterprise security reviewers evaluating
+nanovm as a sub-second Java cold-start / fork-many microVM runtime on
+Linux + KVM. It describes the trust boundaries, the attackers we
+defend against, the mitigations that are actually in the tree today
+(with file and line pointers), and — openly — the gaps a reviewer will
+want on their risk register. We do not claim mitigations the code
+doesn't implement.
+
+Scope: the host-side VMM (`vm-kvm`), the per-VM jailer
+(`nanovm-jailer`), the control plane (`control-plane`), the Kubernetes
+operator (`nanovm-operator`), the in-guest agent (`guest-agent`), the
+host⇄worker IPC (`vmm-ipc`), and the snapshot/restore/fork subsystem
+(`snapshot`, `vm-kvm::cow_guest_memory`). Out of scope: the marketing
+site (`web/`), the benchmark harness (`api-bench`), and anything
+preserved on the `pre-java-pivot` branch.
+
+## 1. Assets
+
+| # | Asset | Why it matters |
+|---|---|---|
+| A1 | Host kernel + `/dev/kvm` | Shared by every tenant VM. Compromise is total. |
+| A2 | VMM process memory | Holds guest RAM mappings, vCPU state, KVM fds, snapshot FDs. |
+| A3 | Snapshot backing files | Memory and device state for every booted image. Secrets inside guest RAM live here too. |
+| A4 | Control-plane bearer tokens | Grant API access, including `fork` of any snapshot the org owns. |
+| A5 | Stripe + Resend secrets | Operator-held in env; billing path only. |
+| A6 | Per-tenant guest RAM | Customer data, JIT code, app secrets. |
+| A7 | Audit log | Tamper-evident (append-only) record of mutating calls. |
+| A8 | Kubernetes RBAC and CRD state | Operator-managed; a compromised operator SA can create privileged pods. |
+
+## 2. Trust boundaries
+
+```
++---------------------+     bearer token     +----------------------+
+|  external client    | -------------------> |  control-plane HTTP  |   (B1)
++---------------------+                      +----------+-----------+
+                                                        |
+                                            vmm-ipc (UDS, JSON frames)  (B2)
+                                                        |
+                                             +----------v-----------+
+                                             | nanovm-vmm-child     |
+                                             | (one process per VM) |
+                                             +-----+-----+----------+
+                                                   |     |
+                                       KVM_RUN ioctl    virtio-{net,vsock,fs} (B3, B4)
+                                                   |     |
+                                             +-----v-----v----------+
+                                             |      guest kernel    |
+                                             |     guest userland   |   (B5)
+                                             +----------------------+
+
++--------------------+   kube-apiserver TLS   +-----------------------+
+|  Kubernetes users  | ---------------------> | nanovm-operator (SA)  |  (B6)
++--------------------+                        +-----------------------+
+```
+
+- **B1 — Client ⇄ control plane.** Any HTTP client with a valid bearer
+  token. Multi-tenant deployments give each org its own token set via
+  `NANOVM_API_TOKENS` or `POST /v1/keys`.
+  (`crates/control-plane/src/auth.rs`.)
+- **B2 — Control plane ⇄ VMM worker.** Unix-domain socket, JSON frames
+  over 4-byte length prefix, no auth on the socket itself. Trust is
+  conferred by filesystem permissions and the fact that both ends
+  belong to the operator's service user.
+  (`crates/vmm-ipc/src/lib.rs`.)
+- **B3 — VMM ⇄ guest (KVM boundary).** Kernel enforces vCPU/MMU
+  isolation; KVM ioctls are the attack surface for guest escape.
+  (`crates/vm-kvm/src/lib.rs`, `crates/vm-kvm/src/seccomp.rs`.)
+- **B4 — virtio device boundary.** The VMM implements virtio-net,
+  virtio-vsock, and (optionally) virtio-fs on the host side. Every
+  descriptor the guest writes into a ring is attacker-controlled input.
+  (`crates/vm-kvm/src/virtio_net_dev.rs`, `crates/virtio-*/`.)
+- **B5 — Guest kernel ⇄ guest userland.** Standard Linux security
+  boundary; the guest's own problem, but relevant when a tenant uses
+  root inside the guest.
+- **B6 — Kubernetes operator ⇄ cluster.** Operator runs with a
+  ServiceAccount that can create the pods it manages. On a shared
+  cluster this SA is a lateral-movement vector.
+  (`crates/nanovm-operator/src/controller.rs`.)
+
+## 3. Assumed attackers
+
+| ID | Attacker | Capability | In scope? |
+|----|----------|------------|-----------|
+| T1 | **Malicious guest workload.** A Spring Boot app with an RCE, or a tenant uploading a snapshot built from a hostile image. | Arbitrary code inside the guest, plus the ability to issue any Linux syscall the guest kernel supports. | **Yes — primary.** |
+| T2 | **Malicious API tenant.** Has a valid bearer token for org A; tries to touch org B's VMs or snapshots. | Any API call the token authorizes. | **Yes — primary.** |
+| T3 | **Unauthenticated network attacker.** Can reach `control-plane`'s HTTP listener. | HTTP requests, no token. | **Yes — primary.** |
+| T4 | **Co-tenant on the host.** Another nanovm VM on the same kernel, trying to read neighbouring guest memory, bias scheduling, or escape via a shared device. | Full control of its own guest; no host access. | **Yes — primary.** |
+| T5 | **Operator insider.** Operator engineer with shell on the host. | Root or near-root. | **Partially.** We make the blast radius visible (seccomp, audit log), but we do not defend the host from its own operator. |
+| T6 | **Kubernetes cluster neighbour.** Another workload on the same cluster trying to steal the operator's SA. | Pod with no nanovm RBAC. | **Yes.** |
+| T7 | **Supply-chain attacker on `cargo` deps.** | Can land code into the tree via a crate update. | **Partially** — covered by `cargo-deny` and the planned SBOM / cosign work (Stage 9B sibling PR). |
+
+## 4. Mitigations, by boundary
+
+### 4.1 Client ⇄ control plane (B1)
+
+- **Bearer-token auth.** Every mutating and reading endpoint under
+  `/v1/*` is gated by the `require_token` axum middleware. Anonymous
+  requests get a 401 before reaching any handler.
+  (`crates/control-plane/src/auth.rs:788`.)
+- **Org scoping.** The middleware injects the caller's `OrgId` into
+  request extensions; handlers compare it to the owner recorded on
+  each VM / snapshot and return 404 on cross-org access (not 403, to
+  avoid a resource-existence oracle).
+  (`crates/control-plane/src/ownership.rs`,
+  `crates/control-plane/src/routes.rs`.)
+- **RBAC roles.** `Admin` / `Developer` / `Viewer` are enforced at the
+  handler level via `require_role`. The checked surface today is:
+  - `Admin` — enforced on `POST /v1/keys`, `DELETE /v1/keys/:id`
+    (`crates/control-plane/src/keys.rs:79,117`), and billing
+    (`crates/control-plane/src/billing.rs:1612`).
+  - `Developer+` — enforced on `DELETE /v1/vms/:id` and
+    `DELETE /v1/snapshots/:id`
+    (`crates/control-plane/src/routes.rs:1019,1495`).
+  - All other authenticated endpoints (including `fork`,
+    `sandbox invoke`, VM create, snapshot create, list) are
+    gated only by `require_token`; any authenticated role reaches
+    them. `Viewer` is effectively the floor rather than an
+    explicitly checked bound. Adding a `require_role(Role::Viewer)`
+    on the remaining mutating routes is tracked as _G16_ below.
+- **Runtime-issued tokens.** `POST /v1/keys` mints a 256-bit token
+  (`/dev/urandom` → base64url, `nv_` prefix) that is shown once.
+  (`crates/control-plane/src/auth.rs:756`,
+  `crates/control-plane/src/keys.rs`.)
+- **Mutation audit log.** When `NANOVM_AUDIT_LOG` is set, every
+  mutating `/v1/*` request is appended as JSONL with a token
+  fingerprint (`tok-<first4>-<len>`) — enough to correlate, nothing
+  to replay. (`crates/control-plane/src/audit.rs`.)
+- **TLS termination.** The control plane itself speaks plaintext
+  HTTP; TLS is expected to be terminated at the ingress (Fly, nginx,
+  the Kubernetes service). The Helm chart and operator both wire
+  this through. _Gap below (G5)._
+
+### 4.2 Control plane ⇄ VMM worker (B2)
+
+- **One VMM process per VM.** `vmm-ipc` exists specifically so each
+  VM can live in its own OS process with its own cgroup caps and its
+  own seccomp filter, rather than sharing one host-wide VMM.
+  (`crates/vmm-ipc/src/lib.rs`.)
+- **Per-VM cgroup caps.** The `nanovm-jailer` shim is invoked once
+  per VM. Before `execve()`-ing into `nanovm-vmm-child` it creates a
+  child cgroup v2 directory, writes `memory.max` and `cpu.max`, and
+  attaches itself so the worker and every thread it spawns inherit
+  the cap. A fork-bomb or OOM loop inside the guest is contained to
+  that cgroup. (`crates/nanovm-jailer/src/lib.rs`.)
+- **Length-prefixed JSON framing with 4 MiB cap.** The reader refuses
+  oversize frames, so a hostile worker can't spike control-plane
+  memory by claiming a 4 GiB payload. (`crates/vmm-ipc/src/framing.rs`.)
+
+### 4.3 VMM ⇄ guest, KVM boundary (B3)
+
+- **Opt-in seccomp-BPF filter.** When `NANOVM_SECCOMP=1` is set, the
+  VMM loads a deny-list that kills the process on `execve`,
+  `execveat`, `ptrace`, `mount`, `umount2`, `kexec_load`,
+  `kexec_file_load`, `init_module`, `finit_module`, `delete_module`,
+  `reboot`, `setns`, `unshare`, `chroot`, and `pivot_root`. Match
+  action is `KillProcess` (SIGSYS → whole thread group reaped).
+  (`crates/vm-kvm/src/seccomp.rs`.)
+- **No unsafe Rust in the jailer.** `#![forbid(unsafe_code)]` in
+  `nanovm-jailer`; `exec()` uses the safe `CommandExt::exec` shim.
+  (`crates/nanovm-jailer/src/lib.rs:33`.)
+- **Explicit worker binary path.** The jailer does not search `$PATH`
+  for `nanovm-vmm-child`; the operator supplies an absolute path at
+  deploy time. (`crates/nanovm-jailer/src/lib.rs:68`.)
+
+### 4.4 virtio device boundary (B4)
+
+- **No vhost-user, no host kernel passthrough.** Every virtio ring is
+  handled in Rust in the VMM process, so the blast radius of a
+  descriptor bug is the VMM process, not the host kernel.
+  (`crates/virtio-queue/`, `crates/virtio-net/`,
+  `crates/virtio-fs/`, `crates/virtio-vsock/`.)
+- **Smoltcp user-space networking.** With `virtio-net-smoltcp`, the
+  guest sees a virtio-net device backed by a user-space smoltcp
+  stack; the host side terminates connections at a `TcpProxy` rather
+  than a TAP device. This keeps `CAP_NET_ADMIN` out of the VMM.
+  (`crates/vm-kvm/src/virtio_net_dev.rs:376`.)
+- **Port-forward host ports are reassigned on fork.** When a snapshot
+  is forked, each `PortForward` in the net backend has its `host_port`
+  reset to 0 so the kernel allocates a fresh ephemeral port; a fork
+  cannot squat on the source VM's fixed host listener.
+  (`crates/vm-kvm/src/lib.rs:2044-2055`.)
+
+### 4.5 Snapshot + fork (cross-cutting)
+
+- **MAP_PRIVATE on restore.** The snapshot memory image is
+  `mmap(MAP_PRIVATE, fd, …)`-ed into every fork. Unmodified pages are
+  shared through the kernel page cache; the first guest store CoWs
+  into an anonymous page private to that fork. The guests cannot
+  observe each other's post-fork writes. The mmap also passes
+  `MAP_NORESERVE`, matching vm-memory's anonymous default — no swap
+  reservation is held for the full image, so the kernel's OOM
+  behaviour under heavy fork-many is the same as for anonymous
+  overcommit, not file-backed reservation.
+  (`crates/vm-kvm/src/lib.rs:3030-3068`.)
+- **Header validation on restore.** The memory image header
+  (`BackingFileHeader`) is parsed and validated before the mmap:
+  magic, version, `page_size`, `page_count`, and the expected
+  `memory_bytes` against the manifest. A foreign or truncated file
+  fails loudly. (`crates/vm-kvm/src/lib.rs:3035-3051`,
+  `crates/snapshot/src/lib.rs`.)
+- **userfaultfd pager is bounds-checked.** `CowPager::handle_fault`
+  rejects out-of-range addresses and uses `checked_add` / `checked_mul`
+  throughout. (`crates/snapshot/src/runtime.rs:149`.)
+- **Snapshot manifest JSON parser is fuzz-tested.**
+  `manifest_from_json_never_panics_on_random_input` and
+  `backing_header_from_bytes_never_panics_on_random_input` guard
+  against parser panics on hostile input.
+  (`crates/snapshot/src/lib.rs:843-862`.)
+
+### 4.6 Kubernetes operator (B6)
+
+- **Least-privilege SA.** The operator's ClusterRole grants only the
+  verbs the reconciler uses (`get`, `list`, `watch`, `create`,
+  `update`, `patch`, `delete` on nanovm CRDs and the Pods / Services
+  it owns). (`crates/nanovm-operator/src/controller.rs`,
+  `deploy/helm/`.)
+- **CRD validation.** The CRD applies OpenAPI schema validation at
+  the apiserver before the controller sees a spec.
+  (`crates/nanovm-operator/src/crd.rs`,
+  `crates/nanovm-operator/src/validate.rs`.)
+
+## 5. Seccomp filter audit — what the code actually does
+
+This section is a line-by-line walk-through of the filter in
+`crates/vm-kvm/src/seccomp.rs`, which the coordinator asked us to
+audit specifically rather than describe at marketing level.
+
+### 5.1 Scope
+
+- **Deny-list, not allow-list.** The filter matches only the syscalls
+  listed in `denied_syscalls()`; everything else — including
+  `ioctl(KVM_RUN)`, `mmap`, `futex`, `read`, `write`, `sendto`,
+  `recvfrom` — is allowed.
+- **Match action: `SeccompAction::KillProcess`.** The kernel delivers
+  `SIGSYS` and reaps the whole thread group, not the POSIX process
+  group. Other VMs on the host are not affected.
+- **Mismatch action: `SeccompAction::Allow`.** Deny-list semantics
+  require this.
+- **Install point.** `KvmHypervisor::new` calls `install_default_filter`
+  iff `env_opts_in()` returns true, i.e. `NANOVM_SECCOMP=1`. Any other
+  value (unset, `0`, `true`, `yes`) leaves the filter off. Install
+  site: `crates/vm-kvm/src/lib.rs:889-891`; filter definition and
+  opt-in helper: `crates/vm-kvm/src/seccomp.rs:111,142`.
+- **Target architecture is resolved at compile time.** `target_arch()`
+  returns `TargetArch::x86_64` or `TargetArch::aarch64` under `cfg`.
+  Installing the wrong architecture's filter is prevented at build
+  time, not at runtime. (`seccomp.rs:77-92`.)
+
+### 5.2 Denied syscalls, and why each matters
+
+| # | Syscall | Attack it blocks |
+|---|---|---|
+| 1 | `execve` | Pivot into another binary after a guest-escape primitive. |
+| 2 | `execveat` | Same, via fd. |
+| 3 | `ptrace` | Debugger-based pivot into adjacent VMM processes. |
+| 4 | `mount` | Mount a hostile overlay over the host rootfs. |
+| 5 | `umount2` | Tamper with existing mounts. |
+| 6 | `kexec_load` | Load a replacement kernel. |
+| 7 | `kexec_file_load` | Same, via fd. |
+| 8 | `init_module` | Load a kernel module. |
+| 9 | `finit_module` | Same, via fd. |
+| 10 | `delete_module` | Unload a defensive module (e.g. an LSM hook). |
+| 11 | `reboot` | Restart the host. |
+| 12 | `setns` | Join another process's namespace. |
+| 13 | `unshare` | Create a new namespace to escape from. |
+| 14 | `chroot` | Pivot the rootfs view. |
+| 15 | `pivot_root` | Same, stronger form. |
+
+### 5.3 What the filter does NOT cover (by design or as a gap)
+
+- `ioctl` is not argument-filtered. Firecracker narrows `ioctl` to a
+  small KVM-only set; we currently allow every `ioctl`. _See G1._
+- `clone` / `clone3` are allowed. The VMM legitimately needs them for
+  worker threads, but a guest-escape primitive could use them to
+  spawn further threads inside the VMM. Argument-level filtering on
+  `CLONE_NEWNS` / `CLONE_NEWUSER` is a reasonable future step. _See G1._
+- `openat` is allowed. A guest-escape primitive can therefore read any
+  file the VMM's UID can read — including snapshot images of sibling
+  tenants on the same host. _See G2._
+- `socket` / `bind` / `connect` are allowed. The VMM needs them for
+  vsock and for the smoltcp proxy; argument filtering is possible in
+  principle but not yet implemented.
+
+### 5.4 Operational notes
+
+- The filter is **off by default**. Every deployment that relies on
+  it must set `NANOVM_SECCOMP=1`. The Helm chart passes it through
+  from `values.yaml.security.seccomp.enabled`. _See G3._
+- Multiple `install_default_filter` calls stack — the second filter
+  layers under the first per the kernel's seccomp semantics. Idempotent
+  at startup; safe for test harnesses that re-initialize the
+  hypervisor.
+- The filter is **not** installed by `nanovm-jailer` — the jailer
+  does cgroups and `execve`, nothing else. The VMM installs its own
+  filter after opening `/dev/kvm` and before entering the vCPU loop.
+
+## 6. Snapshot forking and shared secrets / randomness
+
+The fork-many design is the product's headline feature. It also
+creates a specific class of security risk that enterprise reviewers
+will ask about: **everything baked into the snapshot's memory image is
+identical in every fork until the fork writes to it.**
+
+### 6.1 What is actually shared
+
+- **All guest RAM pages that the fork has not yet written.** This is
+  the `MAP_PRIVATE` mapping of the backing file. The kernel keeps one
+  physical copy in the page cache; every fork's page tables point at
+  it until the first store on that page, at which point the kernel
+  clones the page into an anonymous page private to the fork. See
+  `cow_guest_memory` in `crates/vm-kvm/src/lib.rs:3023-3065`.
+- **All virtio device state captured in the snapshot.** Ring indices,
+  negotiated features, and in-flight-at-snapshot descriptors. Each
+  fork gets its own device instance object but identical starting
+  state.
+- **All kernel state visible via guest RAM.** This includes `/proc`
+  values that happen to be cached in guest page cache at snapshot
+  time.
+
+### 6.2 What this means for secrets and randomness
+
+Anything that was in guest RAM at snapshot time is byte-identical in
+every fork of that snapshot, until a specific fork overwrites the
+page:
+
+- **TLS session keys / long-lived connection state.** A snapshot
+  taken after the JVM has established an outbound TLS session will
+  carry that session's keys. Every fork starts with the same session.
+  Reviewers should assume the snapshot author's threat model is "no
+  live outbound TLS sessions at snapshot time" and validate it.
+- **Application secrets loaded at startup.** Spring's property
+  sources, Micronaut config beans, Quarkus runtime config — all are
+  materialised in heap before snapshot. Secrets that are supposed to
+  be different per tenant (per-fork) must be refreshed after fork, or
+  not be present in the snapshotted heap.
+- **PRNG state.** The guest kernel's entropy pool and any userspace
+  PRNG (`java.util.Random`, `SecureRandom` instances already seeded,
+  OpenJDK's hashes seeded at startup) are frozen at snapshot time.
+  Every fork reads the same next byte from a seeded PRNG until it
+  reseeds. The guest kernel's RNG itself usually reseeds from
+  interrupts and hardware entropy quickly after resume — but on an
+  idle fork it may not, and the first few `/dev/urandom` reads after
+  fork can match across forks.
+
+### 6.3 What we do about it today
+
+- **We document the issue.** This section is the first version.
+- **We do not inject post-fork entropy.** There is no mechanism
+  today — e.g. a vsock trigger that writes to the guest RNG via
+  `RNDADDENTROPY` on restore — that distinguishes the entropy state of
+  two forks. This is a known gap. _See G4._
+- **We do not re-roll in-memory session keys.** The guest has to do
+  that itself, or its author has to avoid snapshotting a
+  heap with live keys.
+
+### 6.4 Recommended tenant practice (until G4 lands)
+
+- Snapshot before the application establishes outbound TLS, not after.
+- Keep per-tenant secrets out of the snapshotted heap; fetch them
+  post-fork over vsock from a per-tenant secret broker.
+- Treat the guest kernel RNG as "may be identical for the first few
+  milliseconds after fork" and avoid generating long-lived keys in
+  that window.
+
+## 7. Known gaps, by severity
+
+Scored on reviewer impact, not exploitability. "High" means we expect
+an enterprise security review to block procurement until it is
+addressed; "Medium" means it will appear in the risk register but not
+block; "Low" is hygiene.
+
+### High
+
+- **G1 — Seccomp filter does not argument-filter `ioctl`, `clone`,
+  `openat`, `socket`.** A guest escape that produces a VMM-resident
+  arbitrary-code primitive is contained by the deny-list only for the
+  specific pivot syscalls above. A sophisticated adversary with
+  arbitrary-code inside the VMM can still open files the VMM UID can
+  read (including sibling snapshot images) and open sockets. Mitigation
+  plan: narrow `ioctl` to the KVM set, filter `clone(CLONE_NEWNS|…)`,
+  and restrict `openat` to a per-VM working directory via a landlock
+  ruleset installed alongside the seccomp filter.
+- **G2 — The VMM UID is the operator's service UID, not a per-VM
+  UID.** The jailer does not drop privilege to a per-VM UID or chroot
+  the worker, so every VMM on the host shares one Unix identity.
+  Compromise of one VMM's user-space lets the attacker read every
+  other VMM's snapshot files and sockets. Mitigation plan: run each
+  `nanovm-vmm-child` under a dynamic UID (DynamicUser= under systemd,
+  or a user-namespace shim in the jailer) and `chroot` or
+  `pivot_root` into a per-VM rootfs. The seccomp filter currently
+  blocks `chroot`/`pivot_root` for the VMM, so the jailer will have
+  to do this before the filter is installed.
+- **G3 — Seccomp is off by default.** Every operator must remember
+  to set `NANOVM_SECCOMP=1`. Mitigation plan: flip the default to
+  `on` in the next minor release; keep an explicit
+  `NANOVM_SECCOMP=0` escape hatch for the KVM feature test matrix.
+- **G4 — No post-fork entropy injection and no post-fork
+  secret-rotation hook.** Covered in §6. Mitigation plan: on restore,
+  write 32 bytes from host `/dev/urandom` into the guest via an
+  `RNDADDENTROPY` vsock message handled by `guest-agent` before the
+  first vCPU re-enters guest mode; document a `post_fork` hook on
+  `/v1/sandbox/invoke` so the tenant can rotate heap secrets.
+- **G15 — Auth-off mode grants anonymous callers `Admin`.** When
+  `NANOVM_API_TOKENS` is empty (common for local dev, and the
+  default for a freshly-deployed Helm release that has not yet been
+  configured), the `require_token` middleware falls through without
+  requiring a header and injects
+  `OrgId::default_org()` plus `Role::default_for_legacy()` —
+  which is `Role::Admin`. Every endpoint, including `POST /v1/keys`,
+  `DELETE /v1/snapshots/:id`, and the billing portal, is reachable
+  by unauthenticated traffic until the operator sets the env var.
+  (`crates/control-plane/src/auth.rs:800-808`.) The behaviour is
+  _documented_ ("useful for local dev; production deployments must
+  set `NANOVM_API_TOKENS`") but an enterprise reviewer will still
+  class it as a dangerous default. Mitigation plan: refuse to serve
+  if `NANOVM_API_TOKENS` is empty unless a separate
+  `NANOVM_ALLOW_ANONYMOUS=1` escape hatch is set, and log a WARN at
+  startup in either case.
+
+### Medium
+
+- **G5 — Control plane speaks plaintext HTTP; TLS is deployer-owned.**
+  Fine for the Fly / Kubernetes + ingress deployment the Helm chart
+  defaults to, but reviewers will ask about edge cases. Mitigation
+  plan: document the expected ingress contract (TLS version, cipher
+  allow-list, client-cert option) in `docs/production-runbook.md`.
+- **G6 — Bearer-token comparison is a `HashMap` lookup, not a
+  constant-time compare.** `HashMap<String, TokenEntry>` is keyed by
+  the plaintext token. Standard-library `HashMap` uses SipHash with
+  a per-process random key, which is already resistant to
+  cache-/time-based key-guessing over the network, so we don't
+  consider this exploitable today. Mitigation plan: either switch to
+  a keyed hash of the token (store `BLAKE3(token, host-secret)` and
+  compare constant-time with `subtle::ConstantTimeEq`), or move to an
+  HMAC-based scheme at the same time as persisted runtime tokens.
+- **G7 — Runtime tokens are in-memory only unless
+  `NANOVM_TOKEN_STORE_PATH` is set.** A single-replica restart drops
+  every runtime token. The persistence shim exists; multi-replica
+  needs a shared store. Mitigation plan: document the shared-store
+  requirement in the Helm chart notes.
+- **G8 — No AppArmor / SELinux profile is shipped.** Defence-in-depth
+  on top of seccomp + cgroups. Mitigation plan: ship an AppArmor
+  profile template under `deploy/apparmor/` that matches the seccomp
+  deny-list and denies filesystem writes outside
+  `/var/lib/nanovm/{snapshots,runtime}/`.
+- **G9 — No SBOM in release artefacts yet; no cosign-signed images.**
+  Tracked by the Stage 9B sibling PR ("Add signed releases with
+  SBOMs"); listed here for cross-reference.
+- **G10 — Snapshot images are not integrity-signed.** The
+  `BackingFileHeader` has a magic, a size check, and (via the
+  manifest) a SHA-256 sum of the image when the orchestrator stores
+  it. There is no cryptographic signature; a host-local attacker can
+  replace a snapshot file and the VMM will happily restore it.
+  Mitigation plan: embed a detached signature (cosign keyless or a
+  per-deployment key) in the snapshot manifest and verify it on
+  restore.
+
+### Low
+
+- **G11 — `vmm-ipc` UDS has no peer-UID check.** Trust comes from
+  filesystem permissions. Adding `SO_PEERCRED` verification is cheap.
+- **G12 — Control-plane error bodies leak the resource kind on
+  cross-org access.** The handler returns 404 with the standard JSON
+  body `{"error":"vm not found"}` / `{"error":"snapshot not found"}`,
+  revealing whether the caller targeted the right route. A generic
+  "not found" body across every resource would close the oracle; worth
+  doing when we rework error shapes.
+- **G13 — No rate limiting on `POST /v1/keys`.** An `Admin` role for
+  one org can mint tokens as fast as they like. The audit log catches
+  it; still, a per-org leaky bucket would be cheap defence in depth.
+- **G14 — The audit log is append-only to a local file but has no
+  hash-chain.** A local root can rewrite history. Streaming to the
+  configured HTTP sink (already supported) in parallel closes this
+  for the honest-sink-operator case.
+- **G16 — RBAC floor is implicit.** `require_role` is called on the
+  admin and developer surfaces (see §4.1) but not on the rest of
+  the `/v1/*` tree, so there is no explicit "Viewer or higher"
+  gate. The effect is that any authenticated token reaches
+  `fork` / `sandbox invoke` / VM create / snapshot create, which is
+  the intended policy today — but if a role lower than `Viewer` is
+  ever added, or the middleware is accidentally replaced with a
+  shim that forgets to inject the role, the gap is silent.
+  Mitigation plan: add an explicit `require_role(Role::Viewer)`
+  guard on every mutating route in `routes.rs`.
+
+## 8. Items we deliberately do NOT treat as mitigations
+
+- "Running under a non-root UID." Operators often do this; the jailer
+  does not enforce it, so we don't claim it.
+- "SELinux / AppArmor on the host." Deployment detail, not shipped by
+  us; see G8.
+- "Separate hosts per tenant." A customer can deploy that way, but
+  then they're not using fork-many.
+
+## 9. Change log
+
+- 2026-12-23: initial draft; covers the tree at `cab9c06`. Gaps G1–G14
+  listed for Ihor to plan Stage 9B follow-up fixes.
