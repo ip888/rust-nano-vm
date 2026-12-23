@@ -401,11 +401,18 @@ block; "Low" is hygiene.
   `on` in the next minor release; keep an explicit
   `NANOVM_SECCOMP=0` escape hatch for the KVM feature test matrix.
 - **G4 — No post-fork entropy injection and no post-fork
-  secret-rotation hook.** Covered in §6. Mitigation plan: on restore,
-  write 32 bytes from host `/dev/urandom` into the guest via an
-  `RNDADDENTROPY` vsock message handled by `guest-agent` before the
-  first vCPU re-enters guest mode; document a `post_fork` hook on
-  `/v1/sandbox/invoke` so the tenant can rotate heap secrets.
+  secret-rotation hook.** _Status: **prepared, not closed.**_
+  The mechanism landed in PR #352 (vsock RPCs `ReseedEntropy` +
+  `NotifyFork`; guest-agent writes host-sourced entropy into
+  `/dev/urandom` and forces a CRNG reseed via `RNDRESEEDCRNG`;
+  atomic `/run/nanovm/fork_id` update for userspace PRNG
+  re-seeding). On production today the hook is a no-op because
+  the snapshot path refuses VMs with a vsock device
+  (`crates/vm-kvm/src/lib.rs:1987-1992`); G4 only closes once
+  **either** snapshot-with-vsock lands **or** a VMGenID virtio
+  device lands. See `docs/fork-entropy-design.md` for the
+  comparison and recommendation. Section 6.4 remains the tenant
+  contract until then.
 - **G15 — Auth-off mode grants anonymous callers `Admin`.** When
   `NANOVM_API_TOKENS` is empty (common for local dev, and the
   default for a freshly-deployed Helm release that has not yet been

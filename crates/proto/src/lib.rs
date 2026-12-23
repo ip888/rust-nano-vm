@@ -167,6 +167,25 @@ pub enum RequestBody {
         /// pid returned by [`ResponseBody::ExecStarted`].
         pid: u32,
     },
+    /// Mix fresh entropy from the host into the guest kernel RNG pool.
+    /// The guest writes `seed` to `/dev/urandom`; a short write (8-64
+    /// bytes) is typical. See `docs/fork-entropy-design.md` G4.
+    ReseedEntropy {
+        /// Raw entropy bytes. The host MUST source these from a
+        /// cryptographically-secure RNG (`/dev/urandom`, `getrandom(2)`).
+        seed: Vec<u8>,
+    },
+    /// Announce a new per-fork identifier to the guest. The agent
+    /// atomically replaces `/run/nanovm/fork_id` with the string so
+    /// applications can observe a fork via a `WatchService`-style poll
+    /// and re-seed their userspace PRNGs. See
+    /// `docs/fork-entropy-design.md` G4.
+    NotifyFork {
+        /// Opaque identifier (typically a UUID v4). Not interpreted by
+        /// the agent; applications are expected to treat it as an
+        /// equality-comparable token.
+        fork_id: String,
+    },
 }
 
 /// Supported response payloads.
@@ -251,6 +270,15 @@ pub enum ResponseBody {
         /// Bytes written to the child's stdin.
         bytes: u64,
     },
+    /// Reply to [`RequestBody::ReseedEntropy`]. Reports the number of
+    /// bytes actually mixed into the pool (equal to the request's
+    /// `seed.len()` on success).
+    EntropyMixed {
+        /// Bytes written into `/dev/urandom`.
+        bytes: u64,
+    },
+    /// Reply to [`RequestBody::NotifyFork`]. Empty success.
+    ForkNotified,
 }
 
 /// One of the child's standard output streams.
@@ -510,6 +538,50 @@ mod tests {
 
         let json = serde_json::to_string(&ResponseBody::StdinAccepted { bytes: 14 }).unwrap();
         assert_eq!(json, r#"{"kind":"stdin_accepted","bytes":14}"#);
+
+        let json = serde_json::to_string(&ResponseBody::EntropyMixed { bytes: 32 }).unwrap();
+        assert_eq!(json, r#"{"kind":"entropy_mixed","bytes":32}"#);
+
+        let json = serde_json::to_string(&ResponseBody::ForkNotified).unwrap();
+        assert_eq!(json, r#"{"kind":"fork_notified"}"#);
+
+        let json = serde_json::to_string(&RequestBody::ReseedEntropy {
+            seed: vec![1, 2, 3],
+        })
+        .unwrap();
+        assert_eq!(json, r#"{"op":"reseed_entropy","seed":[1,2,3]}"#);
+
+        let json = serde_json::to_string(&RequestBody::NotifyFork {
+            fork_id: "abc".into(),
+        })
+        .unwrap();
+        assert_eq!(json, r#"{"op":"notify_fork","fork_id":"abc"}"#);
+
+        // Roundtrips.
+        roundtrip(&Request {
+            version: PROTOCOL_VERSION,
+            id: RequestId(11),
+            body: RequestBody::ReseedEntropy {
+                seed: (0u8..64).collect(),
+            },
+        });
+        roundtrip(&Request {
+            version: PROTOCOL_VERSION,
+            id: RequestId(12),
+            body: RequestBody::NotifyFork {
+                fork_id: "00000000-0000-0000-0000-000000000001".into(),
+            },
+        });
+        roundtrip(&Response {
+            version: PROTOCOL_VERSION,
+            id: RequestId(11),
+            result: Ok(ResponseBody::EntropyMixed { bytes: 64 }),
+        });
+        roundtrip(&Response {
+            version: PROTOCOL_VERSION,
+            id: RequestId(12),
+            result: Ok(ResponseBody::ForkNotified),
+        });
 
         // Also pin StdStream's on-the-wire form independently so future code
         // that serializes it standalone doesn't silently shift.
