@@ -61,11 +61,14 @@ struct Args {
     cgroup_parent: Option<PathBuf>,
 
     /// Absolute path to a per-VM rootfs. When set, the jailer
-    /// calls `chroot(2)` into this directory before `execve`. The
-    /// worker binary path (`--vmm-child-binary`) must exist at the
-    /// SAME absolute path inside this directory, because the
-    /// `execve` happens after the chroot. Needs `CAP_SYS_CHROOT`
-    /// at jailer-run time.
+    /// calls `chroot(2)` into this directory before `execve`.
+    /// Needs `CAP_SYS_CHROOT` at jailer-run time. Inside the
+    /// rootfs you must stage: the worker binary at the SAME
+    /// absolute path as `--vmm-child-binary`, any shared
+    /// libraries it needs, the parent directory of `--socket`,
+    /// `/dev/kvm` (bind-mounted or `mknod`d; readable by
+    /// `--run-as-gid`), and `/proc` / `/sys` if the worker uses
+    /// them. See `JailerConfig::chroot_dir` for the full list.
     #[arg(long)]
     chroot_dir: Option<PathBuf>,
 

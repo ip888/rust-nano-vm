@@ -82,12 +82,28 @@ pub struct JailerConfig {
     /// Optional per-VM rootfs. When set, the jailer calls
     /// `chroot(2)` into this directory before `execve`, so the
     /// worker sees it as `/`. Must be an absolute path. The
-    /// kernel resolves both the worker binary (`vmm_child_binary`)
-    /// AND the socket path (`socket`) inside the new root once
-    /// chroot has happened, so both must be reachable at the same
-    /// absolute paths inside `chroot_dir`. The jailer must still
-    /// have `CAP_SYS_CHROOT` at the chroot call, which is why it
-    /// runs before the UID drop.
+    /// jailer must still have `CAP_SYS_CHROOT` at the chroot
+    /// call, which is why it runs before the UID drop.
+    ///
+    /// After chroot, the kernel resolves every path relative to
+    /// this directory. The operator is responsible for staging it
+    /// so that the worker can find everything it needs:
+    ///
+    /// - `vmm_child_binary` at its exact absolute path (the
+    ///   `execve` target).
+    /// - Dynamic linker + shared libraries `nanovm-vmm-child` is
+    ///   linked against (`/lib64/ld-linux-*`, `/lib`, `/usr/lib`),
+    ///   unless the worker is a static build.
+    /// - `socket`'s parent directory so the worker can bind to it.
+    /// - `/dev/kvm` — bind-mount it in (`mount --bind /dev/kvm
+    ///   <chroot_dir>/dev/kvm`) or create it with `mknod c 10 232`
+    ///   so the worker can open it after the UID drop; make sure
+    ///   permissions still let the `--run-as-gid` group read/write.
+    /// - `/proc` and `/sys` if the worker reads either (the
+    ///   current code reads neither, but the Rust runtime may).
+    ///
+    /// `cwd` is set to `/` (= the new root) after chroot so
+    /// relative lookups stay inside the sandbox.
     ///
     /// Closes the second half of G2 in `docs/threat-model.md`.
     /// This is `chroot`, not `pivot_root`: it is weaker than a
