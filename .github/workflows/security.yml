@@ -55,7 +55,9 @@ jobs:
       - name: Build Java SDK + Testcontainers driver
         if: matrix.language == 'java-kotlin'
         run: |
-          mvn -B -f clients/java/pom.xml -DskipTests compile
+          # install nanovm-java to the local .m2 so the testcontainers module
+          # can resolve app.nanovm:nanovm-java at compile time.
+          mvn -B -f clients/java/pom.xml -DskipTests install
           mvn -B -f clients/java-testcontainers/pom.xml -DskipTests compile
 
       - name: Perform CodeQL analysis
