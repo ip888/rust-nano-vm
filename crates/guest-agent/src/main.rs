@@ -779,15 +779,52 @@ fn notify_fork_at(path: &str, fork_id: String) -> Result<ResponseBody, RpcError>
         }
     }
     let tmp = format!("{path}.new");
-    std::fs::write(&tmp, fork_id.as_bytes()).map_err(|e| RpcError {
-        code: ErrorCode::Io,
-        message: format!("notify_fork: write {tmp}: {e}"),
-    })?;
-    std::fs::rename(&tmp, path).map_err(|e| RpcError {
-        code: ErrorCode::Io,
-        message: format!("notify_fork: rename {tmp} -> {path}: {e}"),
-    })?;
-    kmsg_log(&format!("nanovm-agent: fork_id={fork_id}\n"));
+    // Write the temp file with O_CREAT | O_EXCL so a pre-planted
+    // symlink at `<path>.new` cannot redirect the write. On a
+    // re-run where `.new` was left behind by a previous crash,
+    // retry once after unlinking.
+    use std::io::Write as _;
+    let mut attempts = 0;
+    let mut file = loop {
+        attempts += 1;
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+        {
+            Ok(f) => break f,
+            Err(e) if attempts == 1 && e.kind() == std::io::ErrorKind::AlreadyExists => {
+                let _ = std::fs::remove_file(&tmp);
+            }
+            Err(e) => {
+                return Err(RpcError {
+                    code: ErrorCode::Io,
+                    message: format!("notify_fork: create {tmp}: {e}"),
+                });
+            }
+        }
+    };
+    if let Err(e) = file
+        .write_all(fork_id.as_bytes())
+        .and_then(|_| file.sync_all())
+    {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(RpcError {
+            code: ErrorCode::Io,
+            message: format!("notify_fork: write {tmp}: {e}"),
+        });
+    }
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(RpcError {
+            code: ErrorCode::Io,
+            message: format!("notify_fork: rename {tmp} -> {path}: {e}"),
+        });
+    }
+    // Deliberately avoid logging the fork_id itself: a later
+    // consumer (JVM shim) may use it as a capability token, and
+    // /dev/kmsg is readable to any process with CAP_SYSLOG.
+    kmsg_log("nanovm-agent: fork_id updated\n");
     Ok(ResponseBody::ForkNotified)
 }
 

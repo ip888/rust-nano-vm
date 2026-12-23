@@ -90,10 +90,13 @@ through a `@ForkListener` bean. Out of scope for this PR.
 
 ## Host-side wiring
 
-A new `KvmHypervisor::post_fork_reseed(id)` helper composes both
-RPCs. `restore()` calls it after the vCPU has been reconstructed but
-before `spawn_vcpu_thread`, so the very first guest instruction after
-restore runs with mixed pool state. Today the snapshot path refuses
+A new `post_fork_reseed(backend, fork_id)` helper composes both
+RPCs. `restore()` calls it after `spawn_vcpu_thread` — the guest
+kernel has to boot and the agent has to connect out over vsock
+before the RPCs can land, so running the call before the vCPU
+thread would always hit the 15s connect timeout. The RPCs land in
+the window before userspace does any long-lived read of
+`/dev/{u,}random` or any `WatchService` poll of `/run/nanovm/fork_id`. Today the snapshot path refuses
 VMs with a vsock device (lib.rs:1987-1992) so the call is a no-op in
 production, but the code path is in place for when that restriction
 lifts (planned alongside vsock device-state capture).
