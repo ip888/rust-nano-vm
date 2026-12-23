@@ -168,12 +168,22 @@ crates/
 └── api-bench/          HTTP-side fork-latency benchmark
 ```
 
+The [clients/java](clients/java) module is the Java 17 REST client. The
+[clients/java-testcontainers](clients/java-testcontainers) module provides a
+`Startable` JUnit/Testcontainers driver that warms or forks snapshots without
+requiring Docker.
+
 ## Development
 
 ```sh
 # Fast portable build — mock KVM backend, no /dev/kvm required.
 cargo build --workspace
 cargo test  --workspace
+
+# Stable Java client for the same public REST contract.
+(cd clients/java && mvn -B verify)
+# Testcontainers driver (after publishing/installing the Java SDK locally).
+(cd clients/java-testcontainers && mvn -B verify)
 
 # Repeatable restart, worker-crash, artifact-failure, leak, and concurrency gate.
 # Runs real-KVM fork/restore soak only when /dev/kvm is present.
@@ -201,9 +211,8 @@ portable CI (no `/dev/kvm`, no root, no nested virt).
    `NANOVM_PETCLINIC_READY` in 3 ms (p50). Done
    **2026-11-16**; see BENCHMARKS.md §4 and the
    `nanovm-jvm-bench` binary.
-2. **Java SDK** — gRPC-based, generated from `.proto`. Publishable to
-   Maven Central.
-3. **Testcontainers-Java driver** — DB-agnostic drop-in that lets an
+2. ✅ **Java SDK** — Java 17 REST client matching the published OpenAPI.
+3. **Testcontainers-Java driver** — DB-agnostic integration that lets an
    existing JUnit suite fork a pre-warmed container image instead of
    booting one cold.
 4. **Kubernetes operator** — `NanoVMSnapshot` + `NanoVMDeployment`

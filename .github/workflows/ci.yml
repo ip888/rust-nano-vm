@@ -15,6 +15,41 @@ env:
   RUST_BACKTRACE: 1
 
 jobs:
+  java-sdk:
+    name: Java 17 SDK
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: maven
+          cache-dependency-path: clients/java/pom.xml
+      - name: Test Java SDK
+        working-directory: clients/java
+        run: mvn -B verify
+      - name: Maven publication dry-run
+        working-directory: clients/java
+        run: mvn -B deploy -DaltDeploymentRepository=local::default::file:target/repository
+      - uses: gradle/actions/setup-gradle@v5
+        with:
+          gradle-version: '8.14.3'
+      - name: Gradle tests and publication dry-run
+        working-directory: clients/java
+        run: |
+          gradle --no-daemon test publishToMavenLocal
+          test -f "$HOME/.m2/repository/app/nanovm/nanovm-java/0.0.3/nanovm-java-0.0.3.module"
+      - name: Test Testcontainers driver with Maven
+        working-directory: clients/java-testcontainers
+        run: mvn -B install
+      - name: Test Testcontainers driver with Gradle
+        working-directory: clients/java-testcontainers
+        run: gradle --no-daemon test publishToMavenLocal
+      - name: Compile JUnit/Testcontainers example
+        working-directory: clients/java-testcontainers/examples/junit
+        run: mvn -B test-compile
+
   fmt:
     name: rustfmt
     runs-on: ubuntu-latest
@@ -64,6 +99,10 @@ jobs:
         run: cargo build --workspace --locked
       - name: cargo test
         run: cargo test --workspace
+      - name: Check generated OpenAPI
+        run: |
+          cargo run -p control-plane --bin nanovm-openapi > /tmp/nanovm-openapi.json
+          diff -u docs/openapi.json /tmp/nanovm-openapi.json
       # The `kvm` feature is NOT exercised in CI — GitHub runners don't
       # expose /dev/kvm. M1+ will wire up a self-hosted KVM runner.
 
@@ -128,11 +167,8 @@ jobs:
           key: ${{ runner.os }}-cargo-deny-${{ hashFiles('**/Cargo.lock', 'deny.toml') }}
           restore-keys: |
             ${{ runner.os }}-cargo-deny-
-      - uses: EmbarkStudios/cargo-deny-action@v2
+      - uses: taiki-e/install-action@v2
         with:
-          # Runs all check types: advisories, licenses, bans, sources.
-          # Toolchain selection is left to the action's default (uses its
-          # bundled cargo-deny binary) so this job doesn't drift against
-          # `rust-toolchain.toml`.
-          command: check
-          log-level: warn
+          tool: cargo-deny@0.22.2
+      - name: cargo-deny
+        run: cargo deny --log-level warn check
