@@ -14,9 +14,14 @@
 # evaluation interval keeps the rule engine cheap and the alert
 # definitions readable.
 #
-# All ratios use clamp_min(..., 1) in the denominator so that a quiet
-# window scores as "all good" instead of returning NaN and silencing
-# the alert.
+# Quiet-window handling. The success/hit ratios are of the form
+# `rate(num) / rate(num + err)`. On a window where no traffic landed,
+# both rates are 0 and the ratio is undefined (Prometheus returns no
+# samples). The idiom `<expr> or on() vector(1)` fills that gap with
+# 1.0 — scoring a quiet window as "all good" instead of silencing the
+# alert. `clamp_min(denom, 1)` would be wrong: the rate is per-second,
+# so flooring at 1/s collapses the ratio toward 0 for any low-traffic
+# system and fires every burn alert continuously.
 
 groups:
   # ------------------------------------------------------------------
@@ -49,169 +54,197 @@ groups:
       # Successes over (successes + quota-429 + dunning-402). 5xx that
       # fail before incrementing any counter aren't captured yet; see
       # docs/slo.md "Provisional note".
+      #
+      # Each ratio ends with `or on() vector(1)` so a window with no
+      # traffic scores 1.0 (all-good) instead of returning no samples
+      # — see the header for why `clamp_min` would be wrong here.
       - record: nanovm:slo:fork_success:ratio_rate5m
         expr: |
-          sum(rate(nanovm_forks_total{job="nanovm"}[5m]))
-          /
-          clamp_min(
+          (
             sum(rate(nanovm_forks_total{job="nanovm"}[5m]))
-            + sum(rate(nanovm_fork_quota_throttled_total{job="nanovm"}[5m]))
-            + sum(rate(nanovm_dunning_blocked_total{job="nanovm"}[5m])),
-            1
-          )
+            /
+            (
+              sum(rate(nanovm_forks_total{job="nanovm"}[5m]))
+              + sum(rate(nanovm_fork_quota_throttled_total{job="nanovm"}[5m]))
+              + sum(rate(nanovm_dunning_blocked_total{job="nanovm"}[5m]))
+            )
+          ) or on() vector(1)
       - record: nanovm:slo:fork_success:ratio_rate30m
         expr: |
-          sum(rate(nanovm_forks_total{job="nanovm"}[30m]))
-          /
-          clamp_min(
+          (
             sum(rate(nanovm_forks_total{job="nanovm"}[30m]))
-            + sum(rate(nanovm_fork_quota_throttled_total{job="nanovm"}[30m]))
-            + sum(rate(nanovm_dunning_blocked_total{job="nanovm"}[30m])),
-            1
-          )
+            /
+            (
+              sum(rate(nanovm_forks_total{job="nanovm"}[30m]))
+              + sum(rate(nanovm_fork_quota_throttled_total{job="nanovm"}[30m]))
+              + sum(rate(nanovm_dunning_blocked_total{job="nanovm"}[30m]))
+            )
+          ) or on() vector(1)
       - record: nanovm:slo:fork_success:ratio_rate1h
         expr: |
-          sum(rate(nanovm_forks_total{job="nanovm"}[1h]))
-          /
-          clamp_min(
+          (
             sum(rate(nanovm_forks_total{job="nanovm"}[1h]))
-            + sum(rate(nanovm_fork_quota_throttled_total{job="nanovm"}[1h]))
-            + sum(rate(nanovm_dunning_blocked_total{job="nanovm"}[1h])),
-            1
-          )
+            /
+            (
+              sum(rate(nanovm_forks_total{job="nanovm"}[1h]))
+              + sum(rate(nanovm_fork_quota_throttled_total{job="nanovm"}[1h]))
+              + sum(rate(nanovm_dunning_blocked_total{job="nanovm"}[1h]))
+            )
+          ) or on() vector(1)
       - record: nanovm:slo:fork_success:ratio_rate2h
         expr: |
-          sum(rate(nanovm_forks_total{job="nanovm"}[2h]))
-          /
-          clamp_min(
+          (
             sum(rate(nanovm_forks_total{job="nanovm"}[2h]))
-            + sum(rate(nanovm_fork_quota_throttled_total{job="nanovm"}[2h]))
-            + sum(rate(nanovm_dunning_blocked_total{job="nanovm"}[2h])),
-            1
-          )
+            /
+            (
+              sum(rate(nanovm_forks_total{job="nanovm"}[2h]))
+              + sum(rate(nanovm_fork_quota_throttled_total{job="nanovm"}[2h]))
+              + sum(rate(nanovm_dunning_blocked_total{job="nanovm"}[2h]))
+            )
+          ) or on() vector(1)
       - record: nanovm:slo:fork_success:ratio_rate6h
         expr: |
-          sum(rate(nanovm_forks_total{job="nanovm"}[6h]))
-          /
-          clamp_min(
+          (
             sum(rate(nanovm_forks_total{job="nanovm"}[6h]))
-            + sum(rate(nanovm_fork_quota_throttled_total{job="nanovm"}[6h]))
-            + sum(rate(nanovm_dunning_blocked_total{job="nanovm"}[6h])),
-            1
-          )
+            /
+            (
+              sum(rate(nanovm_forks_total{job="nanovm"}[6h]))
+              + sum(rate(nanovm_fork_quota_throttled_total{job="nanovm"}[6h]))
+              + sum(rate(nanovm_dunning_blocked_total{job="nanovm"}[6h]))
+            )
+          ) or on() vector(1)
       - record: nanovm:slo:fork_success:ratio_rate1d
         expr: |
-          sum(rate(nanovm_forks_total{job="nanovm"}[1d]))
-          /
-          clamp_min(
+          (
             sum(rate(nanovm_forks_total{job="nanovm"}[1d]))
-            + sum(rate(nanovm_fork_quota_throttled_total{job="nanovm"}[1d]))
-            + sum(rate(nanovm_dunning_blocked_total{job="nanovm"}[1d])),
-            1
-          )
+            /
+            (
+              sum(rate(nanovm_forks_total{job="nanovm"}[1d]))
+              + sum(rate(nanovm_fork_quota_throttled_total{job="nanovm"}[1d]))
+              + sum(rate(nanovm_dunning_blocked_total{job="nanovm"}[1d]))
+            )
+          ) or on() vector(1)
       - record: nanovm:slo:fork_success:ratio_rate3d
         expr: |
-          sum(rate(nanovm_forks_total{job="nanovm"}[3d]))
-          /
-          clamp_min(
+          (
             sum(rate(nanovm_forks_total{job="nanovm"}[3d]))
-            + sum(rate(nanovm_fork_quota_throttled_total{job="nanovm"}[3d]))
-            + sum(rate(nanovm_dunning_blocked_total{job="nanovm"}[3d])),
-            1
-          )
+            /
+            (
+              sum(rate(nanovm_forks_total{job="nanovm"}[3d]))
+              + sum(rate(nanovm_fork_quota_throttled_total{job="nanovm"}[3d]))
+              + sum(rate(nanovm_dunning_blocked_total{job="nanovm"}[3d]))
+            )
+          ) or on() vector(1)
       - record: nanovm:slo:fork_success:ratio_rate30d
         expr: |
-          sum(rate(nanovm_forks_total{job="nanovm"}[30d]))
-          /
-          clamp_min(
+          (
             sum(rate(nanovm_forks_total{job="nanovm"}[30d]))
-            + sum(rate(nanovm_fork_quota_throttled_total{job="nanovm"}[30d]))
-            + sum(rate(nanovm_dunning_blocked_total{job="nanovm"}[30d])),
-            1
-          )
+            /
+            (
+              sum(rate(nanovm_forks_total{job="nanovm"}[30d]))
+              + sum(rate(nanovm_fork_quota_throttled_total{job="nanovm"}[30d]))
+              + sum(rate(nanovm_dunning_blocked_total{job="nanovm"}[30d]))
+            )
+          ) or on() vector(1)
 
       # ---- S3a fork mean latency (ms) ---------------------------------
       # No histogram buckets today, so this is mean latency, not p95.
-      # Treated as a gauge SLI; see docs/slo.md.
+      # Treated as a gauge SLI; see docs/slo.md. `or on() vector(0)`
+      # keeps a quiet window reported as 0 ms rather than absent — so
+      # the latency alert sees a defined value and doesn't flap.
       - record: nanovm:slo:fork_latency_ms:mean_rate5m
         expr: |
-          rate(nanovm_fork_latency_ms_sum{job="nanovm"}[5m])
-          /
-          clamp_min(rate(nanovm_fork_latency_ms_count{job="nanovm"}[5m]), 1)
+          (
+            rate(nanovm_fork_latency_ms_sum{job="nanovm"}[5m])
+            /
+            rate(nanovm_fork_latency_ms_count{job="nanovm"}[5m])
+          ) or on() vector(0)
       - record: nanovm:slo:fork_latency_ms:mean_rate1h
         expr: |
-          rate(nanovm_fork_latency_ms_sum{job="nanovm"}[1h])
-          /
-          clamp_min(rate(nanovm_fork_latency_ms_count{job="nanovm"}[1h]), 1)
+          (
+            rate(nanovm_fork_latency_ms_sum{job="nanovm"}[1h])
+            /
+            rate(nanovm_fork_latency_ms_count{job="nanovm"}[1h])
+          ) or on() vector(0)
       - record: nanovm:slo:fork_latency_ms:mean_rate1d
         expr: |
-          rate(nanovm_fork_latency_ms_sum{job="nanovm"}[1d])
-          /
-          clamp_min(rate(nanovm_fork_latency_ms_count{job="nanovm"}[1d]), 1)
+          (
+            rate(nanovm_fork_latency_ms_sum{job="nanovm"}[1d])
+            /
+            rate(nanovm_fork_latency_ms_count{job="nanovm"}[1d])
+          ) or on() vector(0)
       - record: nanovm:slo:fork_latency_ms:mean_rate30d
         expr: |
-          rate(nanovm_fork_latency_ms_sum{job="nanovm"}[30d])
-          /
-          clamp_min(rate(nanovm_fork_latency_ms_count{job="nanovm"}[30d]), 1)
+          (
+            rate(nanovm_fork_latency_ms_sum{job="nanovm"}[30d])
+            /
+            rate(nanovm_fork_latency_ms_count{job="nanovm"}[30d])
+          ) or on() vector(0)
 
       # ---- S4 warm-pool hit rate --------------------------------------
       - record: nanovm:slo:warm_pool_hit:ratio_rate5m
         expr: |
-          rate(nanovm_warm_pool_hits_total{job="nanovm"}[5m])
-          /
-          clamp_min(
+          (
             rate(nanovm_warm_pool_hits_total{job="nanovm"}[5m])
-            + rate(nanovm_warm_pool_misses_total{job="nanovm"}[5m]),
-            1
-          )
+            /
+            (
+              rate(nanovm_warm_pool_hits_total{job="nanovm"}[5m])
+              + rate(nanovm_warm_pool_misses_total{job="nanovm"}[5m])
+            )
+          ) or on() vector(1)
       - record: nanovm:slo:warm_pool_hit:ratio_rate1h
         expr: |
-          rate(nanovm_warm_pool_hits_total{job="nanovm"}[1h])
-          /
-          clamp_min(
+          (
             rate(nanovm_warm_pool_hits_total{job="nanovm"}[1h])
-            + rate(nanovm_warm_pool_misses_total{job="nanovm"}[1h]),
-            1
-          )
+            /
+            (
+              rate(nanovm_warm_pool_hits_total{job="nanovm"}[1h])
+              + rate(nanovm_warm_pool_misses_total{job="nanovm"}[1h])
+            )
+          ) or on() vector(1)
       - record: nanovm:slo:warm_pool_hit:ratio_rate6h
         expr: |
-          rate(nanovm_warm_pool_hits_total{job="nanovm"}[6h])
-          /
-          clamp_min(
+          (
             rate(nanovm_warm_pool_hits_total{job="nanovm"}[6h])
-            + rate(nanovm_warm_pool_misses_total{job="nanovm"}[6h]),
-            1
-          )
+            /
+            (
+              rate(nanovm_warm_pool_hits_total{job="nanovm"}[6h])
+              + rate(nanovm_warm_pool_misses_total{job="nanovm"}[6h])
+            )
+          ) or on() vector(1)
       - record: nanovm:slo:warm_pool_hit:ratio_rate1d
         expr: |
-          rate(nanovm_warm_pool_hits_total{job="nanovm"}[1d])
-          /
-          clamp_min(
+          (
             rate(nanovm_warm_pool_hits_total{job="nanovm"}[1d])
-            + rate(nanovm_warm_pool_misses_total{job="nanovm"}[1d]),
-            1
-          )
+            /
+            (
+              rate(nanovm_warm_pool_hits_total{job="nanovm"}[1d])
+              + rate(nanovm_warm_pool_misses_total{job="nanovm"}[1d])
+            )
+          ) or on() vector(1)
       - record: nanovm:slo:warm_pool_hit:ratio_rate3d
         expr: |
-          rate(nanovm_warm_pool_hits_total{job="nanovm"}[3d])
-          /
-          clamp_min(
+          (
             rate(nanovm_warm_pool_hits_total{job="nanovm"}[3d])
-            + rate(nanovm_warm_pool_misses_total{job="nanovm"}[3d]),
-            1
-          )
+            /
+            (
+              rate(nanovm_warm_pool_hits_total{job="nanovm"}[3d])
+              + rate(nanovm_warm_pool_misses_total{job="nanovm"}[3d])
+            )
+          ) or on() vector(1)
       - record: nanovm:slo:warm_pool_hit:ratio_rate30d
         expr: |
-          rate(nanovm_warm_pool_hits_total{job="nanovm"}[30d])
-          /
-          clamp_min(
+          (
             rate(nanovm_warm_pool_hits_total{job="nanovm"}[30d])
-            + rate(nanovm_warm_pool_misses_total{job="nanovm"}[30d]),
-            1
-          )
+            /
+            (
+              rate(nanovm_warm_pool_hits_total{job="nanovm"}[30d])
+              + rate(nanovm_warm_pool_misses_total{job="nanovm"}[30d])
+            )
+          ) or on() vector(1)
 
       # ---- Budget remaining (ratio 0..1) ------------------------------
-      # (actual - (1-target)) / target  → 1.0 at start of window,
+      # (actual - target) / (1 - target)  → 1.0 at start of window,
       # 0.0 at budget exhaustion, can go negative when the SLO has
       # been missed. Clipped to [0, 1] for the dashboard tile.
       - record: nanovm:slo:availability:budget_remaining_ratio
@@ -383,15 +416,19 @@ groups:
     rules:
       - alert: NanovmWarmPoolHitBudgetBurn14x
         # Warm-pool hit rate is a committed SLO only when a pool is
-        # configured. The alert expression checks the misses series
-        # is actually non-zero over the long window so we don't page
-        # on a deployment that intentionally runs with no pool.
+        # configured. The gate checks that the pool has seen traffic
+        # (hits OR misses) over the long window so a deployment that
+        # intentionally runs with no pool (hits=misses=0) is quietly
+        # exempt. A cold pool with only misses correctly fires.
         expr: |
           (1 - nanovm:slo:warm_pool_hit:ratio_rate5m) > (14.4 * (1 - 0.90))
           and
           (1 - nanovm:slo:warm_pool_hit:ratio_rate1h) > (14.4 * (1 - 0.90))
           and
-          rate(nanovm_warm_pool_hits_total{job="nanovm"}[1h]) > 0
+          (
+            rate(nanovm_warm_pool_hits_total{job="nanovm"}[1h])
+            + rate(nanovm_warm_pool_misses_total{job="nanovm"}[1h])
+          ) > 0
         for: 5m
         labels:
           severity: warning

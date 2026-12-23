@@ -51,18 +51,22 @@ do not increment `nanovm_forks_total`.
 Prometheus:
 
 ```
-sum(rate(nanovm_forks_total[window]))
-  /
-clamp_min(
+(
   sum(rate(nanovm_forks_total[window]))
-    + sum(rate(nanovm_fork_quota_throttled_total[window]))
-    + sum(rate(nanovm_dunning_blocked_total[window])),
-  1
-)
+  /
+  (
+    sum(rate(nanovm_forks_total[window]))
+      + sum(rate(nanovm_fork_quota_throttled_total[window]))
+      + sum(rate(nanovm_dunning_blocked_total[window]))
+  )
+) or on() vector(1)
 ```
 
-`clamp_min(...,1)` keeps the ratio defined when there is no traffic:
-a quiet window is scored 100 %, not NaN.
+The trailing `or on() vector(1)` fills a no-traffic window with 1.0
+instead of returning no samples — a quiet window is scored 100 %,
+not NaN. `clamp_min(denom, 1)` would be wrong here: rates are
+per-second, so flooring at 1/s collapses the ratio toward 0 on any
+low-traffic deployment.
 
 **Provisional note.** `5xx` responses that fail before the handler
 reaches the metrics path are not counted today. A follow-up
@@ -78,10 +82,15 @@ milliseconds, measured server-side between request arrival and the
 Prometheus:
 
 ```
-rate(nanovm_fork_latency_ms_sum[window])
+(
+  rate(nanovm_fork_latency_ms_sum[window])
   /
-clamp_min(rate(nanovm_fork_latency_ms_count[window]), 1)
+  rate(nanovm_fork_latency_ms_count[window])
+) or on() vector(0)
 ```
+
+Quiet windows resolve to 0 ms instead of absent so the latency alert
+always sees a defined value.
 
 **Provisional note.** Only `sum` and `count` are exported today; no
 histogram buckets. Mean latency is what the current series supports
@@ -98,13 +107,14 @@ rather than falling through to a cold restore.
 Prometheus:
 
 ```
-rate(nanovm_warm_pool_hits_total[window])
-  /
-clamp_min(
+(
   rate(nanovm_warm_pool_hits_total[window])
-    + rate(nanovm_warm_pool_misses_total[window]),
-  1
-)
+  /
+  (
+    rate(nanovm_warm_pool_hits_total[window])
+      + rate(nanovm_warm_pool_misses_total[window])
+  )
+) or on() vector(1)
 ```
 
 This is the headline knob for cost: a high hit rate means forks
@@ -115,7 +125,7 @@ either undersized or refilling too slowly.
 
 All targets are measured over a **rolling 30-day window** unless
 noted otherwise. The recording rules compute shorter windows (5m,
-1h, 6h, 1d, 3d, 30d) for multi-window burn-rate alerts.
+30m, 1h, 2h, 6h, 1d, 3d, 30d) for multi-window burn-rate alerts.
 
 | ID  | Indicator | Target | Window | Status |
 | --- | --------- | ------ | ------ | ------ |
@@ -153,9 +163,9 @@ feeds the latency burn alert directly off the rolling mean.
 
 ### Burn-rate alerting (Google SRE workbook model)
 
-The recording rules compute the SLI over 5m, 1h, 6h, 1d, 3d, and
-30d. Alerts fire when the short and long windows are both burning
-budget faster than a given multiple of the baseline:
+The recording rules compute the SLI over 5m, 30m, 1h, 2h, 6h, 1d,
+3d, and 30d. Alerts fire when the short and long windows are both
+burning budget faster than a given multiple of the baseline:
 
 | Severity | Short/long windows | Burn multiple | Meaning |
 | -------- | ------------------ | ------------- | ------- |
