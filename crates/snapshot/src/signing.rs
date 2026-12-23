@@ -33,9 +33,14 @@
 //! - `signature.algo`: `"hmac-sha256"`.
 //! - `signature.value`: lowercase hex of `HMAC-SHA256(key, canonical_bytes)`.
 //! - `canonical_bytes`: the manifest serialized as compact JSON with
-//!   `signature: null` and every other field (including
-//!   `memory_cow_sha256`) populated. Deterministic because `BTreeMap`
-//!   orders keys and `serde_json::to_vec` emits declaration order.
+//!   the `signature` field OMITTED (not emitted as `null` — the
+//!   field is `Option<ManifestSignature>` with
+//!   `skip_serializing_if = "Option::is_none"`) and every other field
+//!   (including `memory_cow_sha256`) populated. Deterministic because
+//!   `BTreeMap` orders its keys and `serde_json::to_vec` emits struct
+//!   fields in declaration order. A second-language verifier
+//!   reproduces this by serializing the struct with the `signature`
+//!   key dropped (not `null`).
 //!
 //! Verification is constant-time (`subtle::ConstantTimeEq`); any
 //! mismatch, missing field, or algorithm we do not recognize is a hard
@@ -149,6 +154,45 @@ fn hex_nibble(b: u8) -> Option<u8> {
     }
 }
 
+/// Validate that `Manifest::backing_file` names a plain file inside
+/// the snapshot directory — no absolute paths, no `..`, no NULs. The
+/// manifest is attacker-controlled JSON (a tenant or a tampered store
+/// can set the field to anything), so the path we hand to `File::open`
+/// in the signing path must be constrained; otherwise an operator who
+/// enables signing is handed a path-traversal primitive. The default
+/// value `"memory.cow"` and anything of the same shape passes.
+fn safe_backing_filename(name: &str) -> Result<(), SnapshotError> {
+    let path = Path::new(name);
+    if name.is_empty()
+        || name.contains('\0')
+        || name.contains('/')
+        || name.contains('\\')
+        || path.is_absolute()
+        || path
+            .components()
+            .any(|c| !matches!(c, std::path::Component::Normal(_)))
+    {
+        return Err(SnapshotError::Signing {
+            reason: format!(
+                "manifest backing_file must be a simple filename inside the snapshot \
+                 directory, got {name:?}"
+            ),
+        });
+    }
+    Ok(())
+}
+
+/// Backing-file path resolved for signing / verifying. Validates
+/// [`Manifest::backing_file`] with [`safe_backing_filename`] before
+/// joining, so an attacker-controlled manifest cannot escape `dir`.
+fn backing_file_for_signing(
+    manifest: &Manifest,
+    dir: &Path,
+) -> Result<std::path::PathBuf, SnapshotError> {
+    safe_backing_filename(&manifest.backing_file)?;
+    Ok(manifest.backing_file_path(dir))
+}
+
 /// Compute SHA-256 of the file at `path`, streamed through an 8 KiB
 /// buffer so a multi-GiB backing file does not need to live in memory.
 pub fn sha256_file(path: &Path) -> Result<[u8; 32], SnapshotError> {
@@ -178,10 +222,11 @@ fn canonical_bytes(manifest: &Manifest) -> Result<Vec<u8>, SnapshotError> {
 
 /// Compute the HMAC-SHA256 tag of `canonical_bytes(manifest)` with `key`.
 fn hmac_sha256(key: &[u8], msg: &[u8]) -> Result<[u8; 32], SnapshotError> {
-    let mut mac = <SimpleHmac<Sha256> as hmac::KeyInit>::new_from_slice(key)
-        .map_err(|e| SnapshotError::Signing {
+    let mut mac = <SimpleHmac<Sha256> as hmac::KeyInit>::new_from_slice(key).map_err(|e| {
+        SnapshotError::Signing {
             reason: format!("hmac key: {e}"),
-        })?;
+        }
+    })?;
     mac.update(msg);
     Ok(mac.finalize().into_bytes().into())
 }
@@ -189,18 +234,15 @@ fn hmac_sha256(key: &[u8], msg: &[u8]) -> Result<[u8; 32], SnapshotError> {
 /// Sign `manifest` in place: compute the memory.cow sha256, set
 /// [`Manifest::memory_cow_sha256`], compute the HMAC over the canonical
 /// bytes, and set [`Manifest::signature`]. `dir` is the snapshot
-/// directory holding the backing file; its path is resolved via
-/// [`Manifest::backing_file_path`].
+/// directory holding the backing file; its resolved path is
+/// constrained by [`safe_backing_filename`] so an attacker-controlled
+/// manifest cannot redirect the sha256 read to a file outside `dir`.
 ///
 /// The backing file must exist. If it does not, the manifest is left
 /// unchanged and the error is propagated — callers that write the
 /// backing file lazily should only sign after the write completes.
-pub fn sign_manifest(
-    manifest: &mut Manifest,
-    dir: &Path,
-    key: &[u8],
-) -> Result<(), SnapshotError> {
-    let backing = manifest.backing_file_path(dir);
+pub fn sign_manifest(manifest: &mut Manifest, dir: &Path, key: &[u8]) -> Result<(), SnapshotError> {
+    let backing = backing_file_for_signing(manifest, dir)?;
     let hash = sha256_file(&backing)?;
     manifest.memory_cow_sha256 = Some(hex_encode(&hash));
     let bytes = canonical_bytes(manifest)?;
@@ -221,22 +263,28 @@ pub fn sign_manifest(
 ///
 /// Any missing field is a hard error — callers must gate this call on
 /// "env key is set"; see [`SnapshotError::MissingSignature`].
-pub fn verify_manifest(
-    manifest: &Manifest,
-    dir: &Path,
-    key: &[u8],
-) -> Result<(), SnapshotError> {
+pub fn verify_manifest(manifest: &Manifest, dir: &Path, key: &[u8]) -> Result<(), SnapshotError> {
+    debug_assert!(
+        !key.is_empty(),
+        "verify_manifest called with an empty key; the caller must have an \
+         opt-in gate"
+    );
     let signature = manifest
         .signature
         .as_ref()
         .ok_or(SnapshotError::MissingSignature)?;
-    let SignatureAlgo::HmacSha256 = signature.algo;
-    let claimed_hash = manifest
-        .memory_cow_sha256
-        .as_deref()
-        .ok_or_else(|| SnapshotError::Signing {
-            reason: "manifest has signature but no memory_cow_sha256".to_owned(),
-        })?;
+    // Enumerated match rather than a refutable `let` so adding a new
+    // algorithm is a compile-time failure, not silent acceptance.
+    match signature.algo {
+        SignatureAlgo::HmacSha256 => {}
+    }
+    let claimed_hash =
+        manifest
+            .memory_cow_sha256
+            .as_deref()
+            .ok_or_else(|| SnapshotError::Signing {
+                reason: "manifest has signature but no memory_cow_sha256".to_owned(),
+            })?;
     let claimed_hash_bytes = hex_decode(claimed_hash).ok_or_else(|| SnapshotError::Signing {
         reason: "memory_cow_sha256 is not hex".to_owned(),
     })?;
@@ -248,7 +296,7 @@ pub fn verify_manifest(
             ),
         });
     }
-    let backing = manifest.backing_file_path(dir);
+    let backing = backing_file_for_signing(manifest, dir)?;
     let actual_hash = sha256_file(&backing)?;
     if actual_hash.ct_eq(&claimed_hash_bytes[..]).unwrap_u8() == 0 {
         return Err(SnapshotError::SignatureMismatch {
@@ -356,8 +404,51 @@ mod tests {
         let dir = tmp_dir("missing-sig");
         write_memory_cow(&dir, b"abc");
         let m = Manifest::new(1, 3, 4096, 1);
-        let err = verify_manifest(&m, &dir, &vec![0u8; 32]).unwrap_err();
+        let err = verify_manifest(&m, &dir, &[0u8; 32]).unwrap_err();
         assert!(matches!(err, SnapshotError::MissingSignature));
+    }
+
+    #[test]
+    fn verify_rejects_path_traversal_backing_file() {
+        let dir = tmp_dir("traversal");
+        write_memory_cow(&dir, b"abc");
+        let mut m = Manifest::new(1, 3, 4096, 1);
+        let key = vec![0x77u8; 32];
+        sign_manifest(&mut m, &dir, &key).unwrap();
+        // An attacker mutates the manifest after signing to point at
+        // a file outside the snapshot dir. Verify must refuse.
+        m.backing_file = "../etc/passwd".into();
+        let err = verify_manifest(&m, &dir, &key).unwrap_err();
+        assert!(
+            matches!(err, SnapshotError::Signing { ref reason } if reason.contains("backing_file")),
+            "got {err:?}"
+        );
+    }
+
+    #[test]
+    fn verify_rejects_absolute_backing_file() {
+        let dir = tmp_dir("abs");
+        write_memory_cow(&dir, b"abc");
+        let mut m = Manifest::new(1, 3, 4096, 1);
+        let key = vec![0x33u8; 32];
+        sign_manifest(&mut m, &dir, &key).unwrap();
+        m.backing_file = "/etc/passwd".into();
+        let err = verify_manifest(&m, &dir, &key).unwrap_err();
+        assert!(matches!(err, SnapshotError::Signing { .. }), "got {err:?}");
+    }
+
+    #[test]
+    fn sign_rejects_path_traversal_backing_file() {
+        let dir = tmp_dir("sign-traversal");
+        write_memory_cow(&dir, b"abc");
+        let mut m = Manifest::new(1, 3, 4096, 1);
+        m.backing_file = "../memory.cow".into();
+        let err = sign_manifest(&mut m, &dir, &[0u8; 32]).unwrap_err();
+        assert!(matches!(err, SnapshotError::Signing { .. }), "got {err:?}");
+        assert!(
+            m.signature.is_none(),
+            "sign_manifest left a partial signature"
+        );
     }
 
     // env tests touch a process-global env var: serialize them against
@@ -395,5 +486,4 @@ mod tests {
             None => env::remove_var(SIGNING_KEY_ENV),
         }
     }
-
 }

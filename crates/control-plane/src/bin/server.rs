@@ -291,9 +291,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // snapshot read/write. The snapshot crate itself re-reads the
     // env on each put/get so a rotated key takes effect without a
     // restart.
-    match snapshot::signing::env_key()
-        .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?
-    {
+    match snapshot::signing::env_key().map_err(|e| -> Box<dyn std::error::Error> { e.into() })? {
         Some(key) => info!(
             key_bytes = key.len(),
             "snapshot manifest signing enabled (NANOVM_SNAPSHOT_SIGNING_KEY)"
