@@ -136,6 +136,10 @@ pub struct AppState {
     /// Read once at startup from `NANOVM_DEFAULT_*` env vars. Empty by
     /// default so existing tests + mock deploys keep working.
     vm_defaults: crate::api::VmConfigDefaults,
+    /// Per-org hard caps (concurrent VMs). Read from env at startup
+    /// via [`crate::org_limits::OrgLimits::from_env`]; default is
+    /// unlimited so existing deployments keep working byte-for-byte.
+    org_limits: crate::org_limits::OrgLimits,
 }
 
 impl std::fmt::Debug for AppState {
@@ -186,6 +190,7 @@ impl AppState {
             #[cfg(feature = "billing")]
             billing: None,
             vm_defaults: crate::api::VmConfigDefaults::default(),
+            org_limits: crate::org_limits::OrgLimits::from_env(),
         }
     }
 
@@ -195,6 +200,13 @@ impl AppState {
     /// on a KVM image with bundled kernel + rootfs.
     pub fn with_vm_defaults(mut self, defaults: crate::api::VmConfigDefaults) -> Self {
         self.vm_defaults = defaults;
+        self
+    }
+
+    /// Install per-org hard caps (concurrent VMs). Default is
+    /// unlimited; use this in tests to avoid env juggling.
+    pub fn with_org_limits(mut self, limits: crate::org_limits::OrgLimits) -> Self {
+        self.org_limits = limits;
         self
     }
 
@@ -761,6 +773,7 @@ async fn create_vm(
     body: Result<Json<CreateVmRequest>, JsonRejection>,
 ) -> Result<(StatusCode, Json<VmHandleDto>), ApiError> {
     require_role(role, Role::Developer)?;
+    let _vm_slot = state.org_limits.enforce_vm_cap(&state.ownership, &org)?;
     let Json(req) = body?;
     // Server-side defaults (from `NANOVM_DEFAULT_*`) fill any field the
     // request left unset. For `kernel`/`rootfs` a set field wins over
@@ -773,6 +786,7 @@ async fn create_vm(
     state.vm_defaults.apply_to(&mut cfg);
     let handle = state.hypervisor.create_vm(&cfg)?;
     state.ownership.record_vm(handle.id, org.clone());
+    _vm_slot.consume();
     state.record_endpoints(&handle);
     if let Some(recovery) = state.recovery_store() {
         if let Err(error) = recovery.record_cold_vm(handle.id, cfg, handle.state, &org) {
@@ -1174,10 +1188,12 @@ async fn restore_snapshot(
     let Path(id) = id?;
     let snap_id = SnapshotId(id);
     state.ownership.require_snapshot_access(snap_id, &org)?;
+    let _vm_slot = state.org_limits.enforce_vm_cap(&state.ownership, &org)?;
     let operation = state.snapshot_operation(snap_id);
     let _guard = operation.lock_owned().await;
     let handle = state.hypervisor.restore(snap_id)?;
     state.ownership.record_vm(handle.id, org.clone());
+    _vm_slot.consume();
     state.record_endpoints(&handle);
     if let Some(recovery) = state.recovery_store() {
         if let Err(error) = recovery.record_snapshot_vm(handle.id, snap_id, handle.state, &org) {
@@ -1259,6 +1275,11 @@ async fn fork_snapshot(
             retry_after_secs,
         });
     }
+    // Concurrent-VM cap runs AFTER dunning and the fork-quota so a
+    // past-due org at the cap gets the more informative 402, and a
+    // runaway bearer gets 429 from the per-token bucket (cheaper
+    // than the ownership-map count) before any cap lookup.
+    let _vm_slot = state.org_limits.enforce_vm_cap(&state.ownership, &org)?;
     let started = Instant::now();
     // Try the warm pool first — sub-millisecond pop when populated.
     // Disabled / empty pool falls straight through to the cold path,
@@ -1273,6 +1294,7 @@ async fn fork_snapshot(
         state.hypervisor.restore(snap_id)?
     };
     state.ownership.record_vm(handle.id, org.clone());
+    _vm_slot.consume();
     state.record_endpoints(&handle);
     if let Some(recovery) = state.recovery_store() {
         if let Err(error) = recovery.record_snapshot_vm(handle.id, snap_id, handle.state, &org) {
