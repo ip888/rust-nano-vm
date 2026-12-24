@@ -1263,8 +1263,10 @@ async fn fork_snapshot(
     // Try the warm pool first — sub-millisecond pop when populated.
     // Disabled / empty pool falls straight through to the cold path,
     // which preserves prior behaviour for callers that never opted in.
+    let mut from_warm_pool = false;
     let handle = if let Some(h) = state.warm_pool.take(snap_id) {
         state.metrics.record_warm_hit();
+        from_warm_pool = true;
         h
     } else {
         state.metrics.record_warm_miss();
@@ -1295,6 +1297,9 @@ async fn fork_snapshot(
         .map(token_fingerprint)
         .unwrap_or_else(|| "anonymous".to_owned());
     state.metrics.record_fork(&fp, org.as_str(), fork_ms);
+    if !from_warm_pool {
+        state.metrics.record_cold_fork_latency(fork_ms);
+    }
     if let Some(token) = bearer {
         let mut usage = state
             .fork_usage
