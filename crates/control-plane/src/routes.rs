@@ -773,7 +773,7 @@ async fn create_vm(
     body: Result<Json<CreateVmRequest>, JsonRejection>,
 ) -> Result<(StatusCode, Json<VmHandleDto>), ApiError> {
     require_role(role, Role::Developer)?;
-    state.org_limits.enforce_vm_cap(&state.ownership, &org)?;
+    let _vm_slot = state.org_limits.enforce_vm_cap(&state.ownership, &org)?;
     let Json(req) = body?;
     // Server-side defaults (from `NANOVM_DEFAULT_*`) fill any field the
     // request left unset. For `kernel`/`rootfs` a set field wins over
@@ -786,6 +786,7 @@ async fn create_vm(
     state.vm_defaults.apply_to(&mut cfg);
     let handle = state.hypervisor.create_vm(&cfg)?;
     state.ownership.record_vm(handle.id, org.clone());
+    _vm_slot.consume();
     state.record_endpoints(&handle);
     if let Some(recovery) = state.recovery_store() {
         if let Err(error) = recovery.record_cold_vm(handle.id, cfg, handle.state, &org) {
@@ -1184,14 +1185,15 @@ async fn restore_snapshot(
     id: Result<Path<u64>, PathRejection>,
 ) -> Result<(StatusCode, Json<VmHandleDto>), ApiError> {
     require_role(role, Role::Developer)?;
-    state.org_limits.enforce_vm_cap(&state.ownership, &org)?;
     let Path(id) = id?;
     let snap_id = SnapshotId(id);
     state.ownership.require_snapshot_access(snap_id, &org)?;
+    let _vm_slot = state.org_limits.enforce_vm_cap(&state.ownership, &org)?;
     let operation = state.snapshot_operation(snap_id);
     let _guard = operation.lock_owned().await;
     let handle = state.hypervisor.restore(snap_id)?;
     state.ownership.record_vm(handle.id, org.clone());
+    _vm_slot.consume();
     state.record_endpoints(&handle);
     if let Some(recovery) = state.recovery_store() {
         if let Err(error) = recovery.record_snapshot_vm(handle.id, snap_id, handle.state, &org) {
@@ -1224,7 +1226,6 @@ async fn fork_snapshot(
     headers: HeaderMap,
 ) -> Result<(StatusCode, Json<ForkResponseDto>), ApiError> {
     require_role(role, Role::Developer)?;
-    state.org_limits.enforce_vm_cap(&state.ownership, &org)?;
     let Path(id) = id?;
     let snap_id = SnapshotId(id);
     state.ownership.require_snapshot_access(snap_id, &org)?;
@@ -1274,6 +1275,11 @@ async fn fork_snapshot(
             retry_after_secs,
         });
     }
+    // Concurrent-VM cap runs AFTER dunning and the fork-quota so a
+    // past-due org at the cap gets the more informative 402, and a
+    // runaway bearer gets 429 from the per-token bucket (cheaper
+    // than the ownership-map count) before any cap lookup.
+    let _vm_slot = state.org_limits.enforce_vm_cap(&state.ownership, &org)?;
     let started = Instant::now();
     // Try the warm pool first — sub-millisecond pop when populated.
     // Disabled / empty pool falls straight through to the cold path,
@@ -1288,6 +1294,7 @@ async fn fork_snapshot(
         state.hypervisor.restore(snap_id)?
     };
     state.ownership.record_vm(handle.id, org.clone());
+    _vm_slot.consume();
     state.record_endpoints(&handle);
     if let Some(recovery) = state.recovery_store() {
         if let Err(error) = recovery.record_snapshot_vm(handle.id, snap_id, handle.state, &org) {
