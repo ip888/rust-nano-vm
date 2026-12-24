@@ -14,8 +14,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use thiserror::Error;
 
+pub mod egress_gate;
 pub mod net_policy;
 
+pub use egress_gate::{EgressGate, HostResolver, StdResolver};
 pub use net_policy::{
     is_hard_blocked, AllowedDestination, BlockReason, GuestNetworkPolicy, NetworkUsageCounters,
     DEFAULT_BLOCKED_PORTS,

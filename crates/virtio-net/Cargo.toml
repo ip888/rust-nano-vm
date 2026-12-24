@@ -27,6 +27,7 @@ readme = "README.md"
 # ergonomic to define. Zero runtime cost, all comptime macro.
 thiserror.workspace = true
 serde.workspace = true
+vm-core = { workspace = true }
 
 # `libc` — raw C-level libc bindings. We need it because opening
 # /dev/net/tun involves a TUNSETIFF ioctl whose request number and
