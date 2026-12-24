@@ -3098,6 +3098,61 @@ async fn cors_layer_with_wildcard_echoes_any_origin() {
 }
 
 #[tokio::test]
+async fn cors_layer_with_explicit_origin_defaults_to_no_credentials() {
+    // Default (env-off) behaviour: an explicit origin list must not
+    // emit `Access-Control-Allow-Credentials: true`. The API uses
+    // the `Authorization` header, not cookies, and adding the flag
+    // widens the attack surface for any browser extension or XSS
+    // on an allow-listed origin. The opt-in form
+    // (`cors_layer_from_with_credentials(…, true)`) still emits it.
+    use control_plane::{cors_layer_from, cors_layer_from_with_credentials};
+    let hv: Arc<dyn vm_core::Hypervisor> = Arc::new(MockHypervisor::new());
+
+    let app = router()
+        .layer(Extension(Arc::new(ApiTokens::default())))
+        .with_state(AppState::new(hv.clone()))
+        .layer(cors_layer_from("https://app.nanovm.app"));
+    let req = Request::builder()
+        .method(Method::OPTIONS)
+        .uri("/healthz")
+        .header("origin", "https://app.nanovm.app")
+        .header("access-control-request-method", "GET")
+        .body(Body::empty())
+        .unwrap();
+    let resp = app.oneshot(req).await.unwrap();
+    assert!(
+        resp.headers()
+            .get("access-control-allow-credentials")
+            .is_none(),
+        "default CORS must NOT emit Allow-Credentials"
+    );
+
+    let app = router()
+        .layer(Extension(Arc::new(ApiTokens::default())))
+        .with_state(AppState::new(hv))
+        .layer(cors_layer_from_with_credentials(
+            "https://app.nanovm.app",
+            true,
+        ));
+    let req = Request::builder()
+        .method(Method::OPTIONS)
+        .uri("/healthz")
+        .header("origin", "https://app.nanovm.app")
+        .header("access-control-request-method", "GET")
+        .body(Body::empty())
+        .unwrap();
+    let resp = app.oneshot(req).await.unwrap();
+    assert_eq!(
+        resp.headers()
+            .get("access-control-allow-credentials")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default(),
+        "true",
+        "opt-in form must emit Allow-Credentials"
+    );
+}
+
+#[tokio::test]
 async fn cors_layer_with_explicit_origin_echoes_that_origin_only() {
     use control_plane::cors_layer_from;
     let hv: Arc<dyn vm_core::Hypervisor> = Arc::new(MockHypervisor::new());
