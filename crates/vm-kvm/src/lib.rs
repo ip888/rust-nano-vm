@@ -2313,9 +2313,7 @@ impl Hypervisor for KvmHypervisor {
                         "vm-kvm: post-fork entropy seal failed, restore aborted: {e}"
                     )));
                 }
-                eprintln!(
-                    "vm-kvm: WARNING post-fork reseed failed (opted out of seal): {e}"
-                );
+                eprintln!("vm-kvm: WARNING post-fork reseed failed (opted out of seal): {e}");
             }
         }
         let endpoints = Self::runtime_endpoints(&runtime);
