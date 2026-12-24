@@ -86,12 +86,8 @@ fn run_inner() {
     let sandbox_id = "nvtest_end2";
 
     let policy = GuestNetworkPolicy::default();
-    let mut sandbox = NetworkSandbox::create(
-        &policy,
-        sandbox_id,
-        Box::new(SystemCommandRunner::default()),
-    )
-    .expect("NetworkSandbox::create must succeed in a fresh netns");
+    let mut sandbox = NetworkSandbox::create(&policy, sandbox_id, Box::new(SystemCommandRunner))
+        .expect("NetworkSandbox::create must succeed in a fresh netns");
 
     // 1. Interface was created.
     let iface = sandbox.iface().to_owned();

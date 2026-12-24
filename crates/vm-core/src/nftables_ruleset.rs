@@ -183,6 +183,22 @@ pub fn generate_ruleset(
         .unwrap();
     }
 
+    // --- New-connection rate cap ---
+    // Drops NEW outbound TCP connections above the configured rate,
+    // regardless of allow-list. Protects the host NAT state table
+    // and operator conntrack from a burst of fan-out from one
+    // sandbox. Placed before the allow-list so an allow-listed
+    // destination also obeys the cap.
+    if let Some(rate) = policy.new_tcp_conns_per_sec {
+        writeln!(
+            out,
+            "add rule inet {t} forward_egress iifname \"{iface}\" \
+             ct state new limit rate over {rate}/second counter drop \
+             comment \"new-conn-rate\""
+        )
+        .unwrap();
+    }
+
     // --- Allow-list: CIDR/IP entries only (DNS pre-resolved by egress_gate) ---
     for entry in &policy.allow_destinations {
         match entry {
@@ -445,6 +461,35 @@ mod tests {
         assert!(generate_ruleset(&p, &tn(), "nanovm-tap-01").is_ok());
         assert!(generate_ruleset(&p, &tn(), "eth0").is_ok());
         assert!(generate_ruleset(&p, &tn(), "a_b-c").is_ok());
+    }
+
+    #[test]
+    fn new_tcp_conns_per_sec_emits_rate_rule_before_allow_list() {
+        let p = GuestNetworkPolicy {
+            allow_destinations: vec![AllowedDestination::Ipv4Cidr {
+                addr: Ipv4Addr::new(93, 184, 216, 0),
+                prefix: 24,
+                ports: vec![443],
+            }],
+            new_tcp_conns_per_sec: Some(20),
+            ..Default::default()
+        };
+        let rs = generate_ruleset(&p, &tn(), "nanovm-tap-01").unwrap();
+        let rate_idx = rs.find("new-conn-rate").expect("rate rule emitted");
+        let allow_idx = rs.find("allow-list").expect("allow-list emitted");
+        assert!(
+            rate_idx < allow_idx,
+            "rate rule must precede allow-list so an allow-listed dest still obeys the cap"
+        );
+        assert!(rs.contains("ct state new limit rate over 20/second"));
+    }
+
+    #[test]
+    fn no_rate_rule_when_new_conns_cap_unset() {
+        let p = GuestNetworkPolicy::default();
+        let rs = generate_ruleset(&p, &tn(), "nanovm-tap-01").unwrap();
+        assert!(!rs.contains("new-conn-rate"));
+        assert!(!rs.contains("limit rate over"));
     }
 
     #[test]
