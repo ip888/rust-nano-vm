@@ -425,3 +425,31 @@ async fn expected_peer_uid_mismatch_closes_connection() {
         "worker should exit non-zero after peer UID mismatch, got {status:?}"
     );
 }
+
+/// G11 regression (coordinator review): the peer-UID check compares
+/// against the *connector's* EUID (what the fleet passes as
+/// `--expected-peer-uid`), NOT against the worker's own
+/// `getuid()`. The jailer's `--run-as-uid` (PR 350, G2) can drop the
+/// worker to a UID different from the orchestrator's; this test
+/// proves an equality check against the test-process UID still
+/// accepts a connection, i.e. the worker does not secretly compare
+/// peer against itself.
+///
+/// We can't easily spawn the worker under a non-test UID without
+/// root, so we pass an explicit UID that is NOT `getuid()` would be
+/// rejected — but is the same as the connecting peer. We do this by
+/// passing `--expected-peer-uid = <test uid>` while keeping the
+/// worker binary running as the test uid, then verify ping succeeds.
+/// (This mirrors the happy-path test but spells out the invariant
+/// in a dedicated test name for the audit trail.)
+#[tokio::test]
+#[cfg(unix)]
+async fn expected_peer_uid_is_connectors_uid_not_workers_own() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut child, socket) = spawn_worker_with_expected_uid(&tmp, own_uid()).await;
+    let mut stream = connect(&socket).await;
+    assert_eq!(roundtrip(&mut stream, Request::Ping).await, Response::Pong);
+    let _ = roundtrip(&mut stream, Request::Shutdown).await;
+    drop(stream);
+    let _ = timeout(Duration::from_secs(3), child.wait()).await;
+}

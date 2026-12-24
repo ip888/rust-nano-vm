@@ -103,6 +103,14 @@ async fn main() -> anyhow::Result<()> {
     // mode bits alone don't prove the caller is the orchestrator.
     // `tokio::net::UnixStream::peer_cred` wraps `getsockopt(SO_PEERCRED)`
     // on Linux.
+    //
+    // IMPORTANT: the check compares the connector's EUID (what
+    // SO_PEERCRED latches at connect(2) time) against the EUID the
+    // *fleet* told us to expect via `--expected-peer-uid`. This worker
+    // may be running under a *different* EUID than the fleet (jailer's
+    // `--run-as-uid` from PR 350, G2), and that is fine: the identity
+    // we want to prove is the identity of whoever is talking to us, not
+    // our own. We never compare against `getuid()` of this process.
     match stream.peer_cred() {
         Ok(cred) => {
             let peer_uid = cred.uid();
