@@ -25,6 +25,7 @@ use std::time::Instant;
 
 use axum::{
     extract::{rejection::JsonRejection, Extension, State},
+    http::HeaderMap,
     Json,
 };
 use serde::{Deserialize, Serialize};
@@ -32,7 +33,9 @@ use vm_core::{GuestExecRequest, Hypervisor, SnapshotId, VmId};
 
 use crate::auth::{require_role, OrgId, Role};
 use crate::error::ApiError;
-use crate::routes::AppState;
+use crate::routes::{
+    check_dunning_or_402, extract_bearer, resolve_tier_limits, token_fingerprint, AppState,
+};
 
 /// Per-action payload. `#[serde(tag = "action")]` makes the request
 /// body a tagged union — the discriminator is a sibling field of the
@@ -225,6 +228,7 @@ pub(crate) async fn sandbox_invoke(
     State(state): State<AppState>,
     Extension(org): Extension<OrgId>,
     Extension(role): Extension<Role>,
+    headers: HeaderMap,
     body: Result<Json<SandboxInvokeRequest>, JsonRejection>,
 ) -> Result<Json<SandboxResult>, ApiError> {
     require_role(role, Role::Developer)?;
@@ -237,6 +241,44 @@ pub(crate) async fn sandbox_invoke(
     state
         .ownership()
         .require_snapshot_access(snapshot_id, &org)?;
+
+    // Sandbox fork is a metered operation just like `/v1/snapshots/
+    // :id/fork`: it spins a warm or cold restore from a snapshot and
+    // burns the same compute slot. Without the quota + dunning gate,
+    // a Starter-tier or past-due org could bypass metering by calling
+    // `/sandbox/invoke` instead of `/fork`. Same gate shape as
+    // `fork_snapshot`, with the same ordering (dunning before quota).
+    check_dunning_or_402(&state, &org)?;
+    let bearer = extract_bearer(&headers);
+    if let Err(retry_after_secs) = state.fork_quota().try_acquire(bearer.as_deref()) {
+        let fp = bearer
+            .as_deref()
+            .map(token_fingerprint)
+            .unwrap_or_else(|| "anonymous".to_owned());
+        state.metrics().record_throttled(&fp, org.as_str());
+        return Err(ApiError::TooManyRequests {
+            code: "fork_quota_exceeded",
+            message: format!("fork quota exceeded; retry after {retry_after_secs} second(s)"),
+            retry_after_secs,
+        });
+    }
+    let (tier_rps, tier_burst) = resolve_tier_limits(&state, &org);
+    if let Err(retry_after_secs) =
+        state
+            .fork_quota()
+            .try_acquire_org(org.as_str(), tier_rps, tier_burst)
+    {
+        let fp = bearer
+            .as_deref()
+            .map(token_fingerprint)
+            .unwrap_or_else(|| "anonymous".to_owned());
+        state.metrics().record_throttled(&fp, org.as_str());
+        return Err(ApiError::TooManyRequests {
+            code: "fork_quota_exceeded",
+            message: format!("org fork quota exceeded; retry after {retry_after_secs} second(s)"),
+            retry_after_secs,
+        });
+    }
 
     let started = Instant::now();
     let (handle, cold_start) = match state.warm_pool().take(snapshot_id) {

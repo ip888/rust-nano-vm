@@ -124,8 +124,20 @@ impl AuditLog {
     /// fresh chain at `seq=1`.
     pub fn open(path: impl AsRef<Path>) -> std::io::Result<Self> {
         let path = path.as_ref().to_path_buf();
+        // G14: resume the hash chain from the on-disk tail so a crash
+        // or `logrotate --copytruncate` does not reset `seq`.
         let resumed = resume_chain_from(&path);
-        let file = OpenOptions::new().create(true).append(true).open(&path)?;
+        // Audit records do not carry raw bearer tokens (see
+        // `token_fingerprint`), but they do name every org + request
+        // path that mutated state. A 0600 mode keeps that metadata
+        // out of reach of other UIDs on a shared host. Existing files
+        // keep their current mode — the operator chose it.
+        use std::os::unix::fs::OpenOptionsExt;
+        let file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .mode(0o600)
+            .open(&path)?;
         Ok(Self {
             inner: Some(Arc::new(Mutex::new(file))),
             path: Some(path),
@@ -668,6 +680,17 @@ mod tests {
         if let Some(v) = prev {
             std::env::set_var("NANOVM_AUDIT_LOG", v);
         }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn open_creates_file_with_mode_0600() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("audit.jsonl");
+        let _log = AuditLog::open(&path).unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "audit log must be 0600, got {mode:o}");
     }
 
     #[test]

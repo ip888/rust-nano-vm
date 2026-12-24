@@ -466,18 +466,27 @@ block; "Low" is hygiene.
   wrong-filter kill in production. The flip will come in a
   follow-up PR once the self-hosted KVM runner is in place.
 - **G4 — No post-fork entropy injection and no post-fork
-  secret-rotation hook.** _Status: **prepared, not closed.**_
-  The mechanism landed in PR #352 (vsock RPCs `ReseedEntropy` +
-  `NotifyFork`; guest-agent writes host-sourced entropy into
-  `/dev/urandom` and forces a CRNG reseed via `RNDRESEEDCRNG`;
-  atomic `/run/nanovm/fork_id` update for userspace PRNG
-  re-seeding). On production today the hook is a no-op because
-  the snapshot path refuses VMs with a vsock device
-  (`crates/vm-kvm/src/lib.rs:1987-1992`); G4 only closes once
-  **either** snapshot-with-vsock lands **or** a VMGenID virtio
-  device lands. See `docs/fork-entropy-design.md` for the
-  comparison and recommendation. Section 6.4 remains the tenant
-  contract until then.
+  secret-rotation hook.** _Status: **partially mitigated** (moves
+  to Medium)._ The mechanism landed in [PR #352](https://github.com/ip888/rust-nano-vm/pull/352):
+  vsock RPCs `ReseedEntropy` + `NotifyFork`; guest-agent writes
+  host-sourced entropy into `/dev/urandom` and forces a CRNG
+  reseed via `RNDRESEEDCRNG`; atomic `/run/nanovm/fork_id` update
+  for userspace PRNG re-seeding.
+  [PR #363](https://github.com/ip888/rust-nano-vm/pull/363) lifted
+  the `snapshot()` refusal for a **quiescent** vsock device:
+  snapshot captures `MmioTransport` register state and listener
+  ports to `vsock.json`, restore rebuilds `VsockBackend` from it,
+  and the `post_fork_reseed` hook now actually runs on forks of
+  such snapshots. The common "boot → snapshot before the agent
+  connects → fork" path is covered end-to-end.
+  **Remaining gap:** live-connection snapshots (serializing the
+  `ConnectionTable`, packet deques and queue cursors mid-flight)
+  are still refused with a clear message. A VMGenID virtio-mmio
+  device is also a planned follow-up as defence in depth, so the
+  kernel-CRNG half of G4 has a zero-RTT path independent of the
+  agent. See `docs/fork-entropy-design.md` for the full design.
+  Section 6.4 remains the tenant contract until live-connection
+  snapshots land.
 - **G15 — Auth-off mode grants anonymous callers `Admin`.**
   _Status: **RESOLVED** by [PR #351](https://github.com/ip888/rust-nano-vm/pull/351) (merged 2026-12-23)._
   When `NANOVM_API_TOKENS` is empty (common for local dev, and the
