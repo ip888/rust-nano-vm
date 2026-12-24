@@ -288,6 +288,52 @@ async fn unknown_resource_404s_are_byte_identical_across_kinds() {
     assert_eq!(body_v["error"]["message"], "resource not found");
 }
 
+/// G12 (cross-org): a VM owned by another org must render as the
+/// same generic 404 body as a VM that does not exist. Otherwise the
+/// 403 shape would prove the id is real — exactly the oracle G12 is
+/// meant to close.
+#[tokio::test]
+async fn cross_org_access_404_is_identical_to_unknown_vm() {
+    let app = app_with_two_orgs();
+
+    // acme creates a VM that is real on the backend.
+    let (s, created) = send_with(
+        app.clone(),
+        Method::POST,
+        "/v1/vms",
+        Some(json!({})),
+        Some("acme-token"),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED);
+    let acme_vm_id = created["id"].as_u64().unwrap();
+
+    // globex probes acme's real id → must look the same as probing a
+    // genuinely unknown id.
+    let (status_cross, body_cross) = send_with(
+        app.clone(),
+        Method::GET,
+        &format!("/v1/vms/{acme_vm_id}"),
+        None,
+        Some("globex-token"),
+    )
+    .await;
+    let (status_unknown, body_unknown) = send_with(
+        app,
+        Method::GET,
+        "/v1/vms/99999",
+        None,
+        Some("globex-token"),
+    )
+    .await;
+    assert_eq!(status_cross, StatusCode::NOT_FOUND);
+    assert_eq!(status_unknown, StatusCode::NOT_FOUND);
+    assert_eq!(
+        body_cross, body_unknown,
+        "cross-org vs unknown-id 404 bodies MUST be byte-identical (G12)"
+    );
+}
+
 // --- Listing -----
 
 #[tokio::test]
@@ -2134,7 +2180,10 @@ async fn warm_pool_drains_on_snapshot_delete() {
 // Two orgs share one control plane. Each org has its own token. We
 // verify: each org sees only its own VMs and snapshots, and any
 // cross-org operation (start/stop/destroy/fork/exec/file ops on a
-// foreign id) returns 403 `cross_org` rather than leaking existence.
+// foreign id) returns 404 `not_found` rather than leaking existence.
+// G12: cross-org access renders as 404 on the wire so the body
+// doesn't prove the id exists; the detailed `cross_org` reason stays
+// in server logs via `error.rs`'s `detail_*` fields.
 
 fn app_with_two_orgs() -> Router {
     let tokens = ApiTokens::with_orgs([
@@ -2179,8 +2228,8 @@ async fn multi_tenant_create_vm_records_owning_org() {
         Some("globex-token"),
     )
     .await;
-    assert_eq!(s, StatusCode::FORBIDDEN);
-    assert_eq!(b["error"]["code"], "cross_org");
+    assert_eq!(s, StatusCode::NOT_FOUND);
+    assert_eq!(b["error"]["code"], "not_found");
 }
 
 #[tokio::test]
@@ -2244,8 +2293,8 @@ async fn multi_tenant_cross_org_destroy_is_forbidden() {
         Some("globex-token"),
     )
     .await;
-    assert_eq!(status, StatusCode::FORBIDDEN);
-    assert_eq!(body["error"]["code"], "cross_org");
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(body["error"]["code"], "not_found");
 }
 
 #[tokio::test]
@@ -2299,8 +2348,8 @@ async fn multi_tenant_snapshot_inherits_creator_org() {
         Some("globex-token"),
     )
     .await;
-    assert_eq!(s, StatusCode::FORBIDDEN);
-    assert_eq!(b["error"]["code"], "cross_org");
+    assert_eq!(s, StatusCode::NOT_FOUND);
+    assert_eq!(b["error"]["code"], "not_found");
 }
 
 #[tokio::test]
@@ -2346,7 +2395,7 @@ async fn multi_tenant_forked_vm_belongs_to_forker_org() {
     .await;
     let forked_vm_id = fork["vm"]["id"].as_u64().unwrap();
 
-    // globex can't touch it.
+    // globex can't touch it — G12 renders as 404 not 403.
     let (s, _) = send_with(
         app,
         Method::GET,
@@ -2355,7 +2404,7 @@ async fn multi_tenant_forked_vm_belongs_to_forker_org() {
         Some("globex-token"),
     )
     .await;
-    assert_eq!(s, StatusCode::FORBIDDEN);
+    assert_eq!(s, StatusCode::NOT_FOUND);
 }
 
 // ===================== POST /v1/sandbox/invoke ========================
@@ -3016,8 +3065,8 @@ async fn sandbox_invoke_rejects_cross_org_snapshot() {
         Some("globex-tok"),
     )
     .await;
-    assert_eq!(status, StatusCode::FORBIDDEN);
-    assert_eq!(body["error"]["code"], "cross_org");
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(body["error"]["code"], "not_found");
 }
 
 #[tokio::test]
@@ -3053,8 +3102,8 @@ async fn exec_stream_rejects_cross_org_vm() {
         Some("globex-tok"),
     )
     .await;
-    assert_eq!(status, StatusCode::FORBIDDEN);
-    assert_eq!(body["error"]["code"], "cross_org");
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(body["error"]["code"], "not_found");
 }
 
 // -------- CORS -----------------------------------------------------

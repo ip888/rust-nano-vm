@@ -117,9 +117,12 @@ pub(crate) enum ApiError {
         /// Human-readable detail surfaced to the client.
         message: String,
     },
-    /// Resource not found, with a caller-supplied stable code so
-    /// callers can distinguish (e.g. `"snapshot_not_in_store"` vs.
-    /// `"unknown_snapshot"`). Renders as 404.
+    /// Resource not found. The caller-supplied `code` is preserved
+    /// as an operator-only `detail_code` log field. **On the wire,
+    /// every `NotFound` renders as the generic G12 envelope
+    /// `{"error":{"code":"not_found","message":"resource not found"}}`
+    /// — callers can NOT distinguish `snapshot_not_in_store` from
+    /// `unknown_snapshot` or `cross_org` from the response body.**
     NotFound {
         /// Stable machine-readable code.
         code: &'static str,
@@ -231,7 +234,7 @@ impl IntoResponse for ApiError {
                     // the response body as an existence oracle.
                     // Keep the specific detail in logs only.
                     VmError::UnknownVm(_) | VmError::UnknownSnapshot(_) => {
-                        tracing::debug!(reason = %detail, "rendering 404 as generic not_found (G12)");
+                        tracing::info!(reason = %detail, "rendering 404 as generic not_found (G12)");
                         (
                             StatusCode::NOT_FOUND,
                             "not_found",
@@ -260,7 +263,7 @@ impl IntoResponse for ApiError {
             // The `code` the caller supplied at the error site is
             // preserved as a `detail_reason` log field only.
             ApiError::NotFound { code, message } => {
-                tracing::debug!(
+                tracing::info!(
                     detail_code = code,
                     detail_message = %message,
                     "rendering 404 as generic not_found (G12)"
