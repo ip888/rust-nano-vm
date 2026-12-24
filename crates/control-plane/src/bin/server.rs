@@ -17,6 +17,11 @@
 //!   `/v1/snapshots/import` return 501.
 //! - `NANOVM_S3_ENDPOINT` — custom S3 endpoint for MinIO / R2 / Wasabi.
 //!   Read by the S3 backend when constructed.
+//! - `NANOVM_SNAPSHOT_SIGNING_KEY` — base64-encoded HMAC-SHA256 key
+//!   (≥ 32 bytes decoded). When set, every snapshot put signs the
+//!   manifest and every get verifies it; unsigned snapshots are
+//!   refused. See `docs/signed-releases.md § Snapshot manifest
+//!   signing` (threat-model G10). Unset → unsigned, as today.
 //! - `NANOVM_LOG_FORMAT` — `text` (default) for human-friendly logs, or
 //!   `json` for newline-delimited structured logs aimed at log
 //!   aggregators (Loki / Datadog / CloudWatch / OpenSearch). Set to
@@ -279,6 +284,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     match &snapshot_store {
         Some(s) => info!(uri = %s.display(), "durable snapshot store enabled"),
         None => info!("durable snapshot store disabled (set NANOVM_SNAPSHOT_STORE to enable)"),
+    }
+
+    // G10: validate NANOVM_SNAPSHOT_SIGNING_KEY at startup so a weak
+    // or malformed key fails loudly here rather than on the first
+    // snapshot read/write. The snapshot crate itself re-reads the
+    // env on each put/get so a rotated key takes effect without a
+    // restart.
+    match snapshot::signing::env_key().map_err(|e| -> Box<dyn std::error::Error> { e.into() })? {
+        Some(key) => info!(
+            key_bytes = key.len(),
+            "snapshot manifest signing enabled (NANOVM_SNAPSHOT_SIGNING_KEY)"
+        ),
+        None => info!(
+            "snapshot manifest signing disabled \
+             (set NANOVM_SNAPSHOT_SIGNING_KEY to a base64-encoded 32+ byte key to enable)"
+        ),
     }
 
     // Persistent ownership map when NANOVM_OWNERSHIP_STORE is set;

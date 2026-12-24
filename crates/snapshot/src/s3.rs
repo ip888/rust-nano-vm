@@ -319,6 +319,15 @@ impl SnapshotStore for S3SnapshotStore {
             .map_err(|_| StoreError::Network("snapshot publication lock poisoned".to_owned()))?;
         let mut manifest = Manifest::read_from_dir(src_dir)?;
         manifest.snapshot_id = snap_id;
+        // G10: fail-closed — if signing is enabled, sign the manifest
+        // over the local source memory.cow BEFORE serializing. A
+        // misconfiguration (signing enabled but no backing file in
+        // src_dir) refuses the publish rather than silently committing
+        // an unsigned manifest that the matching get() will reject
+        // with MissingSignature.
+        if let Some(key) = crate::signing::env_key()? {
+            crate::signing::sign_manifest(&mut manifest, src_dir, &key)?;
+        }
         let manifest_bytes = manifest.to_json_pretty()?;
         let mut artifacts = Vec::new();
         for entry in fs::read_dir(src_dir)? {

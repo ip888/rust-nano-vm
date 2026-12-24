@@ -114,15 +114,18 @@ preserved on the `pre-java-pivot` branch.
   - `Admin` — enforced on `POST /v1/keys`, `DELETE /v1/keys/:id`
     (`crates/control-plane/src/keys.rs:79,117`), and billing
     (`crates/control-plane/src/billing.rs:1612`).
-  - `Developer+` — enforced on `DELETE /v1/vms/:id` and
-    `DELETE /v1/snapshots/:id`
-    (`crates/control-plane/src/routes.rs:1019,1495`).
-  - All other authenticated endpoints (including `fork`,
-    `sandbox invoke`, VM create, snapshot create, list) are
-    gated only by `require_token`; any authenticated role reaches
-    them. `Viewer` is effectively the floor rather than an
-    explicitly checked bound. Adding a `require_role(Role::Viewer)`
-    on the remaining mutating routes is tracked as _G16_ below.
+  - `Developer+` — enforced on `DELETE /v1/vms/:id`,
+    `DELETE /v1/snapshots/:id`, and (added by [PR #351](https://github.com/ip888/rust-nano-vm/pull/351))
+    `POST /v1/vms`, `POST /v1/vms/:id/snapshot`,
+    `POST /v1/snapshots/:id/restore`,
+    `POST /v1/snapshots/:id/fork`, `POST /v1/sandbox/invoke`
+    (`crates/control-plane/src/routes.rs`,
+    `crates/control-plane/src/sandbox.rs`).
+  - All other authenticated endpoints (list, read, exec, health,
+    usage, runtime-token listing) are gated only by
+    `require_token`; any authenticated role reaches them.
+    `Viewer` is the effective floor there. See _G16_ below for
+    the history.
 - **Runtime-issued tokens.** `POST /v1/keys` mints a 256-bit token
   (`/dev/urandom` → base64url, `nv_` prefix) that is shown once.
   (`crates/control-plane/src/auth.rs:756`,
@@ -463,20 +466,67 @@ block; "Low" is hygiene.
   wrong-filter kill in production. The flip will come in a
   follow-up PR once the self-hosted KVM runner is in place.
 - **G4 — No post-fork entropy injection and no post-fork
-  secret-rotation hook.** _Status: **prepared, not closed.**_
-  The mechanism landed in PR #352 (vsock RPCs `ReseedEntropy` +
-  `NotifyFork`; guest-agent writes host-sourced entropy into
-  `/dev/urandom` and forces a CRNG reseed via `RNDRESEEDCRNG`;
-  atomic `/run/nanovm/fork_id` update for userspace PRNG
-  re-seeding). On production today the hook is a no-op because
-  the snapshot path refuses VMs with a vsock device
-  (`crates/vm-kvm/src/lib.rs:1987-1992`); G4 only closes once
-  **either** snapshot-with-vsock lands **or** a VMGenID virtio
-  device lands. See `docs/fork-entropy-design.md` for the
-  comparison and recommendation. Section 6.4 remains the tenant
-  contract until then.
-- **G15 — Auth-off mode grants anonymous callers `Admin`.** When
-  `NANOVM_API_TOKENS` is empty (common for local dev, and the
+  secret-rotation hook.** _Status: **partially mitigated** (moves
+  to Medium)._ The mechanism landed in [PR #352](https://github.com/ip888/rust-nano-vm/pull/352):
+  vsock RPCs `ReseedEntropy` + `NotifyFork`; guest-agent writes
+  host-sourced entropy into `/dev/urandom` and forces a CRNG
+  reseed via `RNDRESEEDCRNG`; atomic `/run/nanovm/fork_id` update
+  for userspace PRNG re-seeding.
+  [PR #363](https://github.com/ip888/rust-nano-vm/pull/363) lifted
+  the `snapshot()` refusal for a **quiescent** vsock device:
+  snapshot captures `MmioTransport` register state and listener
+  ports to `vsock.json`, restore rebuilds `VsockBackend` from it,
+  and the `post_fork_reseed` hook now actually runs on forks of
+  such snapshots. The common "boot → snapshot before the agent
+  connects → fork" path is covered end-to-end.
+  **Fail-closed seal:** `VmConfig::require_fork_entropy_seal`
+  defaults to `true`, so a `restore()` whose `ReseedEntropy` +
+  `NotifyFork` RPCs do not complete tears the VM down and
+  surfaces a `VmError::Backend("post-fork entropy seal failed…")`,
+  so no caller can interact with — exec into, read from — a
+  fork whose seal did not land. Note this does not shrink the
+  pre-seal window itself: the vCPU is spawned before the reseed
+  runs, so the guest kernel and any init that races the agent's
+  vsock connect can still observe pre-snapshot bytes until the
+  RPCs land. Narrowing that window is the job of the planned
+  VMGenID virtio-mmio device (zero-RTT kernel-CRNG reseed) and
+  of the `java-fork-hook` for userspace PRNGs. The opt-out
+  (`false`) is for lab harnesses only and is logged loudly.
+
+  **What is proven and what is unproven.** The fail-closed half
+  of the seal is exercised by `crates/vm-kvm/tests/g4_fork_entropy_seal_boot.rs`
+  (`restore_fails_closed_when_post_fork_reseed_cannot_land`).
+  The happy-path half — that two forks of the same snapshot see
+  different `/dev/urandom` bytes — is **unproven on main
+  today**: slice-1 of Option A still refuses `snapshot()` on a
+  VM with a live vsock connection (`virtio_vsock::VsockDevice::is_quiescent`
+  returns false when the agent is connected), so the acceptance
+  check cannot run end-to-end. The matching cargo test case is
+  `#[ignore]`-gated with that reason and also panics on the
+  slice-1 refusal, so neither a default run nor an explicit
+  `--ignored` run can read as a passing proof.
+
+  **Blast radius for cloud use.** The quiescence requirement
+  also blocks the warm-sandbox fork flow (snapshot a VM whose
+  agent is connected and serving exec RPCs, then fork off that
+  snapshot): the agent connects on boot and keeps the vsock
+  table non-empty, so no post-boot `POST /v1/vms/:id/snapshot`
+  on such a VM succeeds. The pre-warm pool (`sandbox/invoke`)
+  must either snapshot a cold-boot image before the agent
+  connects (narrow race) or wait for Option A slice 2 to land.
+  Closing slice 2 is therefore prioritised ahead of VMGenID and
+  the Java fork hook.
+  **Remaining gap:** live-connection snapshots (serializing the
+  `ConnectionTable`, packet deques and queue cursors mid-flight)
+  are still refused with a clear message. A VMGenID virtio-mmio
+  device is also a planned follow-up as defence in depth, so the
+  kernel-CRNG half of G4 has a zero-RTT path independent of the
+  agent. See `docs/fork-entropy-design.md` for the full design.
+  Section 6.4 remains the tenant contract until live-connection
+  snapshots land.
+- **G15 — Auth-off mode grants anonymous callers `Admin`.**
+  _Status: **RESOLVED** by [PR #351](https://github.com/ip888/rust-nano-vm/pull/351) (merged 2026-12-23)._
+  When `NANOVM_API_TOKENS` is empty (common for local dev, and the
   default for a freshly-deployed Helm release that has not yet been
   configured), the `require_token` middleware falls through without
   requiring a header and injects
@@ -487,48 +537,90 @@ block; "Low" is hygiene.
   (`crates/control-plane/src/auth.rs:800-808`.) The behaviour is
   _documented_ ("useful for local dev; production deployments must
   set `NANOVM_API_TOKENS`") but an enterprise reviewer will still
-  class it as a dangerous default. Mitigation plan: refuse to serve
-  if `NANOVM_API_TOKENS` is empty unless a separate
-  `NANOVM_ALLOW_ANONYMOUS=1` escape hatch is set, and log a WARN at
-  startup in either case.
+  class it as a dangerous default. **PR #351** has
+  `nanovm-control-plane` refuse to start when `NANOVM_API_TOKENS` is
+  empty unless `NANOVM_ALLOW_ANONYMOUS=1` is also set, and wires the
+  Helm chart to emit that flag only on the explicit opt-in
+  `config.apiTokens: "NONE"` shape. Library users of `router()` are
+  unchanged (unit tests, embedded harnesses).
 
 ### Medium
 
 - **G5 — Control plane speaks plaintext HTTP; TLS is deployer-owned.**
   Fine for the Fly / Kubernetes + ingress deployment the Helm chart
-  defaults to, but reviewers will ask about edge cases. Mitigation
-  plan: document the expected ingress contract (TLS version, cipher
-  allow-list, client-cert option) in `docs/production-runbook.md`.
+  defaults to, but reviewers will ask about edge cases.
+  **Status (2026-12-23):** documented. The contract the control plane
+  assumes of the TLS front end — protocol floor, cipher allow-list,
+  HSTS, plaintext redirect, mTLS option, and a worked
+  ingress-nginx example — now lives in
+  [production-runbook.md § TLS and ingress contract](production-runbook.md#tls-and-ingress-contract).
+  Changing the default to terminate TLS inside the control plane
+  would break the Fly and ingress deployment patterns already in use,
+  so this stays an opt-in deployment responsibility rather than a
+  code change.
 - **G6 — Bearer-token comparison is a `HashMap` lookup, not a
-  constant-time compare.** `HashMap<String, TokenEntry>` is keyed by
+  constant-time compare.**
+  _Status: **RESOLVED** by [PR #351](https://github.com/ip888/rust-nano-vm/pull/351) (merged 2026-12-23)._
+  `HashMap<String, TokenEntry>` is keyed by
   the plaintext token. Standard-library `HashMap` uses SipHash with
   a per-process random key, which is already resistant to
   cache-/time-based key-guessing over the network, so we don't
-  consider this exploitable today. Mitigation plan: either switch to
-  a keyed hash of the token (store `BLAKE3(token, host-secret)` and
-  compare constant-time with `subtle::ConstantTimeEq`), or move to an
-  HMAC-based scheme at the same time as persisted runtime tokens.
+  consider this exploitable today. **PR #351** replaces the
+  `HashMap::get` lookup with a linear scan over the configured set
+  using `subtle::ConstantTimeEq`. The scan walks every entry
+  unconditionally (no early `break` on match), so response-time
+  variance reveals neither a shared prefix nor the set size. The
+  `id_to_token` map stays HashMap-keyed by the public `TokenId`
+  (no secret in the key).
 - **G7 — Runtime tokens are in-memory only unless
   `NANOVM_TOKEN_STORE_PATH` is set.** A single-replica restart drops
   every runtime token. The persistence shim exists; multi-replica
-  needs a shared store. Mitigation plan: document the shared-store
-  requirement in the Helm chart notes.
+  needs a shared store. **Status (2026-12-23):** documented. The
+  chart's default `config.tokenStorePath` points at the RWO state
+  volume so single-replica restarts no longer drop tokens; the
+  chart's `NOTES.txt` prints a security warning when the operator
+  sets `replicaCount > 1` without first wiring a shared store
+  (ReadWriteMany PVC, S3-backed sidecar mount, or an external
+  database), because the chart cannot infer the operator's shared
+  storage choice and refuses to render one by default. Multi-replica
+  deployments that mint tokens at runtime must still set
+  `NANOVM_API_TOKENS` (preprovisioned) or point every replica at
+  the same backing store.
 - **G8 — No AppArmor / SELinux profile is shipped.** Defence-in-depth
-  on top of seccomp + cgroups. Mitigation plan: ship an AppArmor
-  profile template under `deploy/apparmor/` that matches the seccomp
-  deny-list and denies filesystem writes outside
-  `/var/lib/nanovm/{snapshots,runtime}/`.
+  on top of seccomp + cgroups.
+  **Status (2026-12-23):** AppArmor templates shipped under
+  [`deploy/apparmor/`](../deploy/apparmor/): one profile for the
+  control plane and a `change_profile`-reached sub-profile for the
+  per-VM worker. Both deny `mount`, `umount`, `pivot_root`, `ptrace`,
+  and every filesystem write outside
+  `/var/lib/nanovm/{snapshots,fleet-snapshots,runtime,audit}/`,
+  `/var/run/nanovm/`, and `/tmp/`. The profiles are not auto-applied
+  — on bare metal the operator loads them with `apparmor_parser`;
+  on Kubernetes they are referenced via the beta annotation or
+  (1.30+) `securityContext.appArmorProfile.type=Localhost`. SELinux
+  equivalent is still a gap; tracked in
+  [`deploy/apparmor/README.md`](../deploy/apparmor/README.md).
 - **G9 — No SBOM in release artefacts yet; no cosign-signed images.**
   Tracked by the Stage 9B sibling PR ("Add signed releases with
   SBOMs"); listed here for cross-reference.
 - **G10 — Snapshot images are not integrity-signed.** The
-  `BackingFileHeader` has a magic, a size check, and (via the
-  manifest) a SHA-256 sum of the image when the orchestrator stores
-  it. There is no cryptographic signature; a host-local attacker can
-  replace a snapshot file and the VMM will happily restore it.
-  Mitigation plan: embed a detached signature (cosign keyless or a
-  per-deployment key) in the snapshot manifest and verify it on
-  restore.
+  `BackingFileHeader` has a magic and a size check; there is no
+  cryptographic integrity. A host-local attacker could replace a
+  snapshot file and the VMM would restore it.
+  **Status (2026-12-23):** opt-in HMAC-SHA256 signing shipped. When
+  `NANOVM_SNAPSHOT_SIGNING_KEY` (base64, ≥ 32 bytes) is set, the
+  `SnapshotStore` put path signs the manifest over the canonical
+  JSON and the memory image's SHA-256, and the get path verifies
+  both in constant time, failing closed on a missing signature.
+  Fields live on `Manifest` (`memory_cow_sha256`, `signature`) with
+  serde defaults, so older unsigned snapshots parse unchanged for
+  deployments that have not opted in. See
+  [`crates/snapshot/src/signing.rs`](../crates/snapshot/src/signing.rs)
+  and
+  [`signed-releases.md § Snapshot manifest signing`](signed-releases.md#snapshot-manifest-signing).
+  A keyless cosign or per-deployment-key asymmetric variant is still
+  a follow-up — the shared-secret HMAC closes the host-local-tamper
+  case but does not bind the signer's identity.
 
 ### Low
 
@@ -547,16 +639,22 @@ block; "Low" is hygiene.
   hash-chain.** A local root can rewrite history. Streaming to the
   configured HTTP sink (already supported) in parallel closes this
   for the honest-sink-operator case.
-- **G16 — RBAC floor is implicit.** `require_role` is called on the
+- **G16 — RBAC floor is implicit.**
+  _Status: **RESOLVED** by [PR #351](https://github.com/ip888/rust-nano-vm/pull/351) (merged 2026-12-23)._
+  `require_role` is called on the
   admin and developer surfaces (see §4.1) but not on the rest of
   the `/v1/*` tree, so there is no explicit "Viewer or higher"
   gate. The effect is that any authenticated token reaches
   `fork` / `sandbox invoke` / VM create / snapshot create, which is
   the intended policy today — but if a role lower than `Viewer` is
   ever added, or the middleware is accidentally replaced with a
-  shim that forgets to inject the role, the gap is silent.
-  Mitigation plan: add an explicit `require_role(Role::Viewer)`
-  guard on every mutating route in `routes.rs`.
+  shim that forgets to inject the role, the gap is silent. **PR
+  #351** adds `require_role(Role::Developer)` to `POST /v1/vms`,
+  `POST /v1/vms/:id/snapshot`, `POST /v1/snapshots/:id/restore`,
+  `POST /v1/snapshots/:id/fork`, and `POST /v1/sandbox/invoke` —
+  raising the floor to `Developer` on routes that execute guest
+  code or allocate backend resources, matching the role
+  descriptions in `docs/rbac.md`.
 
 ## 8. Items we deliberately do NOT treat as mitigations
 
@@ -576,3 +674,7 @@ block; "Low" is hygiene.
   argument-level filtering, G2's rootfs isolation, and G3's
   default-on flip are still open and need a real-KVM host to
   validate.
+- 2026-12-23: G6 (constant-time token compare), G15 (fail-closed on
+  empty `NANOVM_API_TOKENS`) and G16 (`Developer` floor on the mutating
+  route set) **resolved** by [PR #351](https://github.com/ip888/rust-nano-vm/pull/351)
+  (merged 2026-12-23).
