@@ -1,5 +1,17 @@
 # Guest network policy
 
+> **Status — not live in production (2026-12-24).**
+> Outside-network access, the bandwidth/connection caps and the
+> per-tenant byte counters described below are **not wired to real
+> packets yet**. The shipping smoltcp backend has no route off the
+> host; a guest cannot reach the internet, cloud metadata, host
+> loopback, or other tenants, because no NAT or TAP path exists.
+> The policy type, hard block-list, egress gate and nftables
+> generator are in place, so the planned TAP+nftables datapath
+> (`docs/egress-datapath-design.md`) cannot ship without consulting
+> them. Operators who turn on real egress before that datapath
+> lands are on their own.
+
 This document describes how `rust-nano-vm` controls what a sandbox VM
 can reach on the host network. It is the companion design doc for
 `crates/vm-core/src/net_policy.rs`.
