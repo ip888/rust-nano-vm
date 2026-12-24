@@ -136,6 +136,10 @@ pub struct AppState {
     /// Read once at startup from `NANOVM_DEFAULT_*` env vars. Empty by
     /// default so existing tests + mock deploys keep working.
     vm_defaults: crate::api::VmConfigDefaults,
+    /// Per-org hard caps (concurrent VMs). Read from env at startup
+    /// via [`crate::org_limits::OrgLimits::from_env`]; default is
+    /// unlimited so existing deployments keep working byte-for-byte.
+    org_limits: crate::org_limits::OrgLimits,
 }
 
 impl std::fmt::Debug for AppState {
@@ -186,6 +190,7 @@ impl AppState {
             #[cfg(feature = "billing")]
             billing: None,
             vm_defaults: crate::api::VmConfigDefaults::default(),
+            org_limits: crate::org_limits::OrgLimits::from_env(),
         }
     }
 
@@ -195,6 +200,13 @@ impl AppState {
     /// on a KVM image with bundled kernel + rootfs.
     pub fn with_vm_defaults(mut self, defaults: crate::api::VmConfigDefaults) -> Self {
         self.vm_defaults = defaults;
+        self
+    }
+
+    /// Install per-org hard caps (concurrent VMs). Default is
+    /// unlimited; use this in tests to avoid env juggling.
+    pub fn with_org_limits(mut self, limits: crate::org_limits::OrgLimits) -> Self {
+        self.org_limits = limits;
         self
     }
 
@@ -761,6 +773,7 @@ async fn create_vm(
     body: Result<Json<CreateVmRequest>, JsonRejection>,
 ) -> Result<(StatusCode, Json<VmHandleDto>), ApiError> {
     require_role(role, Role::Developer)?;
+    state.org_limits.enforce_vm_cap(&state.ownership, &org)?;
     let Json(req) = body?;
     // Server-side defaults (from `NANOVM_DEFAULT_*`) fill any field the
     // request left unset. For `kernel`/`rootfs` a set field wins over
@@ -1171,6 +1184,7 @@ async fn restore_snapshot(
     id: Result<Path<u64>, PathRejection>,
 ) -> Result<(StatusCode, Json<VmHandleDto>), ApiError> {
     require_role(role, Role::Developer)?;
+    state.org_limits.enforce_vm_cap(&state.ownership, &org)?;
     let Path(id) = id?;
     let snap_id = SnapshotId(id);
     state.ownership.require_snapshot_access(snap_id, &org)?;
@@ -1210,6 +1224,7 @@ async fn fork_snapshot(
     headers: HeaderMap,
 ) -> Result<(StatusCode, Json<ForkResponseDto>), ApiError> {
     require_role(role, Role::Developer)?;
+    state.org_limits.enforce_vm_cap(&state.ownership, &org)?;
     let Path(id) = id?;
     let snap_id = SnapshotId(id);
     state.ownership.require_snapshot_access(snap_id, &org)?;
