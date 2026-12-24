@@ -38,16 +38,25 @@
 //! cache whose total size is bounded by its own configuration, not
 //! by any per-tenant knob.
 //!
-//! Environment variable:
+//! Environment variables:
 //!
 //! - `NANOVM_MAX_VMS_PER_ORG` — positive integer. When set, an org
 //!   that already owns `N` VMs can't create an `N+1`-th via the
 //!   three admission handlers above; each returns `429` with
 //!   `code: "vm_concurrency_cap_exceeded"` and `Retry-After: 10`.
+//! - `NANOVM_MAX_SNAPSHOTS_PER_ORG` — positive integer. When set,
+//!   `POST /v1/vms/:id/snapshot` returns `429` with
+//!   `code: "snapshot_count_cap_exceeded"` once the caller's org
+//!   already retains that many snapshots. This is the **count**
+//!   half of production-readiness.md §6.2; a byte-level cap will
+//!   come when the snapshot store exposes per-snapshot sizes.
 //!
-//! This is the admission half of production-readiness.md §6.3
-//! (per-org concurrent-VM cap). The storage cap (§6.2) and egress
-//! cap (§6.4 — owned by the network thread) ship in separate PRs.
+//! Both caps fail CLOSED on a set-but-unparseable env value
+//! (operator typo) and fail OPEN on unset / empty / `0`.
+//!
+//! This is the admission half of production-readiness.md §6.2 and
+//! §6.3. The egress cap (§6.4 — owned by the network thread) ships
+//! separately.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -56,39 +65,45 @@ use crate::auth::OrgId;
 use crate::error::ApiError;
 use crate::ownership::OwnershipMap;
 
-/// Per-org hard caps, plus an in-flight reservation counter that
-/// closes the TOCTOU window between the cap check and
-/// `ownership.record_vm`. Cheap to clone — shares a single
-/// `Arc<Mutex<..>>`.
+/// Per-org hard caps, plus per-kind in-flight reservation counters
+/// that close the TOCTOU window between the cap check and the
+/// ownership-map write. Cheap to clone — shares one `Arc<Mutex<..>>`
+/// per cap.
 #[derive(Debug, Clone, Default)]
 pub struct OrgLimits {
     /// Maximum concurrent VMs any one org is allowed to hold.
     /// `None` = unlimited.
     max_vms_per_org: Option<u32>,
-    /// Count of reservations outstanding per org: VMs that passed
-    /// the cap check but haven't yet been inserted into the
-    /// ownership map. Decremented when the [`VmReservation`] guard
-    /// is dropped; consumed (not decremented) when the handler
-    /// calls [`VmReservation::consume`] after
+    /// Maximum snapshots any one org is allowed to retain. `None`
+    /// = unlimited. This is the count half of a storage cap; a
+    /// byte-level cap (§6.2 of production-readiness.md) will come
+    /// when the snapshot store exposes per-snapshot sizes.
+    max_snapshots_per_org: Option<u32>,
+    /// Reservations outstanding per org for the VM cap. Decremented
+    /// when the [`OrgReservation`] guard is dropped; consumed when
+    /// the handler calls [`OrgReservation::consume`] after
     /// `ownership.record_vm`.
-    in_flight: Arc<Mutex<HashMap<String, u32>>>,
+    vm_in_flight: Arc<Mutex<HashMap<String, u32>>>,
+    /// Reservations outstanding per org for the snapshot cap.
+    snapshot_in_flight: Arc<Mutex<HashMap<String, u32>>>,
 }
 
-/// RAII guard returned by [`OrgLimits::enforce_vm_cap`]. Represents
-/// one slot the org is allowed to use. Decrements the in-flight
-/// counter on `drop` unless [`Self::consume`] was called first.
+/// RAII guard returned by [`OrgLimits::enforce_vm_cap`] or
+/// [`OrgLimits::enforce_snapshot_cap`]. Represents one slot the org
+/// is allowed to use. Decrements the in-flight counter on `drop`
+/// unless [`Self::consume`] was called first.
 #[must_use = "a reservation that isn't consumed is treated as abandoned"]
 #[derive(Debug)]
-pub struct VmReservation {
+pub struct OrgReservation {
     in_flight: Arc<Mutex<HashMap<String, u32>>>,
     org_key: Option<String>,
 }
 
-impl VmReservation {
-    /// Mark this reservation as persisted by
-    /// `ownership.record_vm`. Decrements the in-flight counter: the
-    /// slot is now a real ownership row, so the next
-    /// `enforce_vm_cap` will see it via `vms_owned_by`.
+impl OrgReservation {
+    /// Mark this reservation as persisted by the ownership-map
+    /// write. Decrements the in-flight counter: the slot is now a
+    /// real ownership row, so the next cap check will see it via
+    /// the ownership map's own count.
     pub fn consume(mut self) {
         if let Some(key) = self.org_key.take() {
             decrement(&self.in_flight, &key);
@@ -96,7 +111,7 @@ impl VmReservation {
     }
 }
 
-impl Drop for VmReservation {
+impl Drop for OrgReservation {
     fn drop(&mut self) {
         if let Some(key) = self.org_key.take() {
             decrement(&self.in_flight, &key);
@@ -116,12 +131,20 @@ fn decrement(map: &Arc<Mutex<HashMap<String, u32>>>, key: &str) {
 }
 
 impl OrgLimits {
-    /// Construct with an explicit cap. Mostly for tests; production
-    /// uses [`OrgLimits::from_env`].
+    /// Construct with an explicit VM cap. Mostly for tests;
+    /// production uses [`OrgLimits::from_env`].
     pub fn with_max_vms_per_org(max: Option<u32>) -> Self {
         Self {
             max_vms_per_org: max.filter(|n| *n > 0),
-            in_flight: Arc::default(),
+            ..Self::default()
+        }
+    }
+
+    /// Construct with an explicit snapshot cap.
+    pub fn with_max_snapshots_per_org(max: Option<u32>) -> Self {
+        Self {
+            max_snapshots_per_org: max.filter(|n| *n > 0),
+            ..Self::default()
         }
     }
 
@@ -135,86 +158,123 @@ impl OrgLimits {
     ///   silently falling back to "unlimited" would turn a tightened
     ///   deployment into an unlimited one without any visible signal.
     pub fn from_env() -> Self {
-        let max_vms_per_org = match std::env::var("NANOVM_MAX_VMS_PER_ORG") {
-            Err(_) => None,
-            Ok(raw) => {
-                let trimmed = raw.trim();
-                if trimmed.is_empty() {
-                    None
-                } else {
-                    match trimmed.parse::<u32>() {
-                        Ok(0) => None,
-                        Ok(n) => Some(n),
-                        Err(error) => {
-                            panic!(
-                                "NANOVM_MAX_VMS_PER_ORG={trimmed:?} is not a valid u32: \
-                                 {error}; refuse to boot rather than silently fall back to \
-                                 unlimited"
-                            );
-                        }
-                    }
-                }
-            }
-        };
         Self {
-            max_vms_per_org,
-            in_flight: Arc::default(),
+            max_vms_per_org: parse_env_cap("NANOVM_MAX_VMS_PER_ORG"),
+            max_snapshots_per_org: parse_env_cap("NANOVM_MAX_SNAPSHOTS_PER_ORG"),
+            vm_in_flight: Arc::default(),
+            snapshot_in_flight: Arc::default(),
         }
     }
 
-    /// Return the configured cap, if any.
+    /// Return the configured VM cap, if any.
     pub fn max_vms_per_org(&self) -> Option<u32> {
         self.max_vms_per_org
     }
 
-    /// Check-and-reserve an admission slot for `org`. Returns a
-    /// [`VmReservation`] guard that holds the slot until the handler
-    /// calls `.consume()` after a successful `ownership.record_vm`,
-    /// or until `drop` releases it on any error path.
-    ///
-    /// When no cap is set this is still cheap: it takes the mutex
-    /// once, reads the in-flight count, and returns a guard that
-    /// decrements nothing because `org_key` is `None`.
+    /// Return the configured snapshot cap, if any.
+    pub fn max_snapshots_per_org(&self) -> Option<u32> {
+        self.max_snapshots_per_org
+    }
+
+    /// Check-and-reserve an admission slot for a new VM for `org`.
     pub(crate) fn enforce_vm_cap(
         &self,
         ownership: &OwnershipMap,
         org: &OrgId,
-    ) -> Result<VmReservation, ApiError> {
-        let Some(cap) = self.max_vms_per_org else {
-            return Ok(VmReservation {
-                in_flight: Arc::clone(&self.in_flight),
-                org_key: None,
-            });
-        };
-        let key = org.as_str().to_string();
-        let mut map = match self.in_flight.lock() {
-            Ok(guard) => guard,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        let in_flight_count = map.get(&key).copied().unwrap_or(0);
-        // `vms_owned_by` is counted outside the ownership-map's own
-        // lock, but inside ours: a concurrent record/forget from
-        // another handler can only move the number by one before we
-        // insert our reservation, and the + in_flight accounting is
-        // what covers the gap between check and record.
-        let current = u64::from(in_flight_count) + ownership.vms_owned_by(org).len() as u64;
-        if current >= u64::from(cap) {
-            return Err(ApiError::TooManyRequests {
-                code: "vm_concurrency_cap_exceeded",
-                message: format!(
-                    "org has reached its concurrent VM cap ({current}/{cap}); \
-                     destroy an existing VM and retry"
-                ),
-                retry_after_secs: 10,
-            });
-        }
-        *map.entry(key.clone()).or_insert(0) += 1;
-        drop(map);
-        Ok(VmReservation {
-            in_flight: Arc::clone(&self.in_flight),
-            org_key: Some(key),
-        })
+    ) -> Result<OrgReservation, ApiError> {
+        reserve_slot(
+            self.max_vms_per_org,
+            &self.vm_in_flight,
+            org,
+            || ownership.vms_owned_by(org).len() as u64,
+            "vm_concurrency_cap_exceeded",
+            "concurrent VM cap",
+            "destroy an existing VM and retry",
+        )
     }
+
+    /// Check-and-reserve an admission slot for a new snapshot for
+    /// `org`. Called from `POST /v1/vms/:id/snapshot`.
+    pub(crate) fn enforce_snapshot_cap(
+        &self,
+        ownership: &OwnershipMap,
+        org: &OrgId,
+    ) -> Result<OrgReservation, ApiError> {
+        reserve_slot(
+            self.max_snapshots_per_org,
+            &self.snapshot_in_flight,
+            org,
+            || ownership.snapshots_owned_by(org).len() as u64,
+            "snapshot_count_cap_exceeded",
+            "snapshot cap",
+            "delete an existing snapshot and retry",
+        )
+    }
+}
+
+fn parse_env_cap(name: &str) -> Option<u32> {
+    match std::env::var(name) {
+        Err(_) => None,
+        Ok(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return None;
+            }
+            match trimmed.parse::<u32>() {
+                Ok(0) => None,
+                Ok(n) => Some(n),
+                Err(error) => {
+                    panic!(
+                        "{name}={trimmed:?} is not a valid u32: {error}; refuse to boot \
+                         rather than silently fall back to unlimited"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn reserve_slot(
+    cap: Option<u32>,
+    in_flight: &Arc<Mutex<HashMap<String, u32>>>,
+    org: &OrgId,
+    count_live: impl FnOnce() -> u64,
+    code: &'static str,
+    cap_label: &str,
+    retry_hint: &str,
+) -> Result<OrgReservation, ApiError> {
+    let Some(cap) = cap else {
+        return Ok(OrgReservation {
+            in_flight: Arc::clone(in_flight),
+            org_key: None,
+        });
+    };
+    let key = org.as_str().to_string();
+    // Compute the live count BEFORE taking the in-flight mutex so
+    // the ownership-map lock is never nested under in_flight. The
+    // reservation counter below covers the window between here and
+    // the mutex acquisition.
+    let live = count_live();
+    let mut map = match in_flight.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    let in_flight_count = map.get(&key).copied().unwrap_or(0);
+    let current = u64::from(in_flight_count) + live;
+    if current >= u64::from(cap) {
+        return Err(ApiError::TooManyRequests {
+            code,
+            message: format!("org has reached its {cap_label} ({current}/{cap}); {retry_hint}"),
+            retry_after_secs: 10,
+        });
+    }
+    *map.entry(key.clone()).or_insert(0) += 1;
+    drop(map);
+    Ok(OrgReservation {
+        in_flight: Arc::clone(in_flight),
+        org_key: Some(key),
+    })
 }
 
 #[cfg(test)]
@@ -319,6 +379,47 @@ mod tests {
             limits.enforce_vm_cap(&ownership, &org),
             Err(ApiError::TooManyRequests { .. })
         ));
+    }
+
+    #[test]
+    fn snapshot_cap_enforces_at_boundary() {
+        let limits = OrgLimits::with_max_snapshots_per_org(Some(2));
+        let ownership = OwnershipMap::default();
+        let org = OrgId::new("acme");
+        ownership.record_snapshot(vm_core::SnapshotId(1), org.clone());
+        let g = limits
+            .enforce_snapshot_cap(&ownership, &org)
+            .expect("under cap");
+        ownership.record_snapshot(vm_core::SnapshotId(2), org.clone());
+        g.consume();
+        let err = limits
+            .enforce_snapshot_cap(&ownership, &org)
+            .expect_err("at cap");
+        match err {
+            ApiError::TooManyRequests { code, .. } => {
+                assert_eq!(code, "snapshot_count_cap_exceeded");
+            }
+            other => panic!("expected TooManyRequests, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn vm_and_snapshot_reservations_are_independent() {
+        // A VM reservation does not consume a snapshot slot and
+        // vice versa.
+        let limits = OrgLimits {
+            max_vms_per_org: Some(1),
+            max_snapshots_per_org: Some(1),
+            ..Default::default()
+        };
+        let ownership = OwnershipMap::default();
+        let org = OrgId::new("acme");
+        let vm_g = limits.enforce_vm_cap(&ownership, &org).expect("vm slot");
+        let snap_g = limits
+            .enforce_snapshot_cap(&ownership, &org)
+            .expect("snapshot slot");
+        vm_g.consume();
+        snap_g.consume();
     }
 
     #[test]

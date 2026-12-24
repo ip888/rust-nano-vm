@@ -1140,6 +1140,9 @@ async fn snapshot_vm(
     let Path(id) = id?;
     let vm_id = VmId(id);
     state.ownership.require_vm_access(vm_id, &org)?;
+    let _snap_slot = state
+        .org_limits
+        .enforce_snapshot_cap(&state.ownership, &org)?;
     // Body is optional. Empty (legacy callers) → default request.
     // Otherwise must parse as SnapshotRequest JSON, mirroring the
     // BadJson envelope shape used by the rest of the API.
@@ -1191,6 +1194,7 @@ async fn snapshot_vm(
             });
         }
     }
+    _snap_slot.consume();
     Ok((StatusCode::CREATED, Json(dto)))
 }
 
