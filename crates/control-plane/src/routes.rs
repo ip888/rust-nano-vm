@@ -1140,6 +1140,9 @@ async fn snapshot_vm(
     let Path(id) = id?;
     let vm_id = VmId(id);
     state.ownership.require_vm_access(vm_id, &org)?;
+    let _snap_slot = state
+        .org_limits
+        .enforce_snapshot_cap(&state.ownership, &org)?;
     // Body is optional. Empty (legacy callers) → default request.
     // Otherwise must parse as SnapshotRequest JSON, mirroring the
     // BadJson envelope shape used by the rest of the API.
@@ -1177,6 +1180,7 @@ async fn snapshot_vm(
         dto.dir = Some(dir);
     }
     state.ownership.record_snapshot(snap, org.clone());
+    _snap_slot.consume();
     if let Some(recovery) = state.recovery_store() {
         if let Err(error) = recovery.record_snapshot(snap, &org) {
             return Err(match state.hypervisor.delete_snapshot(snap) {
