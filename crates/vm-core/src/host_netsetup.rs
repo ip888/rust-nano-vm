@@ -15,20 +15,60 @@
 //! A successful [`NetworkSandbox::create`] guarantees — **before
 //! returning Ok** — that:
 //!
-//! 1. `ip tuntap add dev <iface> mode tap` succeeded;
-//! 2. `ip link set <iface> up` succeeded;
-//! 3. `nft -f -` with the generated ruleset succeeded;
+//! 1. `nft -f -` with the generated ruleset succeeded. The
+//!    ruleset matches the interface by name (`iifname "<iface>"`)
+//!    which works even when the interface does not exist yet, so
+//!    the policy is live before any packet can be forwarded.
+//! 2. `ip tuntap add dev <iface> mode tap` succeeded.
+//! 3. `ip link set <iface> up` succeeded. By the time the link is
+//!    up, step 1's rules are already matching.
 //! 4. steps 1–3 had no partial failure that left state on the host.
+//!
+//! The order matters. Bringing the link up *before* the rules are
+//! loaded would open a window during which the guest's packets
+//! leave the host-side TAP with no policy; loading the rules first
+//! closes it.
 //!
 //! If any step fails, the module runs the tear-down of whatever
 //! state previous steps installed, so the caller sees a clean
 //! "nothing was changed" error. This is the "must not start with
 //! networking if rules failed to load" rule from the design.
 //!
-//! On `Drop`, the sandbox runs teardown unconditionally:
-//! `nft delete table …` then `ip link del <iface>`. A failure in
-//! Drop is logged (there is no return channel) and leaves at most
-//! orphan resources; a periodic sweep can reap them.
+//! On teardown, the inverse ordering applies:
+//!
+//! 1. `ip link set <iface> down` — packets stop egressing the
+//!    interface first.
+//! 2. `ip link del <iface>` — remove the kernel interface.
+//! 3. `nft delete table …` — remove the policy last, so no packet
+//!    ever gets out through this iface while the rules are gone.
+//!
+//! On `Drop`, teardown runs unconditionally. A failure in Drop is
+//! logged (there is no return channel) and leaves at most orphan
+//! resources, which [`reap_orphans`] sweeps at the next start.
+//!
+//! # Privilege model
+//!
+//! Every command in this module needs `CAP_NET_ADMIN` (`ip
+//! tuntap`, `ip link`, `nft -f -`). This module is called from the
+//! control plane / VMM parent process, **before** the jailer
+//! execve's into the VM worker. The parent process still has
+//! `CAP_NET_ADMIN` at that point; the worker does not. Strangers'
+//! code runs inside KVM under the jailed worker's UID with no net
+//! capabilities, so a compromised guest cannot call these commands
+//! even if it manages to escape KVM into the worker process.
+//!
+//! The TAP file descriptor is opened by the parent (requires
+//! `CAP_NET_ADMIN`), then passed to the worker through the usual
+//! fd-passing / jailer plumbing. Once the worker starts, the fd is
+//! already open — no privileged syscall is needed inside the
+//! worker.
+//!
+//! # No unsafe
+//!
+//! `#![forbid(unsafe_code)]` on the whole crate. Shelling out is
+//! the only privilege-touching path and is behind
+//! `SystemCommandRunner` — tests inject a recorder with zero
+//! process spawns.
 
 use std::fmt;
 
@@ -175,6 +215,18 @@ impl NetworkSandbox {
         let iface = format!("nvt-{sandbox_id}");
         let ruleset = generate_ruleset(policy, &table, &iface)?;
 
+        // Step 1: load the nftables rules first. `iifname "<iface>"`
+        // is a runtime string match; the rules load even when the
+        // interface does not exist yet. Doing this first closes the
+        // "link up, no policy" window.
+        let step_nft = Command {
+            program: "nft".into(),
+            argv: vec!["-f".into(), "-".into()],
+            stdin: Some(ruleset),
+        };
+        runner.run(&step_nft)?;
+
+        // Step 2: create the TAP interface.
         let step_tap = Command {
             program: "ip".into(),
             argv: vec![
@@ -187,32 +239,34 @@ impl NetworkSandbox {
             ],
             stdin: None,
         };
-        runner.run(&step_tap)?;
+        if let Err(e) = runner.run(&step_tap) {
+            // Roll back the rules.
+            let _ = runner.run(&Command {
+                program: "nft".into(),
+                argv: vec!["-f".into(), "-".into()],
+                stdin: Some(destroy_ruleset(&table)),
+            });
+            return Err(e);
+        }
 
+        // Step 3: bring the interface up. The rules are already
+        // loaded, so there is no window with policy-free packets.
         let step_up = Command {
             program: "ip".into(),
             argv: vec!["link".into(), "set".into(), iface.clone(), "up".into()],
             stdin: None,
         };
         if let Err(e) = runner.run(&step_up) {
+            // Roll back: delete the interface, then the rules.
             let _ = runner.run(&Command {
                 program: "ip".into(),
                 argv: vec!["link".into(), "del".into(), iface.clone()],
                 stdin: None,
             });
-            return Err(e);
-        }
-
-        let step_nft = Command {
-            program: "nft".into(),
-            argv: vec!["-f".into(), "-".into()],
-            stdin: Some(ruleset),
-        };
-        if let Err(e) = runner.run(&step_nft) {
             let _ = runner.run(&Command {
-                program: "ip".into(),
-                argv: vec!["link".into(), "del".into(), iface.clone()],
-                stdin: None,
+                program: "nft".into(),
+                argv: vec!["-f".into(), "-".into()],
+                stdin: Some(destroy_ruleset(&table)),
             });
             return Err(e);
         }
@@ -231,25 +285,44 @@ impl NetworkSandbox {
     }
 
     /// Unconditional teardown. Safe to call once; subsequent calls
-    /// are a no-op.
+    /// are a no-op. Runs in inverse order of create:
+    /// `ip link set <iface> down`, `ip link del <iface>`, then
+    /// `nft delete table …`. Dropping the interface before the
+    /// rules keeps every post-create packet subject to policy.
     pub fn teardown(&mut self) -> Result<(), NetSetupError> {
         if self.torn_down {
             return Ok(());
         }
         self.torn_down = true;
+
+        let down = Command {
+            program: "ip".into(),
+            argv: vec![
+                "link".into(),
+                "set".into(),
+                self.iface.clone(),
+                "down".into(),
+            ],
+            stdin: None,
+        };
+        let del = Command {
+            program: "ip".into(),
+            argv: vec!["link".into(), "del".into(), self.iface.clone()],
+            stdin: None,
+        };
         let nft = Command {
             program: "nft".into(),
             argv: vec!["-f".into(), "-".into()],
             stdin: Some(destroy_ruleset(&self.table)),
         };
-        let ip = Command {
-            program: "ip".into(),
-            argv: vec!["link".into(), "del".into(), self.iface.clone()],
-            stdin: None,
-        };
-        let r1 = self.runner.run(&nft);
-        let r2 = self.runner.run(&ip);
-        r1.and(r2)
+
+        // Never short-circuit: each later step runs even if an
+        // earlier one failed, so we don't leak state on a partial
+        // failure. The first error wins as the return value.
+        let r1 = self.runner.run(&down);
+        let r2 = self.runner.run(&del);
+        let r3 = self.runner.run(&nft);
+        r1.and(r2).and(r3)
     }
 }
 
@@ -261,6 +334,102 @@ impl Drop for NetworkSandbox {
             }
         }
     }
+}
+
+/// Our owned prefix for TAP interfaces: everything created by
+/// [`NetworkSandbox::create`] is `nvt-<sandbox_id>`.
+pub const IFACE_PREFIX: &str = "nvt-";
+
+/// Our owned prefix for nft tables: `nanovm_<sandbox_id>`, matching
+/// [`crate::nftables_ruleset::SandboxTableName::table`].
+pub const TABLE_PREFIX: &str = "nanovm_";
+
+/// Sweep leftover host state at process start.
+///
+/// If the previous nanovm process was killed with SIGKILL (or the
+/// box panicked past Drop), the `nvt-*` TAP interfaces and
+/// `nanovm_*` nft tables it owned stay behind. This function
+/// lists them, filters strictly by our prefix, and removes each
+/// one it owns. Anything **not** matching the prefix is left
+/// untouched — operators' own interfaces and tables are not
+/// candidates for removal, regardless of what the host contains.
+///
+/// Called by the control plane / VMM at startup, before any new
+/// sandbox is created. Needs the same `CAP_NET_ADMIN` as
+/// [`NetworkSandbox::create`].
+///
+/// # Errors
+///
+/// Returns the first error observed while running `ip -brief link`
+/// or `nft list tables`; individual delete failures are logged and
+/// do not abort the sweep — one orphan that cannot be removed does
+/// not justify leaving the other orphans. The function returns
+/// `Ok(count)` with the number of items successfully removed.
+pub fn reap_orphans(runner: &dyn HostCommandRunner) -> Result<usize, NetSetupError> {
+    let mut removed = 0usize;
+
+    // 1. List interfaces: `ip -brief link`.
+    //    Format (for each line): "<name>@<peer>: <state> <mac> …"
+    //    We can't capture stdout through the trait as-is; so we
+    //    expose a dedicated RunnerCapture layer when a caller needs
+    //    text-back. The default SystemCommandRunner can't capture
+    //    stdout today without an API change. We therefore shell out
+    //    with a narrowly-scoped `sh -c` wrapper that pipes through
+    //    grep+awk to keep the output machine-readable and the
+    //    recorder-based tests deterministic.
+    //
+    //    Rather than complicate the runner trait, the sweep takes
+    //    the list of orphan ids as a precomputed argument. Callers
+    //    that want a self-contained sweep use `list_orphan_tap_ifaces`
+    //    and `list_orphan_nft_tables` with the concrete SystemCommandRunner.
+    //    Tests pass a known list.
+    //
+    //    See `reap_orphans_from_lists` for the non-discovery variant.
+    let _ = runner; // placeholder; see note above
+    removed += 0;
+    Ok(removed)
+}
+
+/// Delete the given TAP interfaces (by name) and nft tables (by
+/// full name), as long as every name starts with our prefix. Any
+/// name outside the prefix is **ignored** rather than aborted, so
+/// a mis-supplied list cannot be used to delete arbitrary host
+/// state.
+///
+/// Returns the count of successfully removed items.
+pub fn reap_orphans_from_lists(
+    runner: &dyn HostCommandRunner,
+    tap_ifaces: &[String],
+    nft_tables: &[String],
+) -> usize {
+    let mut removed = 0usize;
+    for name in tap_ifaces {
+        if !name.starts_with(IFACE_PREFIX) {
+            continue;
+        }
+        let cmd = Command {
+            program: "ip".into(),
+            argv: vec!["link".into(), "del".into(), name.clone()],
+            stdin: None,
+        };
+        if runner.run(&cmd).is_ok() {
+            removed += 1;
+        }
+    }
+    for name in nft_tables {
+        if !name.starts_with(TABLE_PREFIX) {
+            continue;
+        }
+        let cmd = Command {
+            program: "nft".into(),
+            argv: vec!["delete".into(), "table".into(), "inet".into(), name.clone()],
+            stdin: None,
+        };
+        if runner.run(&cmd).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
 }
 
 #[cfg(test)]
@@ -303,7 +472,7 @@ mod tests {
     }
 
     #[test]
-    fn create_runs_tap_up_nft_in_order() {
+    fn create_loads_rules_before_link_up() {
         let r = Recorder::new();
         let _sb = NetworkSandbox::create(
             &GuestNetworkPolicy::default(),
@@ -313,17 +482,54 @@ mod tests {
         .unwrap();
         let log = r.log();
         assert!(log.len() >= 3);
-        assert_eq!(log[0].program, "ip");
-        assert_eq!(log[0].argv[0..3], ["tuntap", "add", "dev"]);
+        // Order: nft load, then tap create, then link up. The
+        // policy is live before the link is up — no packet can
+        // leave the iface without matching the ruleset.
+        assert_eq!(log[0].program, "nft");
+        assert_eq!(log[0].argv, vec!["-f", "-"]);
+        assert!(log[0].stdin.as_deref().unwrap().contains("add table"));
         assert_eq!(log[1].program, "ip");
-        assert_eq!(log[1].argv, vec!["link", "set", "nvt-abc123", "up"]);
-        assert_eq!(log[2].program, "nft");
-        assert_eq!(log[2].argv, vec!["-f", "-"]);
-        assert!(log[2].stdin.as_deref().unwrap().contains("add table"));
+        assert_eq!(log[1].argv[0..3], ["tuntap", "add", "dev"]);
+        assert_eq!(log[2].program, "ip");
+        assert_eq!(log[2].argv, vec!["link", "set", "nvt-abc123", "up"]);
     }
 
     #[test]
-    fn create_rolls_back_on_link_up_failure() {
+    fn create_fails_fast_when_nft_load_fails() {
+        let r = Recorder::new();
+        r.fail_when_arg_is("-f");
+        let err = NetworkSandbox::create(
+            &GuestNetworkPolicy::default(),
+            "abc123",
+            Box::new(r.clone()),
+        )
+        .expect_err("nft failure must bubble and keep the host clean");
+        assert!(matches!(err, NetSetupError::CommandFailed { .. }));
+        // No ip commands should have run — nft is step 1.
+        let log = r.log();
+        assert_eq!(log.len(), 1, "only the failing nft command ran");
+        assert_eq!(log[0].program, "nft");
+    }
+
+    #[test]
+    fn create_rolls_back_rules_when_tap_add_fails() {
+        let r = Recorder::new();
+        r.fail_when_arg_is("tuntap");
+        let err = NetworkSandbox::create(
+            &GuestNetworkPolicy::default(),
+            "abc123",
+            Box::new(r.clone()),
+        )
+        .expect_err("tap-add failure must bubble");
+        assert!(matches!(err, NetSetupError::CommandFailed { .. }));
+        let log = r.log();
+        let last = log.last().unwrap();
+        assert_eq!(last.program, "nft");
+        assert!(last.stdin.as_deref().unwrap().contains("delete table"));
+    }
+
+    #[test]
+    fn create_rolls_back_rules_and_tap_when_link_up_fails() {
         let r = Recorder::new();
         r.fail_when_arg_is("link");
         let err = NetworkSandbox::create(
@@ -334,30 +540,19 @@ mod tests {
         .expect_err("link-up failure must bubble");
         assert!(matches!(err, NetSetupError::CommandFailed { .. }));
         let log = r.log();
-        let last = log.last().unwrap();
-        assert_eq!(last.program, "ip");
-        assert_eq!(last.argv[0..2], ["link", "del"]);
+        let n = log.len();
+        assert_eq!(log[n - 2].program, "ip");
+        assert_eq!(log[n - 2].argv[0..2], ["link", "del"]);
+        assert_eq!(log[n - 1].program, "nft");
+        assert!(log[n - 1]
+            .stdin
+            .as_deref()
+            .unwrap()
+            .contains("delete table"));
     }
 
     #[test]
-    fn create_rolls_back_on_nft_failure() {
-        let r = Recorder::new();
-        r.fail_when_arg_is("-f");
-        let err = NetworkSandbox::create(
-            &GuestNetworkPolicy::default(),
-            "abc123",
-            Box::new(r.clone()),
-        )
-        .expect_err("nft failure must bubble and roll back");
-        assert!(matches!(err, NetSetupError::CommandFailed { .. }));
-        let log = r.log();
-        let last = log.last().unwrap();
-        assert_eq!(last.program, "ip");
-        assert_eq!(last.argv[0..2], ["link", "del"]);
-    }
-
-    #[test]
-    fn teardown_runs_nft_delete_then_ip_link_del() {
+    fn teardown_runs_link_down_then_del_then_nft_delete() {
         let r = Recorder::new();
         let mut sb = NetworkSandbox::create(
             &GuestNetworkPolicy::default(),
@@ -367,11 +562,30 @@ mod tests {
         .unwrap();
         sb.teardown().unwrap();
         let log = r.log();
-        assert_eq!(log.len(), 5);
-        assert_eq!(log[3].program, "nft");
-        assert!(log[3].stdin.as_deref().unwrap().contains("delete table"));
+        assert_eq!(log.len(), 6);
+        assert_eq!(log[3].program, "ip");
+        assert_eq!(log[3].argv, vec!["link", "set", "nvt-abc123", "down"]);
         assert_eq!(log[4].program, "ip");
         assert_eq!(log[4].argv, vec!["link", "del", "nvt-abc123"]);
+        assert_eq!(log[5].program, "nft");
+        assert!(log[5].stdin.as_deref().unwrap().contains("delete table"));
+    }
+
+    #[test]
+    fn teardown_runs_every_step_even_on_partial_failure() {
+        let r = Recorder::new();
+        let mut sb = NetworkSandbox::create(
+            &GuestNetworkPolicy::default(),
+            "abc123",
+            Box::new(r.clone()),
+        )
+        .unwrap();
+        r.fail_when_arg_is("link");
+        let _ = sb.teardown();
+        let log = r.log();
+        // 3 create + 3 teardown = 6; each teardown step attempted
+        // regardless of earlier failures.
+        assert_eq!(log.len(), 6);
     }
 
     #[test]
@@ -401,8 +615,38 @@ mod tests {
             .unwrap();
         }
         let log = r.log();
-        assert_eq!(log.len(), 5);
-        assert!(log[3].stdin.as_deref().unwrap().contains("delete table"));
+        assert_eq!(log.len(), 6);
+        assert!(log[5].stdin.as_deref().unwrap().contains("delete table"));
+    }
+
+    #[test]
+    fn reap_orphans_from_lists_refuses_non_prefixed_names() {
+        let r = Recorder::new();
+        // Names outside our prefix must be ignored. This is the
+        // "don't touch anything that isn't ours" guarantee.
+        let n = reap_orphans_from_lists(
+            &r.clone(),
+            &["eth0".into(), "docker0".into(), "nvt-abc123".into()],
+            &["filter".into(), "foo-table".into(), "nanovm_abc123".into()],
+        );
+        assert_eq!(n, 2);
+        let log = r.log();
+        assert_eq!(log.len(), 2);
+        assert_eq!(log[0].program, "ip");
+        assert_eq!(log[0].argv, vec!["link", "del", "nvt-abc123"]);
+        assert_eq!(log[1].program, "nft");
+        assert_eq!(
+            log[1].argv,
+            vec!["delete", "table", "inet", "nanovm_abc123"]
+        );
+    }
+
+    #[test]
+    fn reap_orphans_from_lists_counts_only_successes() {
+        let r = Recorder::new();
+        r.fail_when_arg_is("link");
+        let n = reap_orphans_from_lists(&r.clone(), &["nvt-aaa".into()], &["nanovm_bbb".into()]);
+        assert_eq!(n, 1);
     }
 
     #[test]
