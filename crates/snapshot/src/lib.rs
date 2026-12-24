@@ -177,10 +177,17 @@ impl Manifest {
     }
 
     /// Read `manifest.json` from `dir` and parse it via [`Self::from_json`].
+    /// The returned manifest is guaranteed to have a `backing_file` that is
+    /// a plain filename inside `dir` — anything with `..`, a leading `/`,
+    /// a `\0`, or a non-`Normal` path component is refused here so no
+    /// downstream code path (signed or unsigned) can be handed an attacker-
+    /// controlled traversal.
     pub fn read_from_dir(dir: &Path) -> Result<Self, SnapshotError> {
         let path = dir.join(Self::FILE_NAME);
         let bytes = fs::read(&path)?;
-        Self::from_json(&bytes)
+        let manifest = Self::from_json(&bytes)?;
+        crate::signing::safe_backing_filename(&manifest.backing_file)?;
+        Ok(manifest)
     }
 
     /// Absolute path to the backing file referenced by [`Self::backing_file`],
@@ -532,6 +539,62 @@ mod tests {
         let bytes = m.to_json_pretty().unwrap();
         let back = Manifest::from_json(&bytes).unwrap();
         assert_eq!(back, m);
+    }
+
+    #[test]
+    fn read_from_dir_refuses_backing_file_path_traversal() {
+        // A tampered manifest on disk may set `backing_file` to
+        // anything; `read_from_dir` must refuse an escape so an
+        // unsigned restore cannot mmap outside the snapshot dir.
+        let dir = std::env::temp_dir().join(format!(
+            "rust-nano-vm-manifest-traversal-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let dir = dir.as_path();
+        std::fs::write(
+            dir.join(Manifest::FILE_NAME),
+            br#"{
+                "format_version": 1,
+                "snapshot_id": 1,
+                "created_at_unix_ms": 0,
+                "memory_bytes": 4096,
+                "page_size": 4096,
+                "vcpu_count": 1,
+                "backing_file": "../etc/passwd"
+            }"#,
+        )
+        .unwrap();
+        let err = Manifest::read_from_dir(dir).unwrap_err();
+        assert!(
+            matches!(&err, SnapshotError::Signing { reason } if reason.contains("backing_file")),
+            "expected traversal rejection, got {err:?}"
+        );
+
+        std::fs::write(
+            dir.join(Manifest::FILE_NAME),
+            br#"{
+                "format_version": 1,
+                "snapshot_id": 1,
+                "created_at_unix_ms": 0,
+                "memory_bytes": 4096,
+                "page_size": 4096,
+                "vcpu_count": 1,
+                "backing_file": "/etc/passwd"
+            }"#,
+        )
+        .unwrap();
+        let err = Manifest::read_from_dir(dir).unwrap_err();
+        assert!(
+            matches!(&err, SnapshotError::Signing { reason } if reason.contains("backing_file")),
+            "expected absolute-path rejection, got {err:?}"
+        );
+
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
