@@ -219,11 +219,15 @@ pub fn env_strict_opts_in() -> bool {
 fn add_strict_rules(
     rules: &mut BTreeMap<i64, Vec<SeccompRule>>,
 ) -> Result<(), seccompiler::BackendError> {
-    // clone / clone3: refuse if arg0 (flags) has any CLONE_NEW* bit set.
-    // MaskedEq(mask, value) matches when `(arg0 & mask) == value`. We
-    // want "any bit in mask set" → the complement: arg0 & mask != 0.
-    // seccompiler doesn't have `!=`, so we unroll into one rule per
-    // bit, each checking `arg0 & bit == bit`. Any match kills.
+    // clone: refuse if arg0 (flags) has any CLONE_NEW* bit set.
+    // MaskedEq(mask, value) matches when `(arg0 & mask) == value`.
+    // We want "any bit in mask set" → the complement of arg0 & mask
+    // == 0. seccompiler doesn't have `!=`, so we unroll into one
+    // rule per bit, each checking `arg0 & bit == bit`. Any match
+    // kills. We compare the low 32 bits only (Dword): CLONE_NEW*
+    // all live below 0x8000_0000, and comparing as Qword would let
+    // an attacker set high bits the kernel ignores and bypass the
+    // check.
     let namespace_bits: &[u64] = &[
         CLONE_NEWNS,
         CLONE_NEWCGROUP,
@@ -235,22 +239,25 @@ fn add_strict_rules(
     ];
     for &bit in namespace_bits {
         let cond =
-            SeccompCondition::new(0, SeccompCmpArgLen::Qword, SeccompCmpOp::MaskedEq(bit), bit)?;
+            SeccompCondition::new(0, SeccompCmpArgLen::Dword, SeccompCmpOp::MaskedEq(bit), bit)?;
         let rule = SeccompRule::new(vec![cond])?;
-        rules.entry(libc::SYS_clone).or_default().push(rule.clone());
-        // `clone3` takes a pointer to clone_args, not raw flags —
-        // arg-filtering it in cBPF would require dereferencing the
-        // struct, which seccomp cannot do. Deny `clone3` outright in
-        // strict mode: glibc's `pthread_create` on modern systems
-        // has a fallback to `clone`, which still passes the strict
-        // check as long as it doesn't ask for a namespace.
+        rules.entry(libc::SYS_clone).or_default().push(rule);
     }
-    // clone3: outright deny in strict mode. Empty rules vec is
-    // seccompiler's shorthand for "unconditional match" — just
-    // make sure the syscall is in the map with no conditions.
-    rules.entry(libc::SYS_clone3).or_default();
 
-    // ioctl: refuse TIOCSTI (arg1 == 0x5412). Narrow, high-value.
+    // `clone3` is NOT added to this (KillProcess) map. glibc ≥ 2.34
+    // uses `clone3` by default inside `pthread_create` and only
+    // falls back to `clone` on `ENOSYS`. If we KillProcess on the
+    // first `clone3`, the first thread the VMM spawns after the
+    // filter loads is killed — the VMM itself dies, not the
+    // attacker. Instead we return `ENOSYS` from a separate filter
+    // (see [`build_clone3_enosys_program`]), matching how
+    // container sandboxes handle this.
+
+    // ioctl: refuse TIOCSTI. The ioctl "cmd" argument is 32 bits
+    // wide on the kernel side (the kernel casts `unsigned long` to
+    // `unsigned int` in `__ARCH_WANT_SYS_IOCTL` handling), so a
+    // Qword comparison can be bypassed by setting the upper 32
+    // bits to anything non-zero. Compare as Dword.
     let cond = SeccompCondition::new(1, SeccompCmpArgLen::Dword, SeccompCmpOp::Eq, TIOCSTI)?;
     rules
         .entry(libc::SYS_ioctl)
@@ -258,6 +265,29 @@ fn add_strict_rules(
         .push(SeccompRule::new(vec![cond])?);
 
     Ok(())
+}
+
+/// Build the companion BPF program that returns `ENOSYS` from
+/// every `clone3` call. Installed as a second seccomp filter in
+/// strict mode, so `pthread_create` can fall back to `clone`
+/// (which the primary filter does argument-check for namespace
+/// flags). The kernel evaluates stacked filters together and
+/// takes the most restrictive action, but since the primary
+/// filter has no clone3 entry it returns Allow for clone3 and
+/// this `Errno(ENOSYS)` wins.
+pub(crate) fn build_clone3_enosys_program() -> VmResult<BpfProgram> {
+    let mut rules: BTreeMap<i64, Vec<SeccompRule>> = BTreeMap::new();
+    rules.insert(libc::SYS_clone3, Vec::new());
+    let filter = SeccompFilter::new(
+        rules,
+        SeccompAction::Allow,
+        SeccompAction::Errno(libc::ENOSYS as u32),
+        target_arch()?,
+    )
+    .map_err(|e| VmError::Backend(format!("seccomp: build clone3 filter: {e}")))?;
+    filter
+        .try_into()
+        .map_err(|e| VmError::Backend(format!("seccomp: compile clone3 bpf: {e}")))
 }
 
 /// Same as [`install_default_filter`], but also layers the strict
@@ -269,6 +299,17 @@ pub fn install_default_filter_v2(strict: bool) -> VmResult<()> {
     let program = build_default_program(strict)?;
     seccompiler::apply_filter(&program)
         .map_err(|e| VmError::Backend(format!("seccomp: apply filter: {e}")))?;
+    if strict {
+        // Second filter: `clone3` → `ENOSYS`. Must be installed
+        // AFTER the primary filter: the kernel stacks filters and
+        // picks the most restrictive response. Primary has no
+        // `clone3` entry so it returns Allow for `clone3`; this
+        // filter returns Errno(ENOSYS); ENOSYS beats Allow and
+        // glibc falls back to `clone`.
+        let program = build_clone3_enosys_program()?;
+        seccompiler::apply_filter(&program)
+            .map_err(|e| VmError::Backend(format!("seccomp: apply clone3 filter: {e}")))?;
+    }
     Ok(())
 }
 
@@ -417,14 +458,25 @@ mod tests {
             "expected at least 7 clone rules (one per CLONE_NEW* flag), got {}",
             clone_rules.len()
         );
+        // clone3 is NOT in the KillProcess map — it lives in the
+        // Errno(ENOSYS) companion filter so glibc pthread_create
+        // can fall back to clone.
         assert!(
-            rules.contains_key(&libc::SYS_clone3),
-            "strict mode must also cover clone3"
+            !rules.contains_key(&libc::SYS_clone3),
+            "clone3 must NOT be in the kill map: it would kill glibc's pthread_create"
         );
         assert!(
             rules.contains_key(&libc::SYS_ioctl),
             "strict mode must filter ioctl (TIOCSTI)"
         );
+    }
+
+    #[test]
+    fn clone3_enosys_program_compiles() {
+        // Companion filter must compile on this target so glibc's
+        // pthread_create can fall back to clone instead of dying.
+        let program = build_clone3_enosys_program().expect("clone3 program");
+        assert!(!program.is_empty());
     }
 
     #[test]
