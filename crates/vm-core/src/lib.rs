@@ -127,6 +127,26 @@ pub struct VmConfig {
     /// [`crate::net_policy`] and `docs/network-policy.md`.
     #[cfg_attr(feature = "serde", serde(default))]
     pub network_policy: GuestNetworkPolicy,
+    /// Fail the restore when the per-fork entropy reseed does not
+    /// complete before the vCPU can run tenant code. Applies only to
+    /// snapshots that carry a vsock device (the channel the reseed
+    /// uses). Default is `true`: tenant workloads get a fail-closed
+    /// seal so that no fork can observe pre-snapshot `/dev/urandom`
+    /// bytes or a stale `fork_id`. See `docs/fork-entropy-design.md`
+    /// (G4) and `docs/threat-model.md`. Set to `false` only for
+    /// lab/benchmark harnesses that must restore even when the agent
+    /// is unavailable; such restores are logged loudly and are never
+    /// safe for multi-tenant use.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default = "default_require_fork_entropy_seal")
+    )]
+    pub require_fork_entropy_seal: bool,
+}
+
+#[cfg(feature = "serde")]
+fn default_require_fork_entropy_seal() -> bool {
+    true
 }
 
 /// A guest TCP port requested by the VM configuration.
@@ -209,6 +229,7 @@ impl Default for VmConfig {
             net_backend: NetBackendChoice::default(),
             port_forwards: Vec::new(),
             network_policy: GuestNetworkPolicy::default(),
+            require_fork_entropy_seal: true,
         }
     }
 }
@@ -602,6 +623,58 @@ mod tests {
             cfg.network_policy.blocked_ports,
             DEFAULT_BLOCKED_PORTS.to_vec()
         );
+        // G4: the fork-entropy seal is on by default — a tenant VM
+        // that regresses to non-fatal reseed is a secret-isolation
+        // regression, so we lock the default in via a test.
+        assert!(
+            cfg.require_fork_entropy_seal,
+            "require_fork_entropy_seal must default to true to keep the \
+             G4 fork-entropy seal fail-closed for tenant workloads"
+        );
+    }
+
+    #[cfg(feature = "serde")]
+    #[test]
+    fn vm_config_serde_defaults_require_fork_entropy_seal_to_true() {
+        // An older control-plane payload or a snapshot's `vm-config.json`
+        // from before the field existed must deserialize with the seal
+        // enabled, so an upgrade can't silently downgrade an existing
+        // tenant VM to "non-fatal reseed".
+        let minimal = r#"{
+            "vcpus": 1,
+            "memory_mib": 128,
+            "kernel": null,
+            "flat_binary": null,
+            "initrd": null,
+            "rootfs": null,
+            "cmdline": "",
+            "vsock_cid": null,
+            "snapshot_dir": null,
+            "net_backend": "Mock"
+        }"#;
+        let cfg: VmConfig = serde_json::from_str(minimal)
+            .expect("legacy VmConfig payload should still deserialize");
+        assert!(cfg.require_fork_entropy_seal);
+    }
+
+    #[cfg(feature = "serde")]
+    #[test]
+    fn vm_config_serde_opt_out_is_honoured() {
+        let payload = r#"{
+            "vcpus": 1,
+            "memory_mib": 128,
+            "kernel": null,
+            "flat_binary": null,
+            "initrd": null,
+            "rootfs": null,
+            "cmdline": "",
+            "vsock_cid": null,
+            "snapshot_dir": null,
+            "net_backend": "Mock",
+            "require_fork_entropy_seal": false
+        }"#;
+        let cfg: VmConfig = serde_json::from_str(payload).unwrap();
+        assert!(!cfg.require_fork_entropy_seal);
     }
 
     #[test]

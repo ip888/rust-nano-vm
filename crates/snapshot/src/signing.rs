@@ -161,7 +161,7 @@ fn hex_nibble(b: u8) -> Option<u8> {
 /// in the signing path must be constrained; otherwise an operator who
 /// enables signing is handed a path-traversal primitive. The default
 /// value `"memory.cow"` and anything of the same shape passes.
-fn safe_backing_filename(name: &str) -> Result<(), SnapshotError> {
+pub(crate) fn safe_backing_filename(name: &str) -> Result<(), SnapshotError> {
     let path = Path::new(name);
     if name.is_empty()
         || name.contains('\0')

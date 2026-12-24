@@ -153,10 +153,52 @@ kernel has to boot and the agent has to connect out over vsock
 before the RPCs can land, so running the call before the vCPU
 thread would always hit the 15s connect timeout. The RPCs land in
 the window before userspace does any long-lived read of
-`/dev/{u,}random` or any `WatchService` poll of `/run/nanovm/fork_id`. Today the snapshot path refuses
-VMs with a vsock device (lib.rs:1987-1992) so the call is a no-op in
-production, but the code path is in place for when that restriction
-lifts (planned alongside vsock device-state capture).
+`/dev/{u,}random` or any `WatchService` poll of `/run/nanovm/fork_id`.
+The snapshot path lifted its all-vsock refusal in PR #363 for
+**quiescent** vsock devices (no established connection, no
+pending I/O), so the hook now runs end-to-end on the common
+"boot → snapshot before the agent connects → fork" path.
+Live-connection snapshots are still refused pending Option A
+slice 2.
+
+### Fail-closed seal
+
+`VmConfig::require_fork_entropy_seal` controls what happens when
+the reseed RPCs do not complete. The default is `true` for every
+tenant VM (and for every serde-decoded `VmConfig`, including
+snapshots written before the field existed):
+
+- **`true`** (default). A reseed failure aborts the restore.
+  `restore()` tears down the half-started vCPU + runtime via
+  `shutdown_runtime` and returns
+  `VmError::Backend("post-fork entropy seal failed, restore
+  aborted: …")`. The VM is never inserted into `inner.vms`, so
+  no caller can interact with — exec into, read from, port-forward
+  into — a fork whose seal did not land. This is what "G4 fails
+  closed" means in practice.
+
+  What the seal **does not** shrink is the pre-seal window
+  itself. The vCPU is spawned before the reseed runs (the agent
+  has to boot and connect out over vsock before the RPCs can
+  land), so the guest kernel and any init that races the agent
+  can still observe pre-snapshot bytes between vCPU start and
+  the RPC completing. Narrowing that window is the job of the
+  planned VMGenID virtio-mmio device (zero-RTT kernel-CRNG
+  reseed, works without an agent) and of the `java-fork-hook`
+  for userspace PRNGs. On failure the window is in fact *wider*
+  than on the pre-PR non-fatal path — we wait for the full RPC
+  timeout before tearing down — which is fine because the
+  caller never sees the half-sealed VM.
+- **`false`**. The reseed failure is logged loudly
+  (`vm-kvm: WARNING post-fork reseed failed (opted out of
+  seal): …`) and the VM is handed to the caller. Only safe for
+  lab/benchmark harnesses that explicitly accept the risk — do
+  not use for multi-tenant workloads.
+
+A Prometheus counter and a structured log line that name the
+failing seal are planned as a follow-up (today you only see the
+error on the restore return and an `eprintln!` for the opt-out
+path).
 
 ## Fork-latency effect
 

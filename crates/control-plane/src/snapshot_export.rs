@@ -16,7 +16,7 @@ use axum::{
 use serde::{Deserialize, Serialize};
 use vm_core::SnapshotId;
 
-use crate::auth::OrgId;
+use crate::auth::{require_role, OrgId, Role};
 use crate::error::ApiError;
 use crate::routes::AppState;
 
@@ -85,9 +85,13 @@ pub(crate) struct ImportResponse {
 pub(crate) async fn export_snapshot(
     State(state): State<AppState>,
     Extension(org): Extension<OrgId>,
+    Extension(role): Extension<Role>,
     id: Result<Path<u64>, PathRejection>,
     body: Result<Json<ExportRequest>, JsonRejection>,
 ) -> Result<(StatusCode, Json<ExportResponse>), ApiError> {
+    // Export writes a tenant's snapshot into operator-controlled durable
+    // storage; require Developer+ so a Viewer token cannot exfiltrate.
+    require_role(role, Role::Developer)?;
     let Path(id) = id?;
     let snap = SnapshotId(id);
     // Cross-org access check before doing anything expensive.
@@ -159,9 +163,44 @@ pub(crate) async fn export_snapshot(
 pub(crate) async fn import_snapshot(
     State(state): State<AppState>,
     Extension(org): Extension<OrgId>,
+    Extension(role): Extension<Role>,
     body: Result<Json<ImportRequest>, JsonRejection>,
 ) -> Result<(StatusCode, Json<ImportResponse>), ApiError> {
+    // Developer+ to pull an artifact down and attach it to this org.
+    require_role(role, Role::Developer)?;
     let Json(req) = body?;
+    // Durable-store keys are a single flat namespace shared by every
+    // caller. Without the check below a tenant could enumerate ids
+    // and adopt another tenant's exported snapshot — which contains
+    // guest RAM and therefore the other tenant's secrets.
+    //
+    // Policy: when a recovery journal is configured, the caller must
+    // match the org that previously exported this durable id. An
+    // unseen durable id (no local record) is only importable by an
+    // `Admin` — the operator re-populating a fresh control plane
+    // from a known-good bucket. Without a recovery journal we fall
+    // back to the same `Admin`-only posture because the owner cannot
+    // be verified.
+    let recovered_owner = state
+        .recovery_store()
+        .and_then(|rec| rec.durable_snapshot_owner(SnapshotId(req.snapshot_id)));
+    match recovered_owner {
+        Some(owner) if owner != org => {
+            // Mirror the shape of the generic "not found" path so the
+            // existence of someone else's snapshot is not leaked.
+            return Err(ApiError::NotFound {
+                code: "snapshot_not_in_store",
+                message: format!("snapshot id {} not found", req.snapshot_id),
+            });
+        }
+        Some(_) => { /* caller owns this durable id */ }
+        None => {
+            require_role(role, Role::Admin).map_err(|_| ApiError::NotFound {
+                code: "snapshot_not_in_store",
+                message: format!("snapshot id {} not found", req.snapshot_id),
+            })?;
+        }
+    }
     let store = state
         .snapshot_store()
         .ok_or_else(|| ApiError::Unsupported {

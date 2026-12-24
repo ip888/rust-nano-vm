@@ -3900,6 +3900,7 @@ name = "vm-core"
 version = "0.0.3"
 dependencies = [
  "serde",
+ "serde_json",
  "thiserror",
 ]
 

@@ -142,6 +142,7 @@ impl TryFrom<CreateVmRequest> for VmConfig {
                 })
                 .collect(),
             network_policy: vm_core::GuestNetworkPolicy::default(),
+            require_fork_entropy_seal: true,
         })
     }
 }
