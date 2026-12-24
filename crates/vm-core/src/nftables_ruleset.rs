@@ -148,10 +148,27 @@ pub fn generate_ruleset(
     )
     .unwrap();
     writeln!(out, "add table inet {t}").unwrap();
+    // Chain policy stays `accept` so packets from *other* interfaces
+    // (Docker, k8s CNI, operator's own VMs) pass through our base
+    // chain untouched. Our sandbox's policy is enforced by the
+    // explicit `accept`/`drop` rules below that are all gated on
+    // `iifname "<iface>"`, plus a terminal `iifname "<iface>" drop`
+    // at the very end of this function — so default-deny still
+    // applies to *our* sandbox while unrelated host forwarding is
+    // not broken.
     writeln!(
         out,
         "add chain inet {t} forward_egress \
-         {{ type filter hook forward priority 0 ; policy drop ; }}"
+         {{ type filter hook forward priority 0 ; policy accept ; }}"
+    )
+    .unwrap();
+    // Short-circuit for non-sandbox traffic: any packet whose input
+    // interface is not our sandbox's TAP leaves this chain without
+    // further inspection. Keeps the per-sandbox rule count the only
+    // cost for the rest of the host.
+    writeln!(
+        out,
+        "add rule inet {t} forward_egress iifname != \"{iface}\" return"
     )
     .unwrap();
 
@@ -220,8 +237,18 @@ pub fn generate_ruleset(
         }
     }
 
-    // Final default-drop is implicit from chain policy drop — no
-    // extra rule needed. An explicit drop would be redundant.
+    // Terminal default-drop for *our* sandbox: everything that
+    // reached here on our iifname did not match an allow rule, so
+    // deny it. The chain's policy is `accept` so the drop must be
+    // explicit, pinned to our iifname so non-sandbox traffic (which
+    // was already short-circuited by the first rule's `return`)
+    // never reaches this line anyway.
+    writeln!(
+        out,
+        "add rule inet {t} forward_egress iifname \"{iface}\" \
+         counter drop comment \"default-deny\""
+    )
+    .unwrap();
     Ok(out)
 }
 
@@ -234,10 +261,17 @@ fn emit_cidr_accept(
     ports: &[u16],
 ) {
     if ports.is_empty() {
+        // Empty port list = any TCP port. UDP/ICMP/SCTP are not
+        // emitted; a tenant that wants UDP must grow a separate
+        // policy axis (see `docs/network-policy.md` on scope).
+        // Keeping the accept rule TCP-only mirrors the port
+        // block-list's TCP-only scope so the two axes don't
+        // disagree on protocol.
         writeln!(
             out,
             "add rule inet {t} forward_egress iifname \"{iface}\" \
-             {family} daddr {cidr} counter accept comment \"allow-list\""
+             {family} daddr {cidr} meta l4proto tcp counter accept \
+             comment \"allow-list\""
         )
         .unwrap();
         return;
@@ -290,8 +324,14 @@ fn hard_block_v6() -> &'static [&'static str] {
 
 /// Generate the inverse of [`generate_ruleset`]: tears the sandbox
 /// table down. Call at sandbox shutdown.
+///
+/// Uses `destroy table` (nft ≥ 1.0.3) rather than `delete table` so
+/// a double-teardown or a sweep against a table that is already
+/// gone is a no-op instead of an error — important for the
+/// orphan-reap path (`host_netsetup::reap_orphans_from_lists`)
+/// which may race against a successful Drop teardown.
 pub fn destroy_ruleset(table: &SandboxTableName) -> String {
-    format!("delete table inet {}\n", table.table())
+    format!("destroy table inet {}\n", table.table())
 }
 
 #[cfg(test)]
@@ -319,7 +359,13 @@ mod tests {
         let p = GuestNetworkPolicy::default();
         let rs = generate_ruleset(&p, &tn(), "nanovm-tap-01").unwrap();
         assert!(rs.contains("add table inet nanovm_abc123"));
-        assert!(rs.contains("policy drop"));
+        // Chain policy stays `accept` so non-sandbox forwarding is
+        // not broken; the first rule returns for non-sandbox
+        // traffic, and a terminal drop pinned to our iifname
+        // provides the per-sandbox default-deny.
+        assert!(rs.contains("policy accept"));
+        assert!(rs.contains("iifname != \"nanovm-tap-01\" return"));
+        assert!(rs.contains("iifname \"nanovm-tap-01\" counter drop comment \"default-deny\""));
         // Hard-block samples, both families.
         assert!(rs.contains("ip daddr 127.0.0.0/8 counter drop"));
         assert!(rs.contains("ip daddr 169.254.0.0/16 counter drop"));
@@ -333,6 +379,22 @@ mod tests {
         assert!(rs.contains("tcp dport 587 counter drop"));
         // No accept rules in the default policy (empty allow-list).
         assert!(!rs.contains("counter accept"));
+    }
+
+    #[test]
+    fn non_sandbox_traffic_short_circuits_before_any_drop() {
+        // Guarantees the host's other forwarding is not broken: the
+        // first rule must be `iifname != "<iface>" return`, before
+        // any hard-block drop, so unrelated packets never see a
+        // deny verdict from our chain.
+        let p = GuestNetworkPolicy::default();
+        let rs = generate_ruleset(&p, &tn(), "nanovm-tap-01").unwrap();
+        let shortcut = rs.find("iifname != \"nanovm-tap-01\" return").unwrap();
+        let first_drop = rs.find("counter drop").unwrap();
+        assert!(
+            shortcut < first_drop,
+            "non-sandbox short-circuit must precede every drop rule"
+        );
     }
 
     #[test]
@@ -360,7 +422,10 @@ mod tests {
             ..Default::default()
         };
         let rs = generate_ruleset(&p, &tn(), "nanovm-tap-01").unwrap();
-        assert!(rs.contains("ip daddr 93.184.216.0/24 counter accept"));
+        // TCP-only: `meta l4proto tcp` scopes the accept so UDP/
+        // ICMP/SCTP are not implicitly allowed, matching the port
+        // block-list's TCP-only scope.
+        assert!(rs.contains("ip daddr 93.184.216.0/24 meta l4proto tcp counter accept"));
         assert!(!rs.contains("93.184.216.0/24 tcp dport"));
     }
 
@@ -396,7 +461,9 @@ mod tests {
         };
         let rs = generate_ruleset(&p, &tn(), "nanovm-tap-01").unwrap();
         let drop_127 = rs.find("127.0.0.0/8 counter drop").unwrap();
-        let accept_universal = rs.find("0.0.0.0/0 counter accept").unwrap();
+        let accept_universal = rs
+            .find("0.0.0.0/0 meta l4proto tcp counter accept")
+            .unwrap();
         assert!(
             drop_127 < accept_universal,
             "hard-block drop must come before universal accept"
@@ -406,7 +473,10 @@ mod tests {
     #[test]
     fn destroy_is_idempotent_single_command() {
         let out = destroy_ruleset(&tn());
-        assert_eq!(out, "delete table inet nanovm_abc123\n");
+        // `destroy table` is idempotent on nft ≥ 1.0.3 — a repeat
+        // or a sweep against an already-removed table is a no-op
+        // rather than an error.
+        assert_eq!(out, "destroy table inet nanovm_abc123\n");
     }
 
     #[test]
