@@ -114,9 +114,7 @@ async fn main() -> anyhow::Result<()> {
                         peer_pid = ?cred.pid(),
                         "peer UID does not match --expected-peer-uid; rejecting connection"
                     );
-                    anyhow::bail!(
-                        "peer UID {peer_uid} does not match expected {expected}"
-                    );
+                    anyhow::bail!("peer UID {peer_uid} does not match expected {expected}");
                 }
                 tracing::info!(
                     peer_uid,
