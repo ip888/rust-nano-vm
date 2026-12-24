@@ -431,29 +431,29 @@ block; "Low" is hygiene.
   needs a real-KVM host to validate the `ioctl` allow-set before
   it ships.
 - **G2 — The VMM UID is the operator's service UID, not a per-VM
-  UID.** _Partial — per-VM UID lands with #350, rootfs isolation
-  still open._ The jailer does not drop privilege to a per-VM UID
-  or chroot the worker, so every VMM on the host shares one Unix
-  identity. Compromise of one VMM's user-space lets the attacker
-  read every other VMM's snapshot files and sockets. Mitigation
-  plan: run each `nanovm-vmm-child` under a dynamic UID
-  (DynamicUser= under systemd, or a user-namespace shim in the
-  jailer) and `chroot` or `pivot_root` into a per-VM rootfs. The
-  seccomp filter currently blocks `chroot`/`pivot_root` for the
-  VMM, so the jailer will have to do this before the filter is
-  installed.
+  UID.** _Addressed in code (#350 + #361); operator work still
+  needed to deploy it._ The jailer did not drop privilege to a
+  per-VM UID or chroot the worker, so every VMM on the host
+  shared one Unix identity. Mitigation plan: run each
+  `nanovm-vmm-child` under a dynamic UID (DynamicUser= under
+  systemd, or a user-namespace shim in the jailer) and `chroot`
+  or `pivot_root` into a per-VM rootfs. The seccomp filter
+  currently blocks `chroot`/`pivot_root` for the VMM, so the
+  jailer has to do this before the filter is installed.
 
-  _Status as of PR #350:_ `nanovm-jailer` now accepts
-  `--run-as-uid` / `--run-as-gid` and drops to those before
-  `execve`. When the jailer runs as root, Rust's stdlib also
-  calls `setgroups(0, NULL)` so the worker loses the operator's
-  supplementary groups (`library/std/src/sys/pal/unix/process/
-  process_unix.rs` in 1.100.1). A known consequence is that the
-  worker also loses membership in the `kvm` group — operators
-  must pass the kvm group via `--run-as-gid` on a typical
-  `root:kvm 660 /dev/kvm`. `chroot` / `pivot_root` into a per-VM
-  rootfs still needs design (where the rootfs lives, how it is
-  built, how it interacts with the snapshot restore path).
+  _Status as of PRs #350 + #361:_ `nanovm-jailer` accepts
+  `--run-as-uid` / `--run-as-gid` / `--chroot-dir` and performs
+  `chroot(2)` then `setgid`/`setuid` before `execve`. When the
+  jailer runs as root, Rust's stdlib also calls
+  `setgroups(0, NULL)` so the worker loses the operator's
+  supplementary groups. A known consequence is that the worker
+  loses membership in the `kvm` group — operators must pass the
+  kvm group via `--run-as-gid` on a typical `root:kvm 660
+  /dev/kvm`. The chroot is `chroot(2)`, not `pivot_root(2)`;
+  combined with the UID drop (which strips `CAP_SYS_CHROOT`
+  from the worker) this closes the "worker reads sibling
+  snapshots by path" half of G2. Full mount-namespace isolation
+  (`CLONE_NEWNS` + `pivot_root`) is a separate follow-up.
 - **G3 — Seccomp is off by default.** _Still open — pending
   real-KVM validation._ Every operator must remember to set
   `NANOVM_SECCOMP=1`. Mitigation plan: flip the default to `on`
@@ -674,6 +674,9 @@ block; "Low" is hygiene.
   argument-level filtering, G2's rootfs isolation, and G3's
   default-on flip are still open and need a real-KVM host to
   validate.
+- 2026-12-24: PR #361 adds `--chroot-dir` to the jailer; together
+  with #350 this covers G2 in code. Operators still have to
+  build the per-VM rootfs and allocate UIDs.
 - 2026-12-23: G6 (constant-time token compare), G15 (fail-closed on
   empty `NANOVM_API_TOKENS`) and G16 (`Developer` floor on the mutating
   route set) **resolved** by [PR #351](https://github.com/ip888/rust-nano-vm/pull/351)
