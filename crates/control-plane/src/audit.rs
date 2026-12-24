@@ -199,6 +199,22 @@ impl AuditLog {
         // A verifier re-computes `hash` from every line and confirms
         // that `prev_hash` points at the previous `hash`. Rewriting any
         // past line breaks the chain from that point forward.
+        //
+        // Invariant (review fix): the chain state (`seq`, `prev_hash`)
+        // ONLY advances after the on-disk append has successfully
+        // returned — otherwise a transient write error (ENOSPC, EIO)
+        // would leave the in-memory chain pointing at a record that
+        // doesn't exist on disk, and every subsequent `verify_chain`
+        // would return `Broken { prev_hash mismatch }`.
+        //
+        // Review fix #2: a non-object `record` would otherwise insert
+        // nothing but still bump the chain, poisoning every downstream
+        // line. Reject it outright.
+        if !record.is_object() {
+            tracing::error!("audit record is not a JSON object; refusing to append");
+            return;
+        }
+
         let mut chain_guard = match self.chain.lock() {
             Ok(g) => g,
             Err(poisoned) => poisoned.into_inner(),
@@ -206,28 +222,27 @@ impl AuditLog {
         let seq = chain_guard.seq;
         let prev_hash = chain_guard.prev_hash.clone();
         let mut stamped = record.clone();
-        if let Some(obj) = stamped.as_object_mut() {
+        {
+            let obj = stamped
+                .as_object_mut()
+                .expect("is_object checked above; unreachable");
             obj.insert(
                 "seq".to_owned(),
                 Value::Number(serde_json::Number::from(seq)),
             );
             obj.insert("prev_hash".to_owned(), Value::String(prev_hash.clone()));
-        } else {
-            tracing::error!("audit record is not a JSON object; chain fields skipped");
         }
         let hash = hash_record(&stamped);
-        if let Some(obj) = stamped.as_object_mut() {
-            obj.insert("hash".to_owned(), Value::String(hash.clone()));
-        }
-        chain_guard.seq = seq.saturating_add(1);
-        chain_guard.prev_hash = hash;
-        drop(chain_guard);
+        stamped
+            .as_object_mut()
+            .expect("is_object checked above; unreachable")
+            .insert("hash".to_owned(), Value::String(hash.clone()));
 
         if let Some(file) = &self.inner {
             let mut line = match serde_json::to_vec(&stamped) {
                 Ok(bytes) => bytes,
                 Err(err) => {
-                    tracing::error!(%err, "audit record failed to serialize");
+                    tracing::error!(%err, "audit record failed to serialize; chain not advanced");
                     return;
                 }
             };
@@ -237,9 +252,16 @@ impl AuditLog {
                 Err(poisoned) => poisoned.into_inner(),
             };
             if let Err(err) = guard.write_all(&line) {
-                tracing::error!(%err, "audit log append failed");
+                tracing::error!(%err, "audit log append failed; chain not advanced");
+                return;
             }
         }
+        // All writable sinks have accepted the record. It is now safe
+        // to advance the chain so the next append links to this one.
+        chain_guard.seq = seq.saturating_add(1);
+        chain_guard.prev_hash = hash;
+        drop(chain_guard);
+
         #[cfg(feature = "audit-sink")]
         if let Some(sender) = &self.sink_tx {
             crate::audit_sink::push(sender, stamped);
@@ -355,7 +377,10 @@ pub fn verify_chain(path: impl AsRef<Path>) -> std::io::Result<ChainVerifyOutcom
     let mut expect_seq: u64 = 1;
     let mut records: u64 = 0;
     let mut line_no: u64 = 0;
-    for raw in BufReader::new(file).lines().map_while(Result::ok) {
+    // Propagate IO errors instead of silently truncating the verify
+    // over a successful prefix (review fix).
+    for raw in BufReader::new(file).lines() {
+        let raw = raw?;
         line_no += 1;
         if raw.trim().is_empty() {
             continue;
@@ -572,6 +597,27 @@ mod tests {
             ChainVerifyOutcome::Broken { line, .. } => assert_eq!(line, 2),
             other => panic!("expected Broken, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn non_object_record_is_rejected_and_does_not_advance_chain() {
+        // G14 review fix: a non-object `record` would previously have
+        // written nothing but advanced `seq`, poisoning every
+        // subsequent on-disk record (they'd carry a seq that doesn't
+        // match the hash chain).
+        let tmp = NamedTempFile::new().unwrap();
+        let log = AuditLog::open(tmp.path()).unwrap();
+        log.append(&json!({"op": "a"}));
+        // Not an object — must be rejected without a chain bump.
+        log.append(&json!(42));
+        log.append(&json!("hello"));
+        log.append(&json!(["a", "b"]));
+        // Next valid append still chains to the first record.
+        log.append(&json!({"op": "b"}));
+        assert!(matches!(
+            verify_chain(tmp.path()).unwrap(),
+            ChainVerifyOutcome::Ok { records: 2 }
+        ));
     }
 
     #[test]
