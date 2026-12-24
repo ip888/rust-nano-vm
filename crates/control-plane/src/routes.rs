@@ -423,6 +423,12 @@ impl AppState {
         &self.metrics
     }
 
+    /// Borrow the fork-quota handle. Used by sibling modules
+    /// (`sandbox`) that mirror the fork path's throttling.
+    pub(crate) fn fork_quota(&self) -> &Arc<crate::ForkQuota> {
+        &self.fork_quota
+    }
+
     /// Borrow the warm pool. Test/observability helper.
     #[doc(hidden)]
     pub fn warm_pool(&self) -> &Arc<WarmPool> {
