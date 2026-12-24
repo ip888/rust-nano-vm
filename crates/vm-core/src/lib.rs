@@ -16,12 +16,14 @@ use thiserror::Error;
 
 pub mod egress_gate;
 pub mod net_policy;
+pub mod nftables_ruleset;
 
 pub use egress_gate::{EgressGate, HostResolver, StdResolver};
 pub use net_policy::{
     is_hard_blocked, AllowedDestination, BlockReason, GuestNetworkPolicy, NetworkUsageCounters,
     DEFAULT_BLOCKED_PORTS,
 };
+pub use nftables_ruleset::{destroy_ruleset, generate_ruleset, SandboxTableName};
 
 /// Opaque identifier for a VM instance managed by a [`Hypervisor`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
