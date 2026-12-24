@@ -479,6 +479,19 @@ block; "Low" is hygiene.
   and the `post_fork_reseed` hook now actually runs on forks of
   such snapshots. The common "boot → snapshot before the agent
   connects → fork" path is covered end-to-end.
+  **Fail-closed seal:** `VmConfig::require_fork_entropy_seal`
+  defaults to `true`, so a `restore()` whose `ReseedEntropy` +
+  `NotifyFork` RPCs do not complete tears the VM down and
+  surfaces a `VmError::Backend("post-fork entropy seal failed…")`,
+  so no caller can interact with — exec into, read from — a
+  fork whose seal did not land. Note this does not shrink the
+  pre-seal window itself: the vCPU is spawned before the reseed
+  runs, so the guest kernel and any init that races the agent's
+  vsock connect can still observe pre-snapshot bytes until the
+  RPCs land. Narrowing that window is the job of the planned
+  VMGenID virtio-mmio device (zero-RTT kernel-CRNG reseed) and
+  of the `java-fork-hook` for userspace PRNGs. The opt-out
+  (`false`) is for lab harnesses only and is logged loudly.
   **Remaining gap:** live-connection snapshots (serializing the
   `ConnectionTable`, packet deques and queue cursors mid-flight)
   are still refused with a clear message. A VMGenID virtio-mmio
