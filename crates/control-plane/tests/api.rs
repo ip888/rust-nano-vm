@@ -2606,16 +2606,13 @@ fn app_two_orgs_with_fs_store_and_recovery(
         ("globex-token", OrgId::new("globex")),
     ]);
     let hv: Arc<dyn vm_core::Hypervisor> = Arc::new(MockHypervisor::new());
-    let store: Arc<dyn snapshot::SnapshotStore> =
-        Arc::new(snapshot::FsSnapshotStore::new(root));
+    let store: Arc<dyn snapshot::SnapshotStore> = Arc::new(snapshot::FsSnapshotStore::new(root));
     let recovery = Arc::new(RecoveryStore::open(state_path).unwrap());
-    router()
-        .layer(Extension(Arc::new(tokens)))
-        .with_state(
-            AppState::new(hv)
-                .with_snapshot_store(Some(store))
-                .with_recovery_store(recovery),
-        )
+    router().layer(Extension(Arc::new(tokens))).with_state(
+        AppState::new(hv)
+            .with_snapshot_store(Some(store))
+            .with_recovery_store(recovery),
+    )
 }
 
 #[tokio::test]
