@@ -207,7 +207,10 @@ impl AuditLog {
         let prev_hash = chain_guard.prev_hash.clone();
         let mut stamped = record.clone();
         if let Some(obj) = stamped.as_object_mut() {
-            obj.insert("seq".to_owned(), Value::Number(serde_json::Number::from(seq)));
+            obj.insert(
+                "seq".to_owned(),
+                Value::Number(serde_json::Number::from(seq)),
+            );
             obj.insert("prev_hash".to_owned(), Value::String(prev_hash.clone()));
         } else {
             tracing::error!("audit record is not a JSON object; chain fields skipped");
@@ -328,7 +331,10 @@ pub enum ChainVerifyOutcome {
     /// Every record's `hash` matches a re-computation and every
     /// `prev_hash` matches the preceding record's `hash`. `records`
     /// is the number of records walked.
-    Ok { records: u64 },
+    Ok {
+        /// Number of records that verified successfully.
+        records: u64,
+    },
     /// A record in the log is inconsistent with the chain. Carries
     /// the one-based line number and a short human-readable reason.
     Broken {
@@ -363,10 +369,7 @@ pub fn verify_chain(path: impl AsRef<Path>) -> std::io::Result<ChainVerifyOutcom
                 })
             }
         };
-        let claimed_hash = v
-            .get("hash")
-            .and_then(Value::as_str)
-            .map(ToOwned::to_owned);
+        let claimed_hash = v.get("hash").and_then(Value::as_str).map(ToOwned::to_owned);
         let claimed_seq = v.get("seq").and_then(Value::as_u64);
         let claimed_prev = v
             .get("prev_hash")

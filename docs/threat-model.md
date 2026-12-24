@@ -591,7 +591,7 @@ block; "Low" is hygiene.
   it; still, a per-org leaky bucket would be cheap defence in depth.
 - **G14 — The audit log is append-only to a local file but has no
   hash-chain.**
-  _Status: **RESOLVED** by [PR #TBD](https://github.com/ip888/rust-nano-vm/pulls)._
+  _Status: **RESOLVED** by [PR #375](https://github.com/ip888/rust-nano-vm/pull/375)._
   Every record appended by `AuditLog::append` is now stamped with
   `seq` (monotonic, resumed across restarts), `prev_hash`
   (sha256 hex of the previous record), and `hash` (sha256 hex of
