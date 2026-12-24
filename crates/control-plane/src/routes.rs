@@ -577,6 +577,7 @@ pub fn router() -> Router<AppState> {
     Router::new()
         .route("/healthz", get(healthz))
         .route("/readyz", get(readyz))
+        .route("/status", get(status))
         .route("/openapi.json", get(openapi))
         // /metrics is on the outer router (no auth). Operators that don't
         // want it publicly reachable should bind to 127.0.0.1 or restrict
@@ -706,6 +707,21 @@ pub fn cors_layer_from_with_credentials(
 
 async fn healthz() -> &'static str {
     "ok"
+}
+
+/// `GET /status` — unauthenticated public-status surface. Returns a
+/// stable, non-fingerprinting JSON shape a public status page or
+/// uptime monitor can consume without a bearer. No crate version,
+/// no backend label — those live under `/v1/health` behind auth.
+/// Covers production-readiness.md §5.5 at the API layer; the
+/// static page that renders this lives in web/ and is not part of
+/// the control plane.
+async fn status(State(state): State<AppState>) -> Json<serde_json::Value> {
+    Json(serde_json::json!({
+        "ok": true,
+        "uptime_secs": state.start_instant.elapsed().as_secs(),
+        "started_at": state.started_at,
+    }))
 }
 
 /// `GET /readyz` — readiness. Unauthenticated like `/healthz`. Returns
