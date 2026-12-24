@@ -224,20 +224,15 @@ fn restore_fails_closed_when_post_fork_reseed_cannot_land() {
 }
 
 /// Happy-path: two forks of the same snapshot must observe
-/// different `/dev/urandom` bytes. Blocked today by slice-1's
-/// refusal to snapshot a VM with a live vsock connection.
+/// different `/dev/urandom` bytes.
 ///
-/// Marked `#[ignore]` so a default `cargo test` run **cannot**
-/// read as proof the behaviour works — a skip-as-ok would silently
-/// greenlight an unproven claim. When run explicitly with
-/// `--ignored`, the test still panics on the slice-1 refusal, so
-/// there is no silent-success path either. Drop `#[ignore]` **and**
-/// the refusal guard below once Option A slice 2 lands.
+/// Unblocked by the Firecracker-style transport-reset slice (see
+/// `docs/vsock-snapshot-design.md`): `snapshot()` now drops live
+/// vsock connections and queues `VIRTIO_VSOCK_EVENT_TRANSPORT_RESET`
+/// for the restored guest. The agent reconnects on its own
+/// (PR #385) and `post_fork_reseed` runs over the fresh
+/// connection.
 #[test]
-#[ignore = "G4 happy-path is unproven: blocked by Option A slice 2 \
-            (snapshot of a VM with a live vsock connection is \
-            refused today). Run with --ignored once slice 2 lands \
-            and remove this attribute plus the refusal guard."]
 fn two_forks_see_different_urandom_bytes() {
     let Some((kernel, initrd)) = fixtures() else {
         eprintln!(
@@ -286,15 +281,7 @@ fn two_forks_see_different_urandom_bytes() {
             let _ = hv.stop(source.id);
             let _ = hv.destroy(source.id);
             let msg = error.to_string();
-            // Slice 1 refuses snapshot of a live-vsock VM. We do
-            // not treat that as a soft skip here — a soft skip would
-            // read like a passing proof of randomness divergence.
-            // Fail loud with the slice-2 blocker named, so the
-            // operator sees exactly what is unproven.
-            panic!(
-                "g4 happy-path is unproven: snapshot of a VM with a live vsock \
-                 connection is refused today (Option A slice 2). Backend error: {msg}"
-            );
+            panic!("g4 happy-path: unexpected snapshot error: {msg}");
         }
     };
 

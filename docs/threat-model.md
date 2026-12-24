@@ -507,23 +507,38 @@ block; "Low" is hygiene.
   `--ignored` run can read as a passing proof.
 
   **Blast radius for cloud use.** The quiescence requirement
-  also blocks the warm-sandbox fork flow (snapshot a VM whose
-  agent is connected and serving exec RPCs, then fork off that
-  snapshot): the agent connects on boot and keeps the vsock
+  previously blocked the warm-sandbox fork flow (snapshot a VM
+  whose agent is connected and serving exec RPCs, then fork off
+  that snapshot): the agent connects on boot and kept the vsock
   table non-empty, so no post-boot `POST /v1/vms/:id/snapshot`
-  on such a VM succeeds. The pre-warm pool (`sandbox/invoke`)
-  must either snapshot a cold-boot image before the agent
-  connects (narrow race) or wait for Option A slice 2 to land.
-  Closing slice 2 is therefore prioritised ahead of VMGenID and
-  the Java fork hook.
-  **Remaining gap:** live-connection snapshots (serializing the
-  `ConnectionTable`, packet deques and queue cursors mid-flight)
-  are still refused with a clear message. A VMGenID virtio-mmio
-  device is also a planned follow-up as defence in depth, so the
-  kernel-CRNG half of G4 has a zero-RTT path independent of the
-  agent. See `docs/fork-entropy-design.md` for the full design.
-  Section 6.4 remains the tenant contract until live-connection
-  snapshots land.
+  on such a VM succeeded. **Option A slice 2** now takes the
+  Firecracker-style path (see `docs/vsock-snapshot-design.md`):
+  at snapshot time the host closes live vsock connections, keeps
+  listeners, and queues `VIRTIO_VSOCK_EVENT_TRANSPORT_RESET`
+  into the event queue (queue 2); on restore the host delivers
+  that event before the vCPU runs, the guest agent sees its
+  session end, re-enters the reconnect loop added by PR #385 and
+  re-establishes the control connection in the fork. The
+  quiescence check is correspondingly narrowed — it still rejects
+  pending host→guest packets or interrupts, but no longer
+  requires the connection table to be empty. Snapshotting a warm
+  sandbox with a connected agent therefore succeeds end-to-end
+  on main, up to proof on real KVM (see below).
+  **Remaining gap:** a VMGenID virtio-mmio device is still a
+  planned follow-up as defence in depth, so the kernel-CRNG half
+  of G4 has a zero-RTT path independent of the agent, and the
+  Java fork hook covers in-process generators that do not
+  re-read the OS CRNG per draw. See `docs/fork-entropy-design.md`
+  for the full design. Section 6.4 remains the tenant contract
+  until both land and are verified on real KVM.
+
+  **What slice 2 still needs real KVM to prove.** The design
+  and the unit tests cover the host-side state machine, but the
+  end-to-end proof — that `two_forks_see_different_urandom_bytes`
+  passes on a warm snapshot, and that the agent reconnects after
+  the TRANSPORT_RESET event — must run on Ihor's laptop (no
+  `/dev/kvm` in the sandbox container or CI). That hand-off is
+  tracked in the thread "Verify real KVM on the laptop".
 - **G15 — Auth-off mode grants anonymous callers `Admin`.**
   _Status: **RESOLVED** by [PR #351](https://github.com/ip888/rust-nano-vm/pull/351) (merged 2026-12-23)._
   When `NANOVM_API_TOKENS` is empty (common for local dev, and the
