@@ -332,12 +332,25 @@ impl Metrics {
         }
     }
 
-    /// Convenience: read a snapshot of the current per-sandbox
-    /// counters and fold the full absolute values as deltas. Used by
-    /// tests and by the sandbox-teardown path where the counters go
-    /// out of scope immediately after the fold, so "delta since last
-    /// fold" is identical to the absolute values.
-    pub fn fold_network_counters(&self, org: &str, counters: &vm_core::NetworkUsageCounters) {
+    /// Fold a sandbox's final network counters into per-org totals
+    /// **at teardown only**.
+    ///
+    /// This reads the absolute counter values and adds them as deltas.
+    /// That is correct **only** when the counters are about to be
+    /// dropped (sandbox tearing down) — at that point "absolute" and
+    /// "delta since last fold" are the same because there will be no
+    /// next fold.
+    ///
+    /// Do **not** call this on a periodic tick against a live sandbox:
+    /// each call would re-add the cumulative totals and the billing
+    /// numbers would grow quadratically. For periodic reads of a live
+    /// sandbox, track the last-seen values per sandbox and pass only
+    /// the differences to [`record_network_usage`].
+    pub fn fold_network_counters_at_teardown(
+        &self,
+        org: &str,
+        counters: &vm_core::NetworkUsageCounters,
+    ) {
         self.record_network_usage(
             org,
             counters.tx_bytes(),
@@ -799,14 +812,14 @@ mod tests {
     }
 
     #[test]
-    fn fold_network_counters_reads_tx_rx_and_blocks() {
+    fn fold_network_counters_at_teardown_reads_tx_rx_and_blocks() {
         let m = Metrics::new();
         let c = vm_core::NetworkUsageCounters::default();
         c.add_tx(42);
         c.add_rx(7);
         c.record_blocked();
         c.record_blocked();
-        m.fold_network_counters("acme", &c);
+        m.fold_network_counters_at_teardown("acme", &c);
         assert_eq!(m.network_tx_bytes("acme"), 42);
         assert_eq!(m.network_rx_bytes("acme"), 7);
         assert_eq!(m.network_blocked("acme"), 2);
