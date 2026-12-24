@@ -492,6 +492,30 @@ block; "Low" is hygiene.
   VMGenID virtio-mmio device (zero-RTT kernel-CRNG reseed) and
   of the `java-fork-hook` for userspace PRNGs. The opt-out
   (`false`) is for lab harnesses only and is logged loudly.
+
+  **What is proven and what is unproven.** The fail-closed half
+  of the seal is exercised by `crates/vm-kvm/tests/g4_fork_entropy_seal_boot.rs`
+  (`restore_fails_closed_when_post_fork_reseed_cannot_land`).
+  The happy-path half — that two forks of the same snapshot see
+  different `/dev/urandom` bytes — is **unproven on main
+  today**: slice-1 of Option A still refuses `snapshot()` on a
+  VM with a live vsock connection (`virtio_vsock::VsockDevice::is_quiescent`
+  returns false when the agent is connected), so the acceptance
+  check cannot run end-to-end. The matching cargo test case is
+  `#[ignore]`-gated with that reason and also panics on the
+  slice-1 refusal, so neither a default run nor an explicit
+  `--ignored` run can read as a passing proof.
+
+  **Blast radius for cloud use.** The quiescence requirement
+  also blocks the warm-sandbox fork flow (snapshot a VM whose
+  agent is connected and serving exec RPCs, then fork off that
+  snapshot): the agent connects on boot and keeps the vsock
+  table non-empty, so no post-boot `POST /v1/vms/:id/snapshot`
+  on such a VM succeeds. The pre-warm pool (`sandbox/invoke`)
+  must either snapshot a cold-boot image before the agent
+  connects (narrow race) or wait for Option A slice 2 to land.
+  Closing slice 2 is therefore prioritised ahead of VMGenID and
+  the Java fork hook.
   **Remaining gap:** live-connection snapshots (serializing the
   `ConnectionTable`, packet deques and queue cursors mid-flight)
   are still refused with a clear message. A VMGenID virtio-mmio
