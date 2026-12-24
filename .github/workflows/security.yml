@@ -110,7 +110,10 @@ jobs:
           rustup component add rust-src --toolchain nightly
 
       - name: Install cargo-fuzz
-        run: cargo +nightly install cargo-fuzz --locked --version '^0.12' || true
+        # `--locked` ships cargo-fuzz's own Cargo.lock, which pins a
+        # rustix release that no longer compiles on recent nightlies;
+        # without `--locked` cargo resolves to a working transitive set.
+        run: cargo install cargo-fuzz --version '^0.12'
 
       - name: Run libFuzzer for ~20s
         working-directory: crates/${{ matrix.target.crate }}
