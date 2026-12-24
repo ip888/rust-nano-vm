@@ -2807,7 +2807,9 @@ async fn import_refuses_cross_org_durable_snapshot() {
     )
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND, "got body {body:?}");
-    assert_eq!(body["error"]["code"], "snapshot_not_in_store");
+    // G12: cross-tenant lookups render as the generic 404 so the
+    // existence of acme's snapshot is not leaked on the wire.
+    assert_eq!(body["error"]["code"], "not_found");
 
     // Acme can still import its own snapshot — the gate is about
     // ownership, not about blocking the legitimate path.
