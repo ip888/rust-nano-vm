@@ -497,7 +497,10 @@ mod tests {
             );
         }
         // 172.32.x.x is NOT private.
-        assert_eq!(is_hard_blocked(IpAddr::V4(Ipv4Addr::new(172, 32, 0, 1))), None);
+        assert_eq!(
+            is_hard_blocked(IpAddr::V4(Ipv4Addr::new(172, 32, 0, 1))),
+            None
+        );
     }
 
     #[test]
@@ -552,10 +555,7 @@ mod tests {
             Some(BlockReason::BlockedPort)
         );
         // 443 passes the port filter and the open allow-list.
-        assert_eq!(
-            p.classify(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)), 443),
-            None
-        );
+        assert_eq!(p.classify(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)), 443), None);
     }
 
     #[test]
