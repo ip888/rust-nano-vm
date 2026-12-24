@@ -3355,8 +3355,12 @@ version = "0.0.3"
 dependencies = [
  "aws-config",
  "aws-sdk-s3",
+ "base64 0.23.1",
+ "hmac 0.13.0",
  "serde",
  "serde_json",
+ "sha2 0.11.3",
+ "subtle",
  "thiserror",
  "tokio",
 ]
@@ -3873,6 +3877,7 @@ dependencies = [
  "smoltcp",
  "thiserror",
  "virtio-queue",
+ "vm-core",
 ]
 
 [[package]]
@@ -3886,6 +3891,8 @@ dependencies = [
 name = "virtio-vsock"
 version = "0.0.3"
 dependencies = [
+ "serde",
+ "serde_json",
  "thiserror",
 ]
 
@@ -3894,6 +3901,7 @@ name = "vm-core"
 version = "0.0.3"
 dependencies = [
  "serde",
+ "serde_json",
  "thiserror",
 ]
 

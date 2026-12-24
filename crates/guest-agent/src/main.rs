@@ -140,52 +140,67 @@ fn vsock_port_from_env() -> Option<u32> {
 }
 
 /// Connect to the host over AF_VSOCK and serve the length-prefixed
-/// request/response protocol over that stream.
+/// request/response protocol over that stream. Reconnect on every
+/// clean session end so the agent survives a
+/// `VIRTIO_VSOCK_EVENT_TRANSPORT_RESET` from the host — which the
+/// host raises on snapshot/restore (see
+/// `docs/vsock-snapshot-design.md`) — without a reboot.
 ///
 /// As the guest's PID 1 the agent must not exit (that panics the
-/// kernel), so connect failures and a closed session both fall through
-/// to a parked halt loop rather than returning.
+/// kernel), so a connect budget that drains without a success, and
+/// a session end followed by a drained reconnect budget, both fall
+/// through to a parked halt loop rather than returning.
 fn run_vsock_session(port: u32) {
-    use std::time::Duration;
-    use vsock::VsockStream;
-
     kmsg_log(&format!(
         "nanovm-agent: vsock mode (proto v{PROTOCOL_VERSION}, host_cid={VMADDR_CID_HOST}, port={port}, pid={})\n",
         std::process::id(),
     ));
 
-    // The host device + listener are up by the time the guest driver
-    // probes, but the agent may race ahead of the host accepting; retry
-    // briefly before giving up.
-    let mut stream = None;
+    loop {
+        let Some(stream) = connect_with_budget(port, /* label */ "connect") else {
+            kmsg_log("nanovm-agent: vsock connect gave up; parking\n");
+            park_forever();
+        };
+
+        kmsg_log("nanovm-agent: vsock connected; serving requests\n");
+        match stream.try_clone() {
+            Ok(reader) => run_length_prefixed_session(reader, stream),
+            Err(e) => kmsg_log(&format!("nanovm-agent: vsock try_clone failed: {e}\n")),
+        }
+        // The session ended — either the host closed, or
+        // `TRANSPORT_RESET` tore the socket down from under us.
+        // Loop back and reconnect; the host's listener stays up
+        // across a reset (the virtio-vsock event only closes live
+        // connections, not listen sockets — see
+        // docs/vsock-snapshot-design.md), so the next
+        // `VsockStream::connect_with_cid_port` lands on the same
+        // port.
+        kmsg_log("nanovm-agent: vsock session ended; reconnecting\n");
+    }
+}
+
+/// Retry `VsockStream::connect_with_cid_port` on the default host
+/// CID for up to ~10 s (50 × 200 ms). Returns `None` only if every
+/// attempt fails — a transient listener bring-up delay after
+/// `TRANSPORT_RESET` must fit inside the budget.
+fn connect_with_budget(port: u32, label: &str) -> Option<vsock::VsockStream> {
+    use std::time::Duration;
+    use vsock::VsockStream;
+
     for attempt in 1..=50u32 {
         match VsockStream::connect_with_cid_port(VMADDR_CID_HOST, port) {
-            Ok(s) => {
-                stream = Some(s);
-                break;
-            }
+            Ok(s) => return Some(s),
             Err(e) => {
                 if attempt == 1 || attempt % 10 == 0 {
                     kmsg_log(&format!(
-                        "nanovm-agent: vsock connect attempt {attempt} failed: {e}\n"
+                        "nanovm-agent: vsock {label} attempt {attempt} failed: {e}\n"
                     ));
                 }
                 std::thread::sleep(Duration::from_millis(200));
             }
         }
     }
-    let Some(stream) = stream else {
-        kmsg_log("nanovm-agent: vsock connect gave up; parking\n");
-        park_forever();
-    };
-
-    kmsg_log("nanovm-agent: vsock connected; serving requests\n");
-    match stream.try_clone() {
-        Ok(reader) => run_length_prefixed_session(reader, stream),
-        Err(e) => kmsg_log(&format!("nanovm-agent: vsock try_clone failed: {e}\n")),
-    }
-    kmsg_log("nanovm-agent: vsock session ended; parking\n");
-    park_forever();
+    None
 }
 
 /// Busy-spin loop that logs `nanovm-tick <n>` to `/dev/kmsg` forever.
