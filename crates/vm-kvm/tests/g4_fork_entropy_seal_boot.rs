@@ -21,10 +21,14 @@
 //!    agent, so the restore can drive `ReseedEntropy` +
 //!    `NotifyFork` into an already-connected agent. That path is
 //!    blocked today by the slice-1 restriction on `snapshot()`
-//!    (only quiescent vsock devices are accepted); this test
-//!    detects the refusal and skips with a clear message, so the
-//!    moment Option A slice 2 lands it starts running without a
-//!    code change.
+//!    (only quiescent vsock devices are accepted). The test
+//!    carries `#[ignore = "..."]` with the slice-2 reason so a
+//!    default run **does not** show it as a passing test (a
+//!    skip-as-ok would read like proof the behaviour works). When
+//!    explicitly run (`--ignored`), it also panics with the same
+//!    message on the snapshot refusal, so there is no silent
+//!    success path. Drop the `#[ignore]` and the refusal guard
+//!    once Option A slice 2 lands.
 //!
 //! Skips (and passes) when the fixtures aren't built:
 //!   tools/kernel/build-tiny-kernel.sh
@@ -221,10 +225,19 @@ fn restore_fails_closed_when_post_fork_reseed_cannot_land() {
 
 /// Happy-path: two forks of the same snapshot must observe
 /// different `/dev/urandom` bytes. Blocked today by slice-1's
-/// refusal to snapshot a VM with a live vsock connection; the test
-/// detects the refusal and skips, so it will start running
-/// automatically once Option A slice 2 lands.
+/// refusal to snapshot a VM with a live vsock connection.
+///
+/// Marked `#[ignore]` so a default `cargo test` run **cannot**
+/// read as proof the behaviour works — a skip-as-ok would silently
+/// greenlight an unproven claim. When run explicitly with
+/// `--ignored`, the test still panics on the slice-1 refusal, so
+/// there is no silent-success path either. Drop `#[ignore]` **and**
+/// the refusal guard below once Option A slice 2 lands.
 #[test]
+#[ignore = "G4 happy-path is unproven: blocked by Option A slice 2 \
+            (snapshot of a VM with a live vsock connection is \
+            refused today). Run with --ignored once slice 2 lands \
+            and remove this attribute plus the refusal guard."]
 fn two_forks_see_different_urandom_bytes() {
     let Some((kernel, initrd)) = fixtures() else {
         eprintln!(
@@ -273,17 +286,15 @@ fn two_forks_see_different_urandom_bytes() {
             let _ = hv.stop(source.id);
             let _ = hv.destroy(source.id);
             let msg = error.to_string();
-            if msg.contains("live vsock connection")
-                || msg.contains("pending vsock I/O")
-                || msg.contains("snapshot of a VM with a live vsock")
-            {
-                eprintln!(
-                    "g4 happy-path: skipping — snapshot of a live-vsock VM is not \
-                     supported yet (Option A slice 2). Error was: {msg}"
-                );
-                return;
-            }
-            panic!("g4 happy-path: unexpected snapshot error: {msg}");
+            // Slice 1 refuses snapshot of a live-vsock VM. We do
+            // not treat that as a soft skip here — a soft skip would
+            // read like a passing proof of randomness divergence.
+            // Fail loud with the slice-2 blocker named, so the
+            // operator sees exactly what is unproven.
+            panic!(
+                "g4 happy-path is unproven: snapshot of a VM with a live vsock \
+                 connection is refused today (Option A slice 2). Backend error: {msg}"
+            );
         }
     };
 
