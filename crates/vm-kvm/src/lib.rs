@@ -1638,7 +1638,12 @@ impl KvmHypervisor {
     /// the stop/join are logged but not surfaced: the caller is
     /// already returning the underlying seal failure as the primary
     /// error, and a secondary teardown error would obscure it.
-    fn shutdown_runtime(thread: KvmVcpuThread, _runtime: KvmVmRuntime, kick_signal: c_int) {
+    ///
+    /// `runtime` is taken by value because its `Drop` is what
+    /// releases the KVM fds, the vsock `Arc`, and any `PortProxy`
+    /// listeners the restore registered — the parameter is
+    /// load-bearing, not unused.
+    fn shutdown_runtime(thread: KvmVcpuThread, runtime: KvmVmRuntime, kick_signal: c_int) {
         thread.control.stop.store(true, Ordering::SeqCst);
         thread.control.cvar.notify_all();
         if let Err(e) = thread.handle.kill(kick_signal) {
@@ -1648,9 +1653,7 @@ impl KvmHypervisor {
             Ok(_) => {}
             Err(e) => eprintln!("vm-kvm: shutdown_runtime vCPU join failed: {e}"),
         }
-        // `_runtime` drops here, releasing the KVM fds, vsock
-        // backend, and any port proxies the restore may have
-        // registered.
+        drop(runtime);
     }
 
     /// On-disk directory for a snapshot id, under the process temp dir.

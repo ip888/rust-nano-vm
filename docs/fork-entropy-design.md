@@ -172,10 +172,23 @@ snapshots written before the field existed):
   `restore()` tears down the half-started vCPU + runtime via
   `shutdown_runtime` and returns
   `VmError::Backend("post-fork entropy seal failed, restore
-  aborted: …")`. The VM is never inserted into `inner.vms`, so a
-  caller cannot accidentally run tenant code against a fork whose
-  `/dev/urandom` is still pre-snapshot bytes or whose `fork_id`
-  is stale. This is what "G4 fails closed" means in practice.
+  aborted: …")`. The VM is never inserted into `inner.vms`, so
+  no caller can interact with — exec into, read from, port-forward
+  into — a fork whose seal did not land. This is what "G4 fails
+  closed" means in practice.
+
+  What the seal **does not** shrink is the pre-seal window
+  itself. The vCPU is spawned before the reseed runs (the agent
+  has to boot and connect out over vsock before the RPCs can
+  land), so the guest kernel and any init that races the agent
+  can still observe pre-snapshot bytes between vCPU start and
+  the RPC completing. Narrowing that window is the job of the
+  planned VMGenID virtio-mmio device (zero-RTT kernel-CRNG
+  reseed, works without an agent) and of the `java-fork-hook`
+  for userspace PRNGs. On failure the window is in fact *wider*
+  than on the pre-PR non-fatal path — we wait for the full RPC
+  timeout before tearing down — which is fine because the
+  caller never sees the half-sealed VM.
 - **`false`**. The reseed failure is logged loudly
   (`vm-kvm: WARNING post-fork reseed failed (opted out of
   seal): …`) and the VM is handed to the caller. Only safe for
