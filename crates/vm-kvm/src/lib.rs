@@ -28,7 +28,7 @@ mod vmstate;
 // can reach `install_default_filter` without going through the
 // `KvmHypervisor::new` env-var bootstrap.
 #[cfg(feature = "kvm")]
-pub use seccomp::install_default_filter;
+pub use seccomp::{install_default_filter, install_default_filter_v2};
 
 // Same shape as the seccomp re-export above: lets integration tests
 // and out-of-tree callers apply the v1 cgroup caps without going
@@ -962,7 +962,7 @@ impl KvmHypervisor {
     #[cfg(feature = "kvm")]
     pub fn new() -> VmResult<Self> {
         if seccomp::env_opts_in() {
-            seccomp::install_default_filter()?;
+            seccomp::install_default_filter_v2(seccomp::env_strict_opts_in())?;
         }
         if cgroups::env_opts_in() {
             cgroups::install_default_limits()?;
