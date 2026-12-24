@@ -376,12 +376,11 @@ pub fn verify_chain(path: impl AsRef<Path>) -> std::io::Result<ChainVerifyOutcom
     let mut prev_hash = AUDIT_CHAIN_SEED.to_owned();
     let mut expect_seq: u64 = 1;
     let mut records: u64 = 0;
-    let mut line_no: u64 = 0;
     // Propagate IO errors instead of silently truncating the verify
     // over a successful prefix (review fix).
-    for raw in BufReader::new(file).lines() {
+    for (idx, raw) in (1_u64..).zip(BufReader::new(file).lines()) {
         let raw = raw?;
-        line_no += 1;
+        let line_no = idx;
         if raw.trim().is_empty() {
             continue;
         }
