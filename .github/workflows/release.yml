@@ -129,6 +129,10 @@ jobs:
         with:
           generate_release_notes: true
           fail_on_unmatched_files: true
+          # Mark semver prereleases (e.g. v0.0.4-rc1) as prerelease so
+          # GitHub's "Latest release" keeps pointing at the newest
+          # stable tag. The action doesn't auto-detect the `-` suffix.
+          prerelease: ${{ contains(github.ref_name, '-') }}
           files: |
             dist/*.tar.gz
             dist/*.sha256

@@ -60,7 +60,7 @@ pub enum Reply {
 
 /// Per-table configuration the spec leaves up to the
 /// implementation.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
 pub struct TableConfig {
     /// The host's well-known context id. Used as the `src_cid` on
     /// every outbound packet.
@@ -68,6 +68,13 @@ pub struct TableConfig {
     /// Receive buffer size advertised to the peer on every accept
     /// (the `buf_alloc` field in our outgoing `Response` packet).
     pub default_buf_alloc: u32,
+    /// Maximum number of simultaneous tracked connections. A guest
+    /// that keeps sending fresh `Request` headers with distinct
+    /// `src_port` values would otherwise be able to grow the host-
+    /// side `HashMap` without bound and exhaust VMM memory. Beyond
+    /// the cap `Request`s are refused with `Rst` and the existing
+    /// set is left alone.
+    pub max_connections: usize,
 }
 
 impl Default for TableConfig {
@@ -75,6 +82,11 @@ impl Default for TableConfig {
         Self {
             local_cid: HYPERVISOR_CID,
             default_buf_alloc: 64 * 1024,
+            // 1024 is well beyond any legitimate single-guest fan-out
+            // (one agent host usually holds <10 live streams) but
+            // cheap in RAM (a `Connection` is ~hundreds of bytes).
+            // Deployments that know they need more can bump it.
+            max_connections: 1024,
         }
     }
 }
@@ -114,6 +126,21 @@ impl ConnectionTable {
     /// `true` when no connections are tracked.
     pub fn is_empty(&self) -> bool {
         self.connections.is_empty()
+    }
+
+    /// Borrow the table's config (local cid + default buffer size).
+    /// Used by snapshot serialization.
+    pub fn config(&self) -> &TableConfig {
+        &self.cfg
+    }
+
+    /// Snapshot the set of listening local ports. Used by snapshot
+    /// serialization so a restored device can re-accept connections
+    /// on the same ports.
+    pub fn listening_ports(&self) -> Vec<u32> {
+        let mut ports: Vec<u32> = self.listening.iter().copied().collect();
+        ports.sort_unstable();
+        ports
     }
 
     /// Borrow the connection identified by `id`, if any.
@@ -188,6 +215,14 @@ impl ConnectionTable {
         // Spec: a Request that names a (src, dst) pair already in
         // use is treated as a protocol error → Rst.
         if self.connections.contains_key(&conn_id) {
+            return Reply::Send(self.rst_for(&conn_id, hdr));
+        }
+        // Resource cap: refuse new connections past `max_connections`
+        // so a guest can't spike VMM memory with a storm of fresh
+        // `src_port` Requests. The reply is a well-formed Rst, same
+        // shape as "no such listener", so the guest sees a normal
+        // "refused" rather than a crash.
+        if self.connections.len() >= self.cfg.max_connections {
             return Reply::Send(self.rst_for(&conn_id, hdr));
         }
         let mut conn = Connection::new(conn_id, self.cfg.default_buf_alloc);
@@ -348,6 +383,7 @@ mod tests {
         TableConfig {
             local_cid: 2,
             default_buf_alloc: 4096,
+            max_connections: 1024,
         }
     }
 
@@ -567,6 +603,38 @@ mod tests {
         let r2 = peer_header(VsockOp::Request, 1024, 5001);
         assert!(matches!(t.dispatch(&r1), Reply::Send(h) if h.op == VsockOp::Response));
         assert!(matches!(t.dispatch(&r2), Reply::Send(h) if h.op == VsockOp::Response));
+        assert_eq!(t.len(), 2);
+    }
+
+    #[test]
+    fn request_past_connection_cap_is_rejected_with_rst() {
+        // Guest spams Requests with distinct src_port values; the
+        // host must stop growing the connection map past the cap
+        // and refuse the extras with a Rst rather than accept and
+        // allocate.
+        let cfg = TableConfig {
+            local_cid: 2,
+            default_buf_alloc: 4096,
+            max_connections: 2,
+        };
+        let mut t = ConnectionTable::new(cfg);
+        t.listen(1024);
+
+        for src in 5000..5002 {
+            let h = peer_header(VsockOp::Request, 1024, src);
+            assert!(
+                matches!(t.dispatch(&h), Reply::Send(resp) if resp.op == VsockOp::Response),
+                "request {src} must be accepted while under the cap"
+            );
+        }
+        assert_eq!(t.len(), 2);
+
+        let over = peer_header(VsockOp::Request, 1024, 5002);
+        match t.dispatch(&over) {
+            Reply::Send(resp) => assert_eq!(resp.op, VsockOp::Rst),
+            other => panic!("expected RST past cap, got {other:?}"),
+        }
+        // Table did not grow past the cap.
         assert_eq!(t.len(), 2);
     }
 }
