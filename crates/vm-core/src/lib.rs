@@ -15,10 +15,14 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use thiserror::Error;
 
 pub mod egress_gate;
+pub mod host_netsetup;
 pub mod net_policy;
 pub mod nftables_ruleset;
 
 pub use egress_gate::{EgressGate, HostResolver, StdResolver};
+pub use host_netsetup::{
+    Command as HostCommand, HostCommandRunner, NetSetupError, NetworkSandbox, SystemCommandRunner,
+};
 pub use net_policy::{
     is_hard_blocked, AllowedDestination, BlockReason, GuestNetworkPolicy, NetworkUsageCounters,
     DEFAULT_BLOCKED_PORTS,
