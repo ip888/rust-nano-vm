@@ -14,6 +14,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use thiserror::Error;
 
+pub mod net_policy;
+
+pub use net_policy::{
+    is_hard_blocked, AllowedDestination, BlockReason, GuestNetworkPolicy, NetworkUsageCounters,
+    DEFAULT_BLOCKED_PORTS,
+};
+
 /// Opaque identifier for a VM instance managed by a [`Hypervisor`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -115,6 +122,11 @@ pub struct VmConfig {
     /// `host_port = 0` asks the host to allocate an ephemeral port.
     #[cfg_attr(feature = "serde", serde(default))]
     pub port_forwards: Vec<PortForward>,
+    /// Policy governing guest-originated network traffic. Default is
+    /// deny-all egress with SMTP ports blocked. See
+    /// [`crate::net_policy`] and `docs/network-policy.md`.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub network_policy: GuestNetworkPolicy,
     /// Fail the restore when the per-fork entropy reseed does not
     /// complete before the vCPU can run tenant code. Applies only to
     /// snapshots that carry a vsock device (the channel the reseed
@@ -216,6 +228,7 @@ impl Default for VmConfig {
             snapshot_dir: None,
             net_backend: NetBackendChoice::default(),
             port_forwards: Vec::new(),
+            network_policy: GuestNetworkPolicy::default(),
             require_fork_entropy_seal: true,
         }
     }
@@ -604,6 +617,12 @@ mod tests {
         assert!(cfg.cmdline.is_empty());
         assert!(cfg.vsock_cid.is_none());
         assert!(cfg.snapshot_dir.is_none());
+        // Default network policy denies all guest-originated egress.
+        assert!(cfg.network_policy.allow_destinations.is_empty());
+        assert_eq!(
+            cfg.network_policy.blocked_ports,
+            DEFAULT_BLOCKED_PORTS.to_vec()
+        );
         // G4: the fork-entropy seal is on by default — a tenant VM
         // that regresses to non-fatal reseed is a secret-isolation
         // regression, so we lock the default in via a test.
