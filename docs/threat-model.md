@@ -582,7 +582,7 @@ block; "Low" is hygiene.
   filesystem permissions. Adding `SO_PEERCRED` verification is cheap.
 - **G12 — Control-plane error bodies leak the resource kind on
   cross-org access.**
-  _Status: **RESOLVED** by [PR #TBD](https://github.com/ip888/rust-nano-vm/pulls)._
+  _Status: **RESOLVED** by [PR #369](https://github.com/ip888/rust-nano-vm/pull/369)._
   Every 404 on the public API now renders the single wire shape
   `{"error":{"code":"not_found","message":"resource not found"}}`
   regardless of the underlying cause (unknown VM, unknown snapshot,

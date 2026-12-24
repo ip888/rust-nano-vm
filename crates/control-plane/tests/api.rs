@@ -280,7 +280,10 @@ async fn unknown_resource_404s_are_byte_identical_across_kinds() {
     assert_eq!(status_s, StatusCode::NOT_FOUND);
     assert_eq!(status_d, StatusCode::NOT_FOUND);
     assert_eq!(body_v, body_s, "VM vs snapshot 404 bodies differ");
-    assert_eq!(body_s, body_d, "snapshot restore vs delete 404 bodies differ");
+    assert_eq!(
+        body_s, body_d,
+        "snapshot restore vs delete 404 bodies differ"
+    );
     assert_eq!(body_v["error"]["code"], "not_found");
     assert_eq!(body_v["error"]["message"], "resource not found");
 }

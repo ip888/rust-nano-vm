@@ -232,7 +232,11 @@ impl IntoResponse for ApiError {
                     // Keep the specific detail in logs only.
                     VmError::UnknownVm(_) | VmError::UnknownSnapshot(_) => {
                         tracing::debug!(reason = %detail, "rendering 404 as generic not_found (G12)");
-                        (StatusCode::NOT_FOUND, "not_found", "resource not found".to_owned())
+                        (
+                            StatusCode::NOT_FOUND,
+                            "not_found",
+                            "resource not found".to_owned(),
+                        )
                     }
                     VmError::InvalidTransition { .. } => {
                         (StatusCode::CONFLICT, "invalid_transition", detail)
