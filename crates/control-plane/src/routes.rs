@@ -425,6 +425,10 @@ impl AppState {
 
     /// Borrow the warm pool. Test/observability helper.
     #[doc(hidden)]
+    pub(crate) fn fork_quota(&self) -> &Arc<crate::ForkQuota> {
+        &self.fork_quota
+    }
+
     pub fn warm_pool(&self) -> &Arc<WarmPool> {
         &self.warm_pool
     }

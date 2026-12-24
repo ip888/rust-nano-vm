@@ -2379,6 +2379,80 @@ async fn sandbox_invoke_execute_shell_returns_envelope() {
 }
 
 #[tokio::test]
+async fn sandbox_invoke_respects_fork_quota() {
+    // Sandbox fork is as metered as /snapshots/:id/fork — otherwise a
+    // tenant could bypass tier limits by preferring /sandbox/invoke.
+    // The per-token bucket here has burst 1 and effectively no refill,
+    // so the second call in the same tick must be throttled.
+    use control_plane::ForkQuota;
+    use std::sync::Arc as A;
+    let hv: Arc<dyn vm_core::Hypervisor> = Arc::new(MockHypervisor::new());
+    let quota = A::new(ForkQuota::new(0.001, 1));
+    let app = control_plane::router()
+        .layer(Extension(Arc::new(ApiTokens::from_csv("alpha"))))
+        .with_state(AppState::with_fork_quota(hv, quota));
+    let snap = create_snapshot_as(app.clone(), "alpha").await;
+
+    let (s1, _) = send_with(
+        app.clone(),
+        Method::POST,
+        "/v1/sandbox/invoke",
+        Some(json!({
+            "snapshot": snap,
+            "action": "execute_shell",
+            "command": "true"
+        })),
+        Some("alpha"),
+    )
+    .await;
+    assert_eq!(s1, StatusCode::OK);
+
+    let (s2, body) = send_with(
+        app,
+        Method::POST,
+        "/v1/sandbox/invoke",
+        Some(json!({
+            "snapshot": snap,
+            "action": "execute_shell",
+            "command": "true"
+        })),
+        Some("alpha"),
+    )
+    .await;
+    assert_eq!(s2, StatusCode::TOO_MANY_REQUESTS, "got body {body:?}");
+    assert_eq!(body["error"]["code"], "fork_quota_exceeded");
+}
+
+async fn create_snapshot_as(app: Router, bearer: &str) -> u64 {
+    let (_, vm) = send_with(
+        app.clone(),
+        Method::POST,
+        "/v1/vms",
+        Some(json!({})),
+        Some(bearer),
+    )
+    .await;
+    let vm_id = vm["id"].as_u64().unwrap();
+    let _ = send_with(
+        app.clone(),
+        Method::POST,
+        &format!("/v1/vms/{vm_id}/start"),
+        None,
+        Some(bearer),
+    )
+    .await;
+    let (_, snap) = send_with(
+        app,
+        Method::POST,
+        &format!("/v1/vms/{vm_id}/snapshot"),
+        None,
+        Some(bearer),
+    )
+    .await;
+    snap["id"].as_u64().unwrap()
+}
+
+#[tokio::test]
 async fn sandbox_invoke_execute_shell_non_zero_exit_propagates() {
     let app = app();
     let snap = create_snapshot(app.clone()).await;
