@@ -63,8 +63,16 @@ pub struct AdminRateLimit {
 
 impl AdminRateLimit {
     /// Construct a new limit with the given sustained rate and burst
-    /// capacity. `rps <= 0.0` disables the limit.
+    /// capacity. `rps <= 0.0`, `!rps.is_finite()`, or `burst == 0`
+    /// disable the limit — the alternative would be a bucket that
+    /// permanently returns 429 to every caller, which is worse than
+    /// a quiet pass-through for a mis-tuned limit.
     pub fn new(rps: f64, burst: u32) -> Self {
+        let rps = if rps.is_finite() && rps > 0.0 && burst > 0 {
+            rps
+        } else {
+            0.0
+        };
         Self {
             rps,
             burst: f64::from(burst),

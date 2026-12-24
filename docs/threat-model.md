@@ -587,7 +587,7 @@ block; "Low" is hygiene.
   "not found" body across every resource would close the oracle; worth
   doing when we rework error shapes.
 - **G13 — No rate limiting on `POST /v1/keys`.**
-  _Status: **RESOLVED** by [PR #TBD](https://github.com/ip888/rust-nano-vm/pulls)._
+  _Status: **RESOLVED** by [PR #372](https://github.com/ip888/rust-nano-vm/pull/372)._
   A new per-org leaky bucket (`crate::AdminRateLimit`) is applied
   to both `POST /v1/keys` and `DELETE /v1/keys/:id`. Defaults come
   from `NANOVM_ADMIN_RPS` (1.0/s) and `NANOVM_ADMIN_BURST` (floor

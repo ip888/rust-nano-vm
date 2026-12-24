@@ -3142,15 +3142,13 @@ async fn cors_layer_with_explicit_origin_echoes_that_origin_only() {
 /// Build a router with a tight admin-rate-limit bucket so the test can
 /// exhaust it in a handful of requests without waiting a wall-clock
 /// second.
-fn app_with_tight_admin_rate_limit(
-    tokens: ApiTokens,
-    rps: f64,
-    burst: u32,
-) -> Router {
+fn app_with_tight_admin_rate_limit(tokens: ApiTokens, rps: f64, burst: u32) -> Router {
     let hv: Arc<dyn vm_core::Hypervisor> = Arc::new(MockHypervisor::new());
     let state = AppState::new(hv)
         .with_admin_rate_limit(Arc::new(control_plane::AdminRateLimit::new(rps, burst)));
-    router().layer(Extension(Arc::new(tokens))).with_state(state)
+    router()
+        .layer(Extension(Arc::new(tokens)))
+        .with_state(state)
 }
 
 #[tokio::test]
@@ -3165,8 +3163,7 @@ async fn admin_rate_limit_caps_burst_of_key_issuance() {
     assert_eq!(s, StatusCode::CREATED);
     let (s, _) = send_with(app.clone(), Method::POST, "/v1/keys", None, Some("acme-bs")).await;
     assert_eq!(s, StatusCode::CREATED);
-    let (s, body) =
-        send_with(app, Method::POST, "/v1/keys", None, Some("acme-bs")).await;
+    let (s, body) = send_with(app, Method::POST, "/v1/keys", None, Some("acme-bs")).await;
     assert_eq!(s, StatusCode::TOO_MANY_REQUESTS);
     assert_eq!(body["error"]["code"], "admin_rate_limited");
 }
