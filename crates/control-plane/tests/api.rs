@@ -2451,6 +2451,80 @@ async fn sandbox_invoke_execute_shell_returns_envelope() {
 }
 
 #[tokio::test]
+async fn sandbox_invoke_respects_fork_quota() {
+    // Sandbox fork is as metered as /snapshots/:id/fork — otherwise a
+    // tenant could bypass tier limits by preferring /sandbox/invoke.
+    // The per-token bucket here has burst 1 and effectively no refill,
+    // so the second call in the same tick must be throttled.
+    use control_plane::ForkQuota;
+    use std::sync::Arc as A;
+    let hv: Arc<dyn vm_core::Hypervisor> = Arc::new(MockHypervisor::new());
+    let quota = A::new(ForkQuota::new(0.001, 1));
+    let app = control_plane::router()
+        .layer(Extension(Arc::new(ApiTokens::from_csv("alpha"))))
+        .with_state(AppState::with_fork_quota(hv, quota));
+    let snap = create_snapshot_as(app.clone(), "alpha").await;
+
+    let (s1, _) = send_with(
+        app.clone(),
+        Method::POST,
+        "/v1/sandbox/invoke",
+        Some(json!({
+            "snapshot": snap,
+            "action": "execute_shell",
+            "command": "true"
+        })),
+        Some("alpha"),
+    )
+    .await;
+    assert_eq!(s1, StatusCode::OK);
+
+    let (s2, body) = send_with(
+        app,
+        Method::POST,
+        "/v1/sandbox/invoke",
+        Some(json!({
+            "snapshot": snap,
+            "action": "execute_shell",
+            "command": "true"
+        })),
+        Some("alpha"),
+    )
+    .await;
+    assert_eq!(s2, StatusCode::TOO_MANY_REQUESTS, "got body {body:?}");
+    assert_eq!(body["error"]["code"], "fork_quota_exceeded");
+}
+
+async fn create_snapshot_as(app: Router, bearer: &str) -> u64 {
+    let (_, vm) = send_with(
+        app.clone(),
+        Method::POST,
+        "/v1/vms",
+        Some(json!({})),
+        Some(bearer),
+    )
+    .await;
+    let vm_id = vm["id"].as_u64().unwrap();
+    let _ = send_with(
+        app.clone(),
+        Method::POST,
+        &format!("/v1/vms/{vm_id}/start"),
+        None,
+        Some(bearer),
+    )
+    .await;
+    let (_, snap) = send_with(
+        app,
+        Method::POST,
+        &format!("/v1/vms/{vm_id}/snapshot"),
+        None,
+        Some(bearer),
+    )
+    .await;
+    snap["id"].as_u64().unwrap()
+}
+
+#[tokio::test]
 async fn sandbox_invoke_execute_shell_non_zero_exit_propagates() {
     let app = app();
     let snap = create_snapshot(app.clone()).await;
@@ -2662,6 +2736,93 @@ async fn export_without_store_returns_501() {
     .await;
     assert_eq!(status, StatusCode::NOT_IMPLEMENTED, "got body {body:?}");
     assert_eq!(body["error"]["code"], "storage_unsupported");
+}
+
+/// Two-org router with a shared FS-backed snapshot store and a
+/// recovery journal. Lets a test act as "tenant A" and "tenant B"
+/// against the same durable bucket, which is the shape the import
+/// endpoint needs its cross-org gate to defend.
+fn app_two_orgs_with_fs_store_and_recovery(
+    root: &std::path::Path,
+    state_path: &std::path::Path,
+) -> Router {
+    use control_plane::RecoveryStore;
+    let tokens = ApiTokens::with_orgs([
+        ("acme-token", OrgId::new("acme")),
+        ("globex-token", OrgId::new("globex")),
+    ]);
+    let hv: Arc<dyn vm_core::Hypervisor> = Arc::new(MockHypervisor::new());
+    let store: Arc<dyn snapshot::SnapshotStore> = Arc::new(snapshot::FsSnapshotStore::new(root));
+    let recovery = Arc::new(RecoveryStore::open(state_path).unwrap());
+    router().layer(Extension(Arc::new(tokens))).with_state(
+        AppState::new(hv)
+            .with_snapshot_store(Some(store))
+            .with_recovery_store(recovery),
+    )
+}
+
+#[tokio::test]
+async fn import_refuses_cross_org_durable_snapshot() {
+    // Shared durable store + shared recovery journal. Tenant A
+    // exports a snapshot whose RAM holds secrets; tenant B must
+    // not be able to pull it by guessing or enumerating the id.
+    let unique = format!(
+        "{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    );
+    let root = std::env::temp_dir().join(format!("rust-nano-vm-cross-org-{unique}"));
+    let state_dir = std::env::temp_dir().join(format!("rust-nano-vm-cross-org-rec-{unique}"));
+    std::fs::create_dir_all(&state_dir).unwrap();
+    let state_path = state_dir.join("recovery.json");
+    let _ = std::fs::remove_dir_all(&root);
+
+    let app = app_two_orgs_with_fs_store_and_recovery(&root, &state_path);
+
+    // Acme creates and exports a snapshot. Acme holds a Developer
+    // token (seeded via with_orgs, which defaults to Admin — fine).
+    let snap = snapshot_a_fresh_vm(&app, Some("acme-token")).await;
+    let (status, _) = send_with(
+        app.clone(),
+        Method::POST,
+        &format!("/v1/snapshots/{snap}/export"),
+        Some(json!({})),
+        Some("acme-token"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    // Globex now tries to adopt the same durable id. The handler
+    // must refuse with the generic not-found envelope so the
+    // existence of acme's snapshot is not leaked.
+    let (status, body) = send_with(
+        app.clone(),
+        Method::POST,
+        "/v1/snapshots/import",
+        Some(json!({ "snapshot_id": snap })),
+        Some("globex-token"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "got body {body:?}");
+    assert_eq!(body["error"]["code"], "snapshot_not_in_store");
+
+    // Acme can still import its own snapshot — the gate is about
+    // ownership, not about blocking the legitimate path.
+    let (status, body) = send_with(
+        app,
+        Method::POST,
+        "/v1/snapshots/import",
+        Some(json!({ "snapshot_id": snap })),
+        Some("acme-token"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "got body {body:?}");
+
+    let _ = std::fs::remove_dir_all(&root);
+    let _ = std::fs::remove_dir_all(&state_dir);
 }
 
 #[tokio::test]
@@ -3167,6 +3328,61 @@ async fn cors_layer_with_wildcard_echoes_any_origin() {
         .and_then(|v| v.to_str().ok())
         .unwrap_or_default();
     assert_eq!(allow, "*", "wildcard config should emit `*`");
+}
+
+#[tokio::test]
+async fn cors_layer_with_explicit_origin_defaults_to_no_credentials() {
+    // Default (env-off) behaviour: an explicit origin list must not
+    // emit `Access-Control-Allow-Credentials: true`. The API uses
+    // the `Authorization` header, not cookies, and adding the flag
+    // widens the attack surface for any browser extension or XSS
+    // on an allow-listed origin. The opt-in form
+    // (`cors_layer_from_with_credentials(…, true)`) still emits it.
+    use control_plane::{cors_layer_from, cors_layer_from_with_credentials};
+    let hv: Arc<dyn vm_core::Hypervisor> = Arc::new(MockHypervisor::new());
+
+    let app = router()
+        .layer(Extension(Arc::new(ApiTokens::default())))
+        .with_state(AppState::new(hv.clone()))
+        .layer(cors_layer_from("https://app.nanovm.app"));
+    let req = Request::builder()
+        .method(Method::OPTIONS)
+        .uri("/healthz")
+        .header("origin", "https://app.nanovm.app")
+        .header("access-control-request-method", "GET")
+        .body(Body::empty())
+        .unwrap();
+    let resp = app.oneshot(req).await.unwrap();
+    assert!(
+        resp.headers()
+            .get("access-control-allow-credentials")
+            .is_none(),
+        "default CORS must NOT emit Allow-Credentials"
+    );
+
+    let app = router()
+        .layer(Extension(Arc::new(ApiTokens::default())))
+        .with_state(AppState::new(hv))
+        .layer(cors_layer_from_with_credentials(
+            "https://app.nanovm.app",
+            true,
+        ));
+    let req = Request::builder()
+        .method(Method::OPTIONS)
+        .uri("/healthz")
+        .header("origin", "https://app.nanovm.app")
+        .header("access-control-request-method", "GET")
+        .body(Body::empty())
+        .unwrap();
+    let resp = app.oneshot(req).await.unwrap();
+    assert_eq!(
+        resp.headers()
+            .get("access-control-allow-credentials")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default(),
+        "true",
+        "opt-in form must emit Allow-Credentials"
+    );
 }
 
 #[tokio::test]
