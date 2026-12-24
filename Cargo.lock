@@ -3877,6 +3877,7 @@ dependencies = [
  "smoltcp",
  "thiserror",
  "virtio-queue",
+ "vm-core",
 ]
 
 [[package]]
