@@ -44,7 +44,10 @@
 //!
 //! On `Drop`, teardown runs unconditionally. A failure in Drop is
 //! logged (there is no return channel) and leaves at most orphan
-//! resources, which [`reap_orphans`] sweeps at the next start.
+//! resources; the control plane sweeps those at the next start by
+//! enumerating `nvt-*` interfaces and `nanovm_*` nft tables itself
+//! (listing stdout is not routed through [`HostCommandRunner`]) and
+//! passing the names to [`reap_orphans_from_lists`].
 //!
 //! # Privilege model
 //!
@@ -240,7 +243,16 @@ impl NetworkSandbox {
             stdin: None,
         };
         if let Err(e) = runner.run(&step_tap) {
-            // Roll back the rules.
+            // `ip tuntap add` can leave a partially-created device
+            // behind if it fails late (e.g. between device registration
+            // and name assignment). Try a defensive `ip link del`
+            // before clearing the rules — failure is ignored because
+            // the common case is "no device was created".
+            let _ = runner.run(&Command {
+                program: "ip".into(),
+                argv: vec!["link".into(), "del".into(), iface.clone()],
+                stdin: None,
+            });
             let _ = runner.run(&Command {
                 program: "nft".into(),
                 argv: vec!["-f".into(), "-".into()],
@@ -344,52 +356,6 @@ pub const IFACE_PREFIX: &str = "nvt-";
 /// [`crate::nftables_ruleset::SandboxTableName::table`].
 pub const TABLE_PREFIX: &str = "nanovm_";
 
-/// Sweep leftover host state at process start.
-///
-/// If the previous nanovm process was killed with SIGKILL (or the
-/// box panicked past Drop), the `nvt-*` TAP interfaces and
-/// `nanovm_*` nft tables it owned stay behind. This function
-/// lists them, filters strictly by our prefix, and removes each
-/// one it owns. Anything **not** matching the prefix is left
-/// untouched — operators' own interfaces and tables are not
-/// candidates for removal, regardless of what the host contains.
-///
-/// Called by the control plane / VMM at startup, before any new
-/// sandbox is created. Needs the same `CAP_NET_ADMIN` as
-/// [`NetworkSandbox::create`].
-///
-/// # Errors
-///
-/// Returns the first error observed while running `ip -brief link`
-/// or `nft list tables`; individual delete failures are logged and
-/// do not abort the sweep — one orphan that cannot be removed does
-/// not justify leaving the other orphans. The function returns
-/// `Ok(count)` with the number of items successfully removed.
-pub fn reap_orphans(runner: &dyn HostCommandRunner) -> Result<usize, NetSetupError> {
-    let mut removed = 0usize;
-
-    // 1. List interfaces: `ip -brief link`.
-    //    Format (for each line): "<name>@<peer>: <state> <mac> …"
-    //    We can't capture stdout through the trait as-is; so we
-    //    expose a dedicated RunnerCapture layer when a caller needs
-    //    text-back. The default SystemCommandRunner can't capture
-    //    stdout today without an API change. We therefore shell out
-    //    with a narrowly-scoped `sh -c` wrapper that pipes through
-    //    grep+awk to keep the output machine-readable and the
-    //    recorder-based tests deterministic.
-    //
-    //    Rather than complicate the runner trait, the sweep takes
-    //    the list of orphan ids as a precomputed argument. Callers
-    //    that want a self-contained sweep use `list_orphan_tap_ifaces`
-    //    and `list_orphan_nft_tables` with the concrete SystemCommandRunner.
-    //    Tests pass a known list.
-    //
-    //    See `reap_orphans_from_lists` for the non-discovery variant.
-    let _ = runner; // placeholder; see note above
-    removed += 0;
-    Ok(removed)
-}
-
 /// Delete the given TAP interfaces (by name) and nft tables (by
 /// full name), as long as every name starts with our prefix. Any
 /// name outside the prefix is **ignored** rather than aborted, so
@@ -447,6 +413,10 @@ mod tests {
         fn new() -> Arc<Self> {
             Arc::new(Self::default())
         }
+        /// Trip on commands whose argv **starts with** these
+        /// whitespace-separated tokens. "link" matches both
+        /// `link set …` and `link del …`; "link set" matches only
+        /// the former, "link del" only the latter.
         fn fail_when_arg_is(&self, arg: &str) {
             self.fail_on.lock().unwrap().push(arg.to_string());
         }
@@ -458,8 +428,16 @@ mod tests {
     impl HostCommandRunner for Arc<Recorder> {
         fn run(&self, cmd: &Command) -> Result<(), NetSetupError> {
             self.calls.lock().unwrap().push(cmd.clone());
-            if let Some(trip) = cmd.argv.first() {
-                if self.fail_on.lock().unwrap().iter().any(|t| t == trip) {
+            let fail_on = self.fail_on.lock().unwrap().clone();
+            for trip in &fail_on {
+                let tokens: Vec<&str> = trip.split_whitespace().collect();
+                let argv_prefix: Vec<&str> = cmd
+                    .argv
+                    .iter()
+                    .take(tokens.len())
+                    .map(|s| s.as_str())
+                    .collect();
+                if argv_prefix == tokens {
                     return Err(NetSetupError::CommandFailed {
                         command: format!("{} {trip}", cmd.program),
                         status: "1".into(),
@@ -523,15 +501,21 @@ mod tests {
         .expect_err("tap-add failure must bubble");
         assert!(matches!(err, NetSetupError::CommandFailed { .. }));
         let log = r.log();
+        // Defensive `ip link del` runs between the failed tuntap add
+        // and the nft rollback, in case tuntap left the kernel
+        // interface partially created.
         let last = log.last().unwrap();
         assert_eq!(last.program, "nft");
         assert!(last.stdin.as_deref().unwrap().contains("delete table"));
+        let penultimate = &log[log.len() - 2];
+        assert_eq!(penultimate.program, "ip");
+        assert_eq!(penultimate.argv[0..2], ["link", "del"]);
     }
 
     #[test]
     fn create_rolls_back_rules_and_tap_when_link_up_fails() {
         let r = Recorder::new();
-        r.fail_when_arg_is("link");
+        r.fail_when_arg_is("link set");
         let err = NetworkSandbox::create(
             &GuestNetworkPolicy::default(),
             "abc123",
@@ -580,7 +564,7 @@ mod tests {
             Box::new(r.clone()),
         )
         .unwrap();
-        r.fail_when_arg_is("link");
+        r.fail_when_arg_is("link set");
         let _ = sb.teardown();
         let log = r.log();
         // 3 create + 3 teardown = 6; each teardown step attempted
@@ -644,7 +628,7 @@ mod tests {
     #[test]
     fn reap_orphans_from_lists_counts_only_successes() {
         let r = Recorder::new();
-        r.fail_when_arg_is("link");
+        r.fail_when_arg_is("link del");
         let n = reap_orphans_from_lists(&r.clone(), &["nvt-aaa".into()], &["nanovm_bbb".into()]);
         assert_eq!(n, 1);
     }
