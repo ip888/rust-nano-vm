@@ -153,10 +153,39 @@ kernel has to boot and the agent has to connect out over vsock
 before the RPCs can land, so running the call before the vCPU
 thread would always hit the 15s connect timeout. The RPCs land in
 the window before userspace does any long-lived read of
-`/dev/{u,}random` or any `WatchService` poll of `/run/nanovm/fork_id`. Today the snapshot path refuses
-VMs with a vsock device (lib.rs:1987-1992) so the call is a no-op in
-production, but the code path is in place for when that restriction
-lifts (planned alongside vsock device-state capture).
+`/dev/{u,}random` or any `WatchService` poll of `/run/nanovm/fork_id`.
+The snapshot path lifted its all-vsock refusal in PR #363 for
+**quiescent** vsock devices (no established connection, no
+pending I/O), so the hook now runs end-to-end on the common
+"boot → snapshot before the agent connects → fork" path.
+Live-connection snapshots are still refused pending Option A
+slice 2.
+
+### Fail-closed seal
+
+`VmConfig::require_fork_entropy_seal` controls what happens when
+the reseed RPCs do not complete. The default is `true` for every
+tenant VM (and for every serde-decoded `VmConfig`, including
+snapshots written before the field existed):
+
+- **`true`** (default). A reseed failure aborts the restore.
+  `restore()` tears down the half-started vCPU + runtime via
+  `shutdown_runtime` and returns
+  `VmError::Backend("post-fork entropy seal failed, restore
+  aborted: …")`. The VM is never inserted into `inner.vms`, so a
+  caller cannot accidentally run tenant code against a fork whose
+  `/dev/urandom` is still pre-snapshot bytes or whose `fork_id`
+  is stale. This is what "G4 fails closed" means in practice.
+- **`false`**. The reseed failure is logged loudly
+  (`vm-kvm: WARNING post-fork reseed failed (opted out of
+  seal): …`) and the VM is handed to the caller. Only safe for
+  lab/benchmark harnesses that explicitly accept the risk — do
+  not use for multi-tenant workloads.
+
+A Prometheus counter and a structured log line that name the
+failing seal are planned as a follow-up (today you only see the
+error on the restore return and an `eprintln!` for the opt-out
+path).
 
 ## Fork-latency effect
 

@@ -479,6 +479,13 @@ block; "Low" is hygiene.
   and the `post_fork_reseed` hook now actually runs on forks of
   such snapshots. The common "boot → snapshot before the agent
   connects → fork" path is covered end-to-end.
+  **Fail-closed seal:** `VmConfig::require_fork_entropy_seal`
+  defaults to `true`, so a `restore()` whose `ReseedEntropy` +
+  `NotifyFork` RPCs do not complete tears the VM down and
+  surfaces a `VmError::Backend("post-fork entropy seal failed…")`
+  rather than returning a running fork with pre-snapshot
+  `/dev/urandom` bytes or a stale `fork_id`. The opt-out
+  (`false`) is for lab harnesses only and is logged loudly.
   **Remaining gap:** live-connection snapshots (serializing the
   `ConnectionTable`, packet deques and queue cursors mid-flight)
   are still refused with a clear message. A VMGenID virtio-mmio

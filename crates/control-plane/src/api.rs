@@ -141,6 +141,7 @@ impl TryFrom<CreateVmRequest> for VmConfig {
                     host_port: forward.host_port,
                 })
                 .collect(),
+            require_fork_entropy_seal: true,
         })
     }
 }

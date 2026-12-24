@@ -1631,6 +1631,28 @@ impl KvmHypervisor {
     #[cfg(not(feature = "virtio-net-smoltcp"))]
     fn release_port_proxies(_vm: &mut KvmVm) {}
 
+    /// Stop a vCPU thread + drop the runtime for a VM that was never
+    /// inserted into `inner.vms`. Used by the fail-closed branch of
+    /// `restore()` to tear down a half-started restore when the G4
+    /// post-fork entropy seal cannot be established. Any errors from
+    /// the stop/join are logged but not surfaced: the caller is
+    /// already returning the underlying seal failure as the primary
+    /// error, and a secondary teardown error would obscure it.
+    fn shutdown_runtime(thread: KvmVcpuThread, _runtime: KvmVmRuntime, kick_signal: c_int) {
+        thread.control.stop.store(true, Ordering::SeqCst);
+        thread.control.cvar.notify_all();
+        if let Err(e) = thread.handle.kill(kick_signal) {
+            eprintln!("vm-kvm: shutdown_runtime kick vCPU failed: {e}");
+        }
+        match join_vcpu_thread(thread) {
+            Ok(_) => {}
+            Err(e) => eprintln!("vm-kvm: shutdown_runtime vCPU join failed: {e}"),
+        }
+        // `_runtime` drops here, releasing the KVM fds, vsock
+        // backend, and any port proxies the restore may have
+        // registered.
+    }
+
     /// On-disk directory for a snapshot id, under the process temp dir.
     fn snapshot_dir(&self, id: SnapshotId) -> PathBuf {
         std::env::var_os("NANOVM_SNAPSHOT_DIR")
@@ -2268,13 +2290,29 @@ impl Hypervisor for KvmHypervisor {
         // snapshots that carried vsock state; a snapshot without
         // vsock leaves `runtime.vsock` None and the reseed is a
         // no-op.
-        // Errors are non-fatal — a restored fork with stale entropy
-        // is still functional, and the guest kernel continues to mix
-        // in interrupt entropy on its own.
+        //
+        // When `require_fork_entropy_seal` is set (the default for
+        // every tenant VM), a reseed failure is fatal: we tear down
+        // the half-started VM and surface the error, so no fork can
+        // run tenant code with stale `/dev/urandom` bytes or a stale
+        // `fork_id`. The opt-out path exists only for lab harnesses
+        // (unit tests, benchmarks) that explicitly accept that
+        // trade-off.
         if let Some(backend) = runtime.vsock.clone() {
             let fork_id = format!("nanovm-fork-{}", id.0);
             if let Err(e) = post_fork_reseed(&backend, &fork_id) {
-                eprintln!("vm-kvm: post-fork reseed failed (non-fatal): {e}");
+                if config.require_fork_entropy_seal {
+                    // Tear down the vCPU thread + runtime before we
+                    // return; the VM was never inserted into
+                    // `inner.vms` so `destroy()` can't find it.
+                    Self::shutdown_runtime(thread, runtime, self.kick_signal);
+                    return Err(VmError::Backend(format!(
+                        "vm-kvm: post-fork entropy seal failed, restore aborted: {e}"
+                    )));
+                }
+                eprintln!(
+                    "vm-kvm: WARNING post-fork reseed failed (opted out of seal): {e}"
+                );
             }
         }
         let endpoints = Self::runtime_endpoints(&runtime);
