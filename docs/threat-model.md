@@ -524,6 +524,32 @@ block; "Low" is hygiene.
   requires the connection table to be empty. Snapshotting a warm
   sandbox with a connected agent therefore succeeds end-to-end
   on main, up to proof on real KVM (see below).
+
+  **Port-forward exposure follows the seal.** Slice 2 also
+  defers binding of `cfg.port_forwards` listeners on the
+  restore path: `restore_runtime` no longer calls
+  `build_port_proxies`, and `restore()` calls it only after
+  `post_fork_reseed` succeeds. A TLS terminator, token endpoint
+  or HTTP service inside the fork therefore cannot answer any
+  outside TCP connection before `/dev/urandom` has been
+  re-seeded. If the seal fails under
+  `require_fork_entropy_seal = true`, the shutdown path tears
+  down a runtime whose proxy list is still empty — no port was
+  ever opened.
+
+  **Source VM after a snapshot.** `drop_live_connections()`
+  evicts the host-side connections of the running VM too and
+  sets `pending_transport_reset = true` on its device. When the
+  source vCPU resumes, the next time the guest driver posts an
+  event-queue buffer and kicks the device, the host delivers
+  TRANSPORT_RESET and the device IRQ pulses; the guest agent's
+  reconnect loop (PR #385) then re-establishes its control
+  connection. Covered by
+  `source_vm_receives_reset_after_drop_live_connections` in
+  `crates/virtio-vsock/src/device.rs`; the end-to-end check
+  that the source VM keeps serving exec without a restart is
+  on the laptop list below.
+
   **Remaining gap:** a VMGenID virtio-mmio device is still a
   planned follow-up as defence in depth, so the kernel-CRNG half
   of G4 has a zero-RTT path independent of the agent, and the
@@ -533,12 +559,22 @@ block; "Low" is hygiene.
   until both land and are verified on real KVM.
 
   **What slice 2 still needs real KVM to prove.** The design
-  and the unit tests cover the host-side state machine, but the
-  end-to-end proof — that `two_forks_see_different_urandom_bytes`
-  passes on a warm snapshot, and that the agent reconnects after
-  the TRANSPORT_RESET event — must run on Ihor's laptop (no
-  `/dev/kvm` in the sandbox container or CI). That hand-off is
-  tracked in the thread "Verify real KVM on the laptop".
+  and the unit tests cover the host-side state machine. The
+  end-to-end checks must run on Ihor's laptop (no `/dev/kvm` in
+  the sandbox container or CI):
+
+  1. `two_forks_see_different_urandom_bytes` on a warm snapshot.
+  2. Agent in a fork reconnects after TRANSPORT_RESET and serves
+     exec.
+  3. Source VM continues to serve exec after its own snapshot
+     has been taken and its vsock session was cut, with no
+     restart.
+  4. A port-forwarded TCP connection to a fork succeeds only
+     after `post_fork_reseed` has returned, not during the
+     window between `spawn_vcpu_thread` and the reseed RPC.
+
+  This hand-off is tracked in the thread "Verify real KVM on
+  the laptop".
 - **G15 — Auth-off mode grants anonymous callers `Admin`.**
   _Status: **RESOLVED** by [PR #351](https://github.com/ip888/rust-nano-vm/pull/351) (merged 2026-12-23)._
   When `NANOVM_API_TOKENS` is empty (common for local dev, and the

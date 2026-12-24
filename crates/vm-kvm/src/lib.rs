@@ -1852,8 +1852,16 @@ impl KvmHypervisor {
             }
             _ => (None, None, None),
         };
+        // Port forwards on the restore path are deferred: we bind
+        // and spawn proxy threads only AFTER `post_fork_reseed`
+        // succeeds, so no outside TCP can reach a tenant service
+        // (TLS terminator, auth sidecar, HTTP app) in the fork
+        // before its `/dev/urandom` has been re-seeded. The caller
+        // (`restore`) installs the real proxies after the seal
+        // succeeds; on refusal the runtime is torn down with its
+        // empty proxy list.
         #[cfg(feature = "virtio-net-smoltcp")]
-        let port_proxies = Self::build_port_proxies(cfg, &net_smoltcp)?;
+        let port_proxies: Vec<PortProxy> = Vec::new();
         let vsock = vsock_state
             .map(|snap| {
                 let device = virtio_vsock::VsockDevice::from_snapshot(snap)
@@ -2295,7 +2303,7 @@ impl Hypervisor for KvmHypervisor {
             forward.host_port = 0;
         }
         let vsock_state = Self::read_vsock_snapshot(&dir)?;
-        let (runtime, vcpu) =
+        let (mut runtime, vcpu) =
             self.restore_runtime(&manifest, &dir, &config, network, vsock_state)?;
         // If the snapshot carried a pending vsock transport-reset
         // event, deliver it into the guest's event queue NOW — before
@@ -2350,13 +2358,32 @@ impl Hypervisor for KvmHypervisor {
                 if config.require_fork_entropy_seal {
                     // Tear down the vCPU thread + runtime before we
                     // return; the VM was never inserted into
-                    // `inner.vms` so `destroy()` can't find it.
+                    // `inner.vms` so `destroy()` can't find it. The
+                    // port-forward listeners are still empty at this
+                    // point, so no tenant service in the fork was
+                    // ever reachable from outside.
                     Self::shutdown_runtime(thread, runtime, self.kick_signal);
                     return Err(VmError::Backend(format!(
                         "vm-kvm: post-fork entropy seal failed, restore aborted: {e}"
                     )));
                 }
                 eprintln!("vm-kvm: WARNING post-fork reseed failed (opted out of seal): {e}");
+            }
+        }
+        // Reseed has succeeded (or has been explicitly opted out of).
+        // Only now do we bind the port-forward listeners: a tenant
+        // service in the fork becomes externally reachable strictly
+        // after its `/dev/urandom` has been re-seeded, closing the
+        // window where a TLS or token service could answer with
+        // keys derived from a stale CRNG.
+        #[cfg(feature = "virtio-net-smoltcp")]
+        {
+            match Self::build_port_proxies(&config, &runtime.net_smoltcp) {
+                Ok(proxies) => runtime.port_proxies = proxies,
+                Err(e) => {
+                    Self::shutdown_runtime(thread, runtime, self.kick_signal);
+                    return Err(e);
+                }
             }
         }
         let endpoints = Self::runtime_endpoints(&runtime);

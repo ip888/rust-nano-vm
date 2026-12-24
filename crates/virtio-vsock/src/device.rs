@@ -995,6 +995,48 @@ mod tests {
     }
 
     #[test]
+    fn source_vm_receives_reset_after_drop_live_connections() {
+        // Coordinator's question: after a successful snapshot the
+        // source VM has also lost its host connections. Confirm here
+        // that it receives TRANSPORT_RESET (with its matching IRQ
+        // signal from `process`) the next time its vCPU kicks the
+        // device, without any restart. Mirrors what the running VM
+        // sees after `KvmHypervisor::snapshot()` resumes its vCPU.
+        let ram = FakeRam::new(0x10000);
+        let mut d = dev();
+        bring_up_with_evt(&mut d);
+        d.listen(1024);
+        // Establish a connection, as the guest agent does on boot.
+        post_rx_buffer(&ram, 0, 128);
+        post_tx(&ram, 0, &guest_pkt(VsockOp::Request, 5000, 1024, 0), &[]);
+        d.process(&ram).unwrap();
+        post_rx_buffer(&ram, 1, 128);
+        d.process(&ram).unwrap();
+        assert!(d.established_connection().is_some());
+
+        // Snapshot host-side step: close live connections and queue
+        // the reset. Equivalent to what vm-kvm's `snapshot()` does
+        // before `device.snapshot()`.
+        d.drop_live_connections();
+        assert!(d.transport_reset_pending());
+        assert!(d.established_connection().is_none());
+
+        // Source vCPU resumes — the guest driver posts an event-queue
+        // buffer at its next poll. The next `process()` must deliver
+        // the event and signal the IRQ, so the source VM observes the
+        // reset without a restart.
+        post_evt_buffer(&ram, 0);
+        let raised = d.process(&ram).unwrap();
+        assert!(
+            raised,
+            "process must raise the IRQ so the source VM sees the reset"
+        );
+        assert!(!d.transport_reset_pending());
+        assert_eq!(used_idx(&ram, EVT_USED), 1);
+        assert_eq!(ram.peek(EVT_BUF, 4), vec![0, 0, 0, 0]);
+    }
+
+    #[test]
     fn snapshot_roundtrip_preserves_pending_transport_reset() {
         let mut d = dev();
         d.listen(1024);
