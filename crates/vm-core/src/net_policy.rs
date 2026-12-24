@@ -197,7 +197,10 @@ pub struct GuestNetworkPolicy {
     pub allow_destinations: Vec<AllowedDestination>,
 
     /// Outbound TCP ports blocked regardless of allow-list.
-    /// Defaults to [`DEFAULT_BLOCKED_PORTS`].
+    /// Defaults to [`DEFAULT_BLOCKED_PORTS`]. The port block-list is
+    /// TCP-only in scope; UDP enforcement, if ever added, must grow
+    /// a separate axis — a UDP/53 flow to a public resolver would
+    /// otherwise be classified only by the IP block-list.
     #[cfg_attr(feature = "serde", serde(default = "default_blocked_ports"))]
     pub blocked_ports: Vec<u16>,
 
@@ -275,6 +278,13 @@ pub fn is_hard_blocked(ip: IpAddr) -> Option<BlockReason> {
 
 fn classify_v4(v4: Ipv4Addr) -> Option<BlockReason> {
     let o = v4.octets();
+    // Order is load-bearing: multicast/broadcast must precede the
+    // class-E reserved check so 255.255.255.255 classifies as
+    // broadcast, not reserved; the Alibaba metadata /32 must
+    // precede CGNAT so 100.100.100.200 classifies as Metadata, not
+    // CarrierGradeNat (the /32 sits inside 100.64/10's parent /8
+    // but outside the /10 — kept explicit for future-proofing if
+    // the cloud provider ever renumbers into CGNAT).
     if v4.is_unspecified() || o[0] == 0 {
         return Some(BlockReason::Unspecified);
     }
@@ -284,7 +294,6 @@ fn classify_v4(v4: Ipv4Addr) -> Option<BlockReason> {
     if v4.is_link_local() {
         return Some(BlockReason::LinkLocal);
     }
-    // Alibaba Cloud metadata — NOT in 169.254/16.
     if v4 == Ipv4Addr::new(100, 100, 100, 200) {
         return Some(BlockReason::Metadata);
     }
@@ -342,6 +351,10 @@ fn classify_v6(v6: Ipv6Addr) -> Option<BlockReason> {
 }
 
 fn ipv4_in_cidr(ip: Ipv4Addr, net: Ipv4Addr, prefix: u8) -> bool {
+    // A prefix past /32 is a constructor bug — fail loudly in debug
+    // builds so the mistake surfaces in tests rather than as a
+    // silent deny in production.
+    debug_assert!(prefix <= 32, "ipv4 prefix past /32: {prefix}");
     if prefix > 32 {
         return false;
     }
@@ -353,6 +366,7 @@ fn ipv4_in_cidr(ip: Ipv4Addr, net: Ipv4Addr, prefix: u8) -> bool {
 }
 
 fn ipv6_in_cidr(ip: Ipv6Addr, net: Ipv6Addr, prefix: u8) -> bool {
+    debug_assert!(prefix <= 128, "ipv6 prefix past /128: {prefix}");
     if prefix > 128 {
         return false;
     }
@@ -497,10 +511,7 @@ mod tests {
             Some(BlockReason::CarrierGradeNat)
         );
         // 100.128.0.0 is NOT CGNAT.
-        assert!(matches!(
-            is_hard_blocked(IpAddr::V4(Ipv4Addr::new(100, 128, 0, 1))),
-            None
-        ));
+        assert!(is_hard_blocked(IpAddr::V4(Ipv4Addr::new(100, 128, 0, 1))).is_none());
         let ll = "fe80::1".parse::<Ipv6Addr>().unwrap();
         assert_eq!(
             is_hard_blocked(IpAddr::V6(ll)),
