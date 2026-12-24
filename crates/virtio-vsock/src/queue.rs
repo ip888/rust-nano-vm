@@ -187,6 +187,17 @@ impl SplitQueue {
     /// power of two, or larger than the spec allows). The caller treats
     /// `None` as "skip this queue".
     pub fn new(cfg: &QueueConfig) -> Option<Self> {
+        Self::with_cursors(cfg, 0, 0)
+    }
+
+    /// Build a queue from its programmed configuration, seeding the
+    /// consumer cursors from a snapshot. The restored cursors must
+    /// match the guest driver's view of the rings (which lives in
+    /// guest memory and is restored verbatim with the memory image),
+    /// otherwise the device would double-consume or starve.
+    ///
+    /// Returns `None` under the same conditions as [`Self::new`].
+    pub fn with_cursors(cfg: &QueueConfig, next_avail: u16, next_used: u16) -> Option<Self> {
         if !cfg.ready || cfg.size == 0 || cfg.size > MAX_QUEUE_SIZE || !cfg.size.is_power_of_two() {
             return None;
         }
@@ -195,8 +206,8 @@ impl SplitQueue {
             desc: cfg.desc,
             avail: cfg.driver,
             used: cfg.device,
-            next_avail: Wrapping(0),
-            next_used: Wrapping(0),
+            next_avail: Wrapping(next_avail),
+            next_used: Wrapping(next_used),
         })
     }
 

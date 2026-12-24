@@ -28,7 +28,7 @@ mod vmstate;
 // can reach `install_default_filter` without going through the
 // `KvmHypervisor::new` env-var bootstrap.
 #[cfg(feature = "kvm")]
-pub use seccomp::install_default_filter;
+pub use seccomp::{install_default_filter, install_default_filter_v2};
 
 // Same shape as the seccomp re-export above: lets integration tests
 // and out-of-tree callers apply the v1 cgroup caps without going
@@ -962,7 +962,7 @@ impl KvmHypervisor {
     #[cfg(feature = "kvm")]
     pub fn new() -> VmResult<Self> {
         if seccomp::env_opts_in() {
-            seccomp::install_default_filter()?;
+            seccomp::install_default_filter_v2(seccomp::env_strict_opts_in())?;
         }
         if cgroups::env_opts_in() {
             cgroups::install_default_limits()?;
@@ -2155,14 +2155,19 @@ impl Hypervisor for KvmHypervisor {
                          is not supported; wait for the RPC to complete",
                     ));
                 }
-                let device = backend.lock_device();
+                let mut device = backend.lock_device();
+                // Firecracker-style snapshot: drop every live vsock
+                // connection and queue a VIRTIO_VSOCK_EVENT_TRANSPORT_RESET
+                // for the restored guest. Listeners stay. See
+                // docs/vsock-snapshot-design.md.
+                device.drop_live_connections();
                 if !device.is_quiescent() {
                     drop(device);
                     self.resume_vcpu(thread);
                     return Err(VmError::Unsupported(
-                        "vm-kvm: snapshot of a VM with a live vsock connection \
-                         or pending vsock I/O is not supported; close the agent \
-                         connection and let the queues drain first",
+                        "vm-kvm: snapshot of a vsock device with pending host→guest \
+                         notification or interrupt is not supported; wait for the \
+                         device to settle first",
                     ));
                 }
                 Some(device.snapshot())
@@ -2286,6 +2291,22 @@ impl Hypervisor for KvmHypervisor {
         let vsock_state = Self::read_vsock_snapshot(&dir)?;
         let (runtime, vcpu) =
             self.restore_runtime(&manifest, &dir, &config, network, vsock_state)?;
+        // If the snapshot carried a pending vsock transport-reset
+        // event, deliver it into the guest's event queue NOW — before
+        // the vCPU runs any guest code — so the virtio_transport
+        // driver sees it the first time the guest polls. See
+        // docs/vsock-snapshot-design.md.
+        if let Some(backend) = runtime.vsock.as_ref() {
+            let mem = GuestRamMem(&runtime.boot_plan.guest_mem);
+            let mut device = backend.lock_device();
+            if device.transport_reset_pending() {
+                if let Err(e) = device.process(&mem) {
+                    eprintln!(
+                        "vm-kvm: WARNING vsock process to deliver TRANSPORT_RESET on restore failed: {e}"
+                    );
+                }
+            }
+        }
         let id = VmId::next();
         let thread = self.spawn_vcpu_thread(id, vcpu, &runtime);
         // G4 post-fork entropy and fork-id announcement, after the

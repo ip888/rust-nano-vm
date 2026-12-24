@@ -558,7 +558,7 @@ mod tests {
         // interface partially created.
         let last = log.last().unwrap();
         assert_eq!(last.program, "nft");
-        assert!(last.stdin.as_deref().unwrap().contains("delete table"));
+        assert!(last.stdin.as_deref().unwrap().contains("destroy table"));
         let penultimate = &log[log.len() - 2];
         assert_eq!(penultimate.program, "ip");
         assert_eq!(penultimate.argv[0..2], ["link", "del"]);
@@ -584,7 +584,7 @@ mod tests {
             .stdin
             .as_deref()
             .unwrap()
-            .contains("delete table"));
+            .contains("destroy table"));
     }
 
     #[test]
@@ -604,7 +604,7 @@ mod tests {
         assert_eq!(log[4].program, "ip");
         assert_eq!(log[4].argv, vec!["link", "del", "nvt-abc123"]);
         assert_eq!(log[5].program, "nft");
-        assert!(log[5].stdin.as_deref().unwrap().contains("delete table"));
+        assert!(log[5].stdin.as_deref().unwrap().contains("destroy table"));
     }
 
     #[test]
@@ -652,7 +652,7 @@ mod tests {
         }
         let log = r.log();
         assert_eq!(log.len(), 6);
-        assert!(log[5].stdin.as_deref().unwrap().contains("delete table"));
+        assert!(log[5].stdin.as_deref().unwrap().contains("destroy table"));
     }
 
     #[test]
@@ -739,7 +739,7 @@ mod tests {
         assert_eq!(log[4].argv[0..2], ["link", "set"]);
         assert_eq!(log[5].argv[0..2], ["link", "del"]);
         assert_eq!(log[6].program, "nft");
-        assert!(log[6].stdin.as_deref().unwrap().contains("delete table"));
+        assert!(log[6].stdin.as_deref().unwrap().contains("destroy table"));
     }
 
     #[test]

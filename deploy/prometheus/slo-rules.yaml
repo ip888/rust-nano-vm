@@ -198,6 +198,36 @@ groups:
             sum by (le) (rate(nanovm_fork_latency_ms_bucket{job="nanovm"}[30d]))
           ) or on() vector(0)
 
+      # ---- S3d cold-fork p95 latency (ms) -----------------------------
+      # Derived from `nanovm_cold_fork_latency_ms_bucket`, which the
+      # control plane only bumps on warm-pool misses. Keeps the
+      # cold-start claim (≤ 50 ms p95) honest: warm pops cannot bias
+      # the quantile down.
+      - record: nanovm:slo:cold_fork_latency_ms:p95_rate5m
+        expr: |
+          histogram_quantile(
+            0.95,
+            sum by (le) (rate(nanovm_cold_fork_latency_ms_bucket{job="nanovm"}[5m]))
+          ) or on() vector(0)
+      - record: nanovm:slo:cold_fork_latency_ms:p95_rate1h
+        expr: |
+          histogram_quantile(
+            0.95,
+            sum by (le) (rate(nanovm_cold_fork_latency_ms_bucket{job="nanovm"}[1h]))
+          ) or on() vector(0)
+      - record: nanovm:slo:cold_fork_latency_ms:p95_rate1d
+        expr: |
+          histogram_quantile(
+            0.95,
+            sum by (le) (rate(nanovm_cold_fork_latency_ms_bucket{job="nanovm"}[1d]))
+          ) or on() vector(0)
+      - record: nanovm:slo:cold_fork_latency_ms:p95_rate30d
+        expr: |
+          histogram_quantile(
+            0.95,
+            sum by (le) (rate(nanovm_cold_fork_latency_ms_bucket{job="nanovm"}[30d]))
+          ) or on() vector(0)
+
       # ---- S4 warm-pool hit rate --------------------------------------
       - record: nanovm:slo:warm_pool_hit:ratio_rate5m
         expr: |
@@ -458,6 +488,27 @@ groups:
           slo: fork_latency
         annotations:
           summary: "fork p99 latency over 150ms for 15m (S3c)"
+          runbook: "https://github.com/ip888/rust-nano-vm/blob/main/docs/slo.md"
+
+      # S3d — cold-start p95. Short+long pair like S3b so a single
+      # slow restore doesn't page.
+      - alert: NanovmColdForkP95LatencyOverSlo
+        expr: |
+          nanovm:slo:cold_fork_latency_ms:p95_rate5m > 50
+          and
+          nanovm:slo:cold_fork_latency_ms:p95_rate1h > 50
+        for: 10m
+        labels:
+          severity: warning
+          service: nanovm
+          slo: cold_fork_latency
+        annotations:
+          summary: "cold-fork p95 latency over 50ms for 10m (S3d)"
+          description: |
+            p95 cold-path fork wall-time over the last 5m AND 1h both
+            exceed the 50 ms cold-start SLO. Usually snapshot-IO
+            pressure or a blob that has grown. The short+long pair
+            keeps a single slow restore from paging.
           runbook: "https://github.com/ip888/rust-nano-vm/blob/main/docs/slo.md"
 
   - name: nanovm-slo-burn-warm-pool
