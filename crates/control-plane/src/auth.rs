@@ -474,7 +474,18 @@ impl ApiTokens {
         };
         let tmp = path.with_extension("tmp");
         let write = (|| -> std::io::Result<()> {
-            let mut f = File::create(&tmp)?;
+            // Plaintext bearer tokens on disk — refuse the operator's
+            // umask and lock the file down to the service user. Any
+            // process running under a different UID has no business
+            // reading another tenant's API credentials from a shared
+            // host.
+            use std::os::unix::fs::OpenOptionsExt;
+            let mut f = std::fs::OpenOptions::new()
+                .create(true)
+                .truncate(true)
+                .write(true)
+                .mode(0o600)
+                .open(&tmp)?;
             f.write_all(&payload)?;
             f.sync_all()?;
             std::fs::rename(&tmp, path)
@@ -1211,6 +1222,20 @@ mod tests {
         // A fresh instance loading the file sees no runtime tokens.
         let restored = ApiTokens::from_csv("").with_persistence(path);
         assert!(restored.list_runtime(&acme).is_empty());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn persistence_file_is_mode_0600() {
+        // Bearer tokens are plaintext on disk; the file must not be
+        // readable by other UIDs on a shared host.
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tokens.json");
+        let t = ApiTokens::from_csv("").with_persistence(path.clone());
+        let _ = t.issue(OrgId::new("acme"));
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "token store must be 0600, got {mode:o}");
     }
 
     #[test]
