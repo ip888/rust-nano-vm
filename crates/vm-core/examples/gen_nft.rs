@@ -19,5 +19,14 @@ fn main() {
     let table =
         SandboxTableName::new("abc123").expect("built-in table id is valid by construction");
     let policy = GuestNetworkPolicy::default();
-    print!("{}", generate_ruleset(&policy, &table, &iface));
+    match generate_ruleset(&policy, &table, &iface) {
+        Ok(rs) => print!("{rs}"),
+        Err(e) => {
+            // Interface name validation rejects anything outside the
+            // [A-Za-z0-9_-]{1,15} Linux IFNAMSIZ alphabet, so a
+            // caller-supplied argv value cannot inject nft syntax.
+            eprintln!("gen_nft: {e}");
+            std::process::exit(2);
+        }
+    }
 }
