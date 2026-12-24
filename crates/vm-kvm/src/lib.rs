@@ -2160,7 +2160,12 @@ impl Hypervisor for KvmHypervisor {
                 // connection and queue a VIRTIO_VSOCK_EVENT_TRANSPORT_RESET
                 // for the restored guest. Listeners stay. See
                 // docs/vsock-snapshot-design.md.
-                device.drop_live_connections();
+                //
+                // Check quiescence BEFORE mutating the live device so a
+                // refused snapshot leaves the source VM untouched: if
+                // the transport has a pending host→guest notify/interrupt
+                // or the in-flight packet deques are non-empty, we return
+                // Err without evicting any connection.
                 if !device.is_quiescent() {
                     drop(device);
                     self.resume_vcpu(thread);
@@ -2170,6 +2175,7 @@ impl Hypervisor for KvmHypervisor {
                          device to settle first",
                     ));
                 }
+                device.drop_live_connections();
                 Some(device.snapshot())
             } else {
                 None
@@ -2300,10 +2306,25 @@ impl Hypervisor for KvmHypervisor {
             let mem = GuestRamMem(&runtime.boot_plan.guest_mem);
             let mut device = backend.lock_device();
             if device.transport_reset_pending() {
-                if let Err(e) = device.process(&mem) {
-                    eprintln!(
+                match device.process(&mem) {
+                    Ok(raised) => {
+                        drop(device);
+                        if raised {
+                            // The event-queue completion is only
+                            // visible to the guest driver once the
+                            // KVM IRQ line pulses; without this the
+                            // restored agent would not see the end
+                            // of its session until some later kick.
+                            if let Err(e) = backend.pulse_irq() {
+                                eprintln!(
+                                    "vm-kvm: WARNING pulse IRQ for TRANSPORT_RESET on restore failed: {e}"
+                                );
+                            }
+                        }
+                    }
+                    Err(e) => eprintln!(
                         "vm-kvm: WARNING vsock process to deliver TRANSPORT_RESET on restore failed: {e}"
-                    );
+                    ),
                 }
             }
         }

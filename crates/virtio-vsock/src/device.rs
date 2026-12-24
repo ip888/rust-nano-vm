@@ -993,4 +993,46 @@ mod tests {
         assert!(!d2.listen(1024), "already listening on 1024");
         assert!(!d2.listen(4242), "already listening on 4242");
     }
+
+    #[test]
+    fn snapshot_roundtrip_preserves_pending_transport_reset() {
+        let mut d = dev();
+        d.listen(1024);
+        d.queue_transport_reset();
+        assert!(d.transport_reset_pending());
+        let snap = d.snapshot();
+        let json = serde_json::to_vec(&snap).unwrap();
+        let round: VsockDeviceSnapshot = serde_json::from_slice(&json).unwrap();
+        let d2 = VsockDevice::from_snapshot(round).unwrap();
+        assert!(
+            d2.transport_reset_pending(),
+            "the pending TRANSPORT_RESET must survive snapshot/restore \
+             so the restored guest learns its session ended"
+        );
+    }
+
+    #[test]
+    fn slice_one_snapshot_json_without_new_fields_still_deserializes() {
+        // Model a slice-1 (pre-#392) snapshot: take a current snapshot
+        // and strip every field slice-2 added. All new fields are
+        // #[serde(default)], so parsing must succeed and the defaults
+        // must be the "nothing pending" ones.
+        let mut d = dev();
+        d.listen(1024);
+        let snap = d.snapshot();
+        let mut value = serde_json::to_value(&snap).unwrap();
+        let obj = value.as_object_mut().unwrap();
+        obj.remove("pending_transport_reset");
+        obj.remove("rx_cursors");
+        obj.remove("tx_cursors");
+        obj.remove("evt_cursors");
+        let parsed: VsockDeviceSnapshot =
+            serde_json::from_value(value).expect("legacy snapshot JSON must parse");
+        assert!(!parsed.pending_transport_reset);
+        assert!(parsed.rx_cursors.is_none());
+        assert!(parsed.tx_cursors.is_none());
+        assert!(parsed.evt_cursors.is_none());
+        let d2 = VsockDevice::from_snapshot(parsed).unwrap();
+        assert!(!d2.transport_reset_pending());
+    }
 }
