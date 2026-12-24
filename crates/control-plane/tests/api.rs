@@ -72,6 +72,19 @@ async fn healthz_returns_ok() {
 }
 
 #[tokio::test]
+async fn status_returns_public_shape_without_auth() {
+    let (status, body) = send(app(), Method::GET, "/status", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["ok"], Value::Bool(true));
+    assert!(body["uptime_secs"].is_u64());
+    assert!(body["started_at"].is_string());
+    // Deliberately does NOT leak backend label or crate version
+    // (those live behind auth on /v1/health).
+    assert!(body.get("backend").is_none());
+    assert!(body.get("version").is_none());
+}
+
+#[tokio::test]
 async fn readyz_ok_without_readiness_and_with_writable_dir() {
     let (status, _) = send(app(), Method::GET, "/readyz", None).await;
     assert_eq!(status, StatusCode::OK);
