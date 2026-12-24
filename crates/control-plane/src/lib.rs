@@ -79,5 +79,5 @@ pub use recovery::{
     ENV_STATE_PATH,
 };
 pub use request_id::RequestId;
-pub use routes::{cors_layer_from, router, AppState};
+pub use routes::{cors_layer_from, cors_layer_from_with_credentials, router, AppState};
 pub use warm_pool::WarmPool;

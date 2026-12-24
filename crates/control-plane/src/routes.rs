@@ -597,7 +597,9 @@ pub fn router() -> Router<AppState> {
 /// - **comma-separated list of origins** (e.g. `https://app.nanovm.app,
 ///   http://localhost:3000`) → each origin is allow-listed
 ///   individually. Credentials (cookies, `Authorization` header) are
-///   allowed. Preflight cache is 1 hour.
+///   **not** sent by default; set `NANOVM_CORS_ALLOW_CREDENTIALS=1`
+///   when the browser flow needs cookies for the allow-listed origins.
+///   Preflight cache is 1 hour.
 /// - the sentinel `*` → allow any origin. Only sensible for
 ///   fully-public read APIs; `Authorization: Bearer …` requests will
 ///   still work because credentials are NOT sent under `*`.
@@ -610,13 +612,37 @@ pub fn router() -> Router<AppState> {
 /// still works.
 fn cors_layer_from_env() -> tower_http::cors::CorsLayer {
     let raw = std::env::var("NANOVM_CORS_ORIGIN").unwrap_or_default();
-    cors_layer_from(&raw)
+    let credentials = matches!(
+        std::env::var("NANOVM_CORS_ALLOW_CREDENTIALS")
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase()
+            .as_str(),
+        "1" | "true" | "yes"
+    );
+    cors_layer_from_with_credentials(&raw, credentials)
 }
 
 /// Same as [`cors_layer_from_env`] but takes the raw config value
 /// directly. Split out so tests can exercise the parser without
-/// mutating process env (workspace forbids `unsafe`).
+/// mutating process env (workspace forbids `unsafe`). Credentials
+/// default to **off** — a cross-origin bearer token travels in a
+/// header, not a cookie, so the `Authorization` header allow does
+/// not need `Access-Control-Allow-Credentials`, and leaving it off
+/// avoids widening the attack surface for any browser extension or
+/// XSS primitive on an allow-listed origin. Call
+/// [`cors_layer_from_with_credentials`] for the opt-in form.
 pub fn cors_layer_from(raw: &str) -> tower_http::cors::CorsLayer {
+    cors_layer_from_with_credentials(raw, false)
+}
+
+/// Same as [`cors_layer_from`] with the credentials flag spelled
+/// explicitly. Used by [`cors_layer_from_env`] when the operator
+/// opts in via `NANOVM_CORS_ALLOW_CREDENTIALS`.
+pub fn cors_layer_from_with_credentials(
+    raw: &str,
+    allow_credentials: bool,
+) -> tower_http::cors::CorsLayer {
     use axum::http::{HeaderValue, Method};
     use tower_http::cors::{AllowOrigin, CorsLayer};
 
@@ -664,8 +690,12 @@ pub fn cors_layer_from(raw: &str) -> tower_http::cors::CorsLayer {
     if origins.is_empty() {
         return CorsLayer::new(); // all entries were malformed
     }
-    base.allow_origin(AllowOrigin::list(origins))
-        .allow_credentials(true)
+    let layer = base.allow_origin(AllowOrigin::list(origins));
+    if allow_credentials {
+        layer.allow_credentials(true)
+    } else {
+        layer
+    }
 }
 
 async fn healthz() -> &'static str {
