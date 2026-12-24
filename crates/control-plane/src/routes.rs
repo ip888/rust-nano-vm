@@ -1180,7 +1180,6 @@ async fn snapshot_vm(
         dto.dir = Some(dir);
     }
     state.ownership.record_snapshot(snap, org.clone());
-    _snap_slot.consume();
     if let Some(recovery) = state.recovery_store() {
         if let Err(error) = recovery.record_snapshot(snap, &org) {
             return Err(match state.hypervisor.delete_snapshot(snap) {
@@ -1195,6 +1194,7 @@ async fn snapshot_vm(
             });
         }
     }
+    _snap_slot.consume();
     Ok((StatusCode::CREATED, Json(dto)))
 }
 

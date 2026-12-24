@@ -99,7 +99,6 @@ pub struct OrgReservation {
     org_key: Option<String>,
 }
 
-
 impl OrgReservation {
     /// Mark this reservation as persisted by the ownership-map
     /// write. Decrements the in-flight counter: the slot is now a
@@ -252,12 +251,17 @@ fn reserve_slot(
         });
     };
     let key = org.as_str().to_string();
+    // Compute the live count BEFORE taking the in-flight mutex so
+    // the ownership-map lock is never nested under in_flight. The
+    // reservation counter below covers the window between here and
+    // the mutex acquisition.
+    let live = count_live();
     let mut map = match in_flight.lock() {
         Ok(guard) => guard,
         Err(poisoned) => poisoned.into_inner(),
     };
     let in_flight_count = map.get(&key).copied().unwrap_or(0);
-    let current = u64::from(in_flight_count) + count_live();
+    let current = u64::from(in_flight_count) + live;
     if current >= u64::from(cap) {
         return Err(ApiError::TooManyRequests {
             code,
