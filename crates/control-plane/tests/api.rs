@@ -2592,6 +2592,93 @@ async fn export_without_store_returns_501() {
     assert_eq!(body["error"]["code"], "storage_unsupported");
 }
 
+/// Two-org router with a shared FS-backed snapshot store and a
+/// recovery journal. Lets a test act as "tenant A" and "tenant B"
+/// against the same durable bucket, which is the shape the import
+/// endpoint needs its cross-org gate to defend.
+fn app_two_orgs_with_fs_store_and_recovery(
+    root: &std::path::Path,
+    state_path: &std::path::Path,
+) -> Router {
+    use control_plane::RecoveryStore;
+    let tokens = ApiTokens::with_orgs([
+        ("acme-token", OrgId::new("acme")),
+        ("globex-token", OrgId::new("globex")),
+    ]);
+    let hv: Arc<dyn vm_core::Hypervisor> = Arc::new(MockHypervisor::new());
+    let store: Arc<dyn snapshot::SnapshotStore> = Arc::new(snapshot::FsSnapshotStore::new(root));
+    let recovery = Arc::new(RecoveryStore::open(state_path).unwrap());
+    router().layer(Extension(Arc::new(tokens))).with_state(
+        AppState::new(hv)
+            .with_snapshot_store(Some(store))
+            .with_recovery_store(recovery),
+    )
+}
+
+#[tokio::test]
+async fn import_refuses_cross_org_durable_snapshot() {
+    // Shared durable store + shared recovery journal. Tenant A
+    // exports a snapshot whose RAM holds secrets; tenant B must
+    // not be able to pull it by guessing or enumerating the id.
+    let unique = format!(
+        "{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    );
+    let root = std::env::temp_dir().join(format!("rust-nano-vm-cross-org-{unique}"));
+    let state_dir = std::env::temp_dir().join(format!("rust-nano-vm-cross-org-rec-{unique}"));
+    std::fs::create_dir_all(&state_dir).unwrap();
+    let state_path = state_dir.join("recovery.json");
+    let _ = std::fs::remove_dir_all(&root);
+
+    let app = app_two_orgs_with_fs_store_and_recovery(&root, &state_path);
+
+    // Acme creates and exports a snapshot. Acme holds a Developer
+    // token (seeded via with_orgs, which defaults to Admin — fine).
+    let snap = snapshot_a_fresh_vm(&app, Some("acme-token")).await;
+    let (status, _) = send_with(
+        app.clone(),
+        Method::POST,
+        &format!("/v1/snapshots/{snap}/export"),
+        Some(json!({})),
+        Some("acme-token"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    // Globex now tries to adopt the same durable id. The handler
+    // must refuse with the generic not-found envelope so the
+    // existence of acme's snapshot is not leaked.
+    let (status, body) = send_with(
+        app.clone(),
+        Method::POST,
+        "/v1/snapshots/import",
+        Some(json!({ "snapshot_id": snap })),
+        Some("globex-token"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "got body {body:?}");
+    assert_eq!(body["error"]["code"], "snapshot_not_in_store");
+
+    // Acme can still import its own snapshot — the gate is about
+    // ownership, not about blocking the legitimate path.
+    let (status, body) = send_with(
+        app,
+        Method::POST,
+        "/v1/snapshots/import",
+        Some(json!({ "snapshot_id": snap })),
+        Some("acme-token"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "got body {body:?}");
+
+    let _ = std::fs::remove_dir_all(&root);
+    let _ = std::fs::remove_dir_all(&state_dir);
+}
+
 #[tokio::test]
 async fn import_missing_snapshot_returns_404() {
     let root = std::env::temp_dir().join(format!(
