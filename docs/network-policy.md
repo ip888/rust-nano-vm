@@ -134,16 +134,22 @@ and run their own TLS SNI check on the egress proxy.
 ### Resource caps
 
 - `bandwidth_bytes_per_sec: Option<u64>` — per-sandbox outbound
-  rate limit. `None` = no cap. For public multi-tenant use, the
+  rate limit, enforced by a host-side `tc qdisc tbf` on the TAP
+  interface. `None` = no cap. For public multi-tenant use, the
   operator must apply a default (billing-compatible fair-share).
+  The qdisc is installed by `NetworkSandbox::create` after the
+  TAP is up and is removed implicitly by `ip link del` at teardown.
 - `max_connections: Option<u32>` — per-sandbox concurrent TCP
-  connection ceiling. Prevents one tenant from exhausting the
-  host's conntrack table.
-
-Both caps are policy fields, not enforcement. Enforcement lives at
-the datapath (TAP/NAT path once wired; smoltcp
-`open_client_socket` already serialises through a mutex and can be
-gated when real egress is enabled).
+  connection ceiling, planned for `ct count` on conntrack entries.
+  Not yet wired into the generator: concurrent-count enforcement
+  needs the operator's conntrack hooks and is tracked for a
+  follow-up PR.
+- `new_tcp_conns_per_sec: Option<u32>` — per-sandbox cap on the
+  rate of **new** outbound TCP connections, enforced by an in-chain
+  `ct state new limit rate over N/second drop` rule. Protects the
+  host NAT state table from a fan-out burst from one sandbox.
+  Placed *before* the allow-list in the generated chain, so an
+  allow-listed destination also obeys the cap.
 
 ## Enforcement points (where the policy is read)
 

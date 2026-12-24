@@ -210,10 +210,20 @@ pub struct GuestNetworkPolicy {
     #[cfg_attr(feature = "serde", serde(default))]
     pub bandwidth_bytes_per_sec: Option<u64>,
 
-    /// Maximum concurrent outbound TCP connections per sandbox.
-    /// `None` = no cap.
+    /// Maximum concurrent outbound TCP connections per sandbox,
+    /// enforced through `ct count` on conntrack entries. `None` =
+    /// no cap. (Not yet wired into the nftables generator — the
+    /// in-chain enforcement lives alongside the TAP datapath.)
     #[cfg_attr(feature = "serde", serde(default))]
     pub max_connections: Option<u32>,
+
+    /// Maximum rate of **new** outbound TCP connections per second,
+    /// enforced through an in-chain `ct state new` rate rule
+    /// (nftables `limit rate over N/second`). `None` = no cap.
+    /// Separate from [`Self::max_connections`]: rate caps the churn,
+    /// `max_connections` caps the steady-state footprint.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub new_tcp_conns_per_sec: Option<u32>,
 }
 
 #[cfg(feature = "serde")]
@@ -228,6 +238,7 @@ impl Default for GuestNetworkPolicy {
             blocked_ports: DEFAULT_BLOCKED_PORTS.to_vec(),
             bandwidth_bytes_per_sec: None,
             max_connections: None,
+            new_tcp_conns_per_sec: None,
         }
     }
 }

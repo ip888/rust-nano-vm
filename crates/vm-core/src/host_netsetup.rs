@@ -283,6 +283,58 @@ impl NetworkSandbox {
             return Err(e);
         }
 
+        // Step 4: optional bandwidth cap via `tc qdisc tbf`.
+        // A token-bucket shaper on the host-side TAP is the simplest
+        // way to cap guest-outbound bytes/sec: the kernel enforces
+        // the limit without us needing to count in userspace. The
+        // qdisc is removed by `ip link del` at teardown, so no
+        // explicit cleanup is needed.
+        if let Some(rate) = policy.bandwidth_bytes_per_sec {
+            // tbf wants rate in bit/s. Burst ≈ max(2 × MTU, rate / 10)
+            // keeps small packets flowing at line rate while still
+            // capping sustained throughput. Latency 50ms = at most
+            // 50ms of queued packets before drop.
+            let rate_bits = rate.saturating_mul(8);
+            let burst_bytes = core::cmp::max(3000u64, rate / 10);
+            let step_tc = Command {
+                program: "tc".into(),
+                argv: vec![
+                    "qdisc".into(),
+                    "add".into(),
+                    "dev".into(),
+                    iface.clone(),
+                    "root".into(),
+                    "tbf".into(),
+                    "rate".into(),
+                    format!("{rate_bits}bit"),
+                    "burst".into(),
+                    format!("{burst_bytes}"),
+                    "latency".into(),
+                    "50ms".into(),
+                ],
+                stdin: None,
+            };
+            if let Err(e) = runner.run(&step_tc) {
+                // Roll back everything: link down, link del, nft destroy.
+                let _ = runner.run(&Command {
+                    program: "ip".into(),
+                    argv: vec!["link".into(), "set".into(), iface.clone(), "down".into()],
+                    stdin: None,
+                });
+                let _ = runner.run(&Command {
+                    program: "ip".into(),
+                    argv: vec!["link".into(), "del".into(), iface.clone()],
+                    stdin: None,
+                });
+                let _ = runner.run(&Command {
+                    program: "nft".into(),
+                    argv: vec!["-f".into(), "-".into()],
+                    stdin: Some(destroy_ruleset(&table)),
+                });
+                return Err(e);
+            }
+        }
+
         Ok(Self {
             iface,
             table,
@@ -631,6 +683,63 @@ mod tests {
         r.fail_when_arg_is("link del");
         let n = reap_orphans_from_lists(&r.clone(), &["nvt-aaa".into()], &["nanovm_bbb".into()]);
         assert_eq!(n, 1);
+    }
+
+    #[test]
+    fn create_applies_tc_tbf_when_bandwidth_cap_set() {
+        let r = Recorder::new();
+        let policy = GuestNetworkPolicy {
+            bandwidth_bytes_per_sec: Some(10_000_000),
+            ..Default::default()
+        };
+        let _sb = NetworkSandbox::create(&policy, "abc123", Box::new(r.clone())).unwrap();
+        let log = r.log();
+        // Order: nft, tuntap, link set up, tc qdisc add. 4 commands.
+        assert_eq!(log.len(), 4);
+        assert_eq!(log[3].program, "tc");
+        assert_eq!(
+            log[3].argv[0..5],
+            ["qdisc", "add", "dev", "nvt-abc123", "root"]
+        );
+        assert!(log[3].argv.iter().any(|a| a == "tbf"));
+        // 10_000_000 B/s × 8 = 80_000_000 bit/s.
+        assert!(log[3].argv.iter().any(|a| a == "80000000bit"));
+    }
+
+    #[test]
+    fn create_skips_tc_when_no_bandwidth_cap() {
+        let r = Recorder::new();
+        let _sb = NetworkSandbox::create(
+            &GuestNetworkPolicy::default(),
+            "abc123",
+            Box::new(r.clone()),
+        )
+        .unwrap();
+        let log = r.log();
+        assert_eq!(log.len(), 3, "no tc step without bandwidth_bytes_per_sec");
+        assert!(log.iter().all(|c| c.program != "tc"));
+    }
+
+    #[test]
+    fn create_rolls_back_everything_when_tc_fails() {
+        let r = Recorder::new();
+        r.fail_when_arg_is("qdisc");
+        let policy = GuestNetworkPolicy {
+            bandwidth_bytes_per_sec: Some(1_000_000),
+            ..Default::default()
+        };
+        let err = NetworkSandbox::create(&policy, "abc123", Box::new(r.clone()))
+            .expect_err("tc failure must bubble");
+        assert!(matches!(err, NetSetupError::CommandFailed { .. }));
+        let log = r.log();
+        // 4 create steps (nft, tuntap, link set up, tc) + 3 rollback
+        // (link set down, link del, nft destroy) = 7.
+        assert_eq!(log.len(), 7);
+        assert_eq!(log[3].program, "tc");
+        assert_eq!(log[4].argv[0..2], ["link", "set"]);
+        assert_eq!(log[5].argv[0..2], ["link", "del"]);
+        assert_eq!(log[6].program, "nft");
+        assert!(log[6].stdin.as_deref().unwrap().contains("destroy table"));
     }
 
     #[test]
