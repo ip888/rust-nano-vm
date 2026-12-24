@@ -3,6 +3,7 @@
 use crate::cluster::Error;
 use crate::crd::{NanoVMDeployment, NanoVMSnapshot};
 use crate::kube_cluster::KubeCluster;
+use crate::metrics::OperatorMetrics;
 use crate::reconcile::{reconcile_deployment, reconcile_snapshot, Outcome};
 use crate::render::RenderOptions;
 use futures::StreamExt;
@@ -23,6 +24,7 @@ const ERROR_RETRY: Duration = Duration::from_secs(15);
 pub struct Ctx {
     cluster: KubeCluster,
     opts: RenderOptions,
+    metrics: Arc<OperatorMetrics>,
 }
 
 fn action(o: Outcome) -> Action {
@@ -30,21 +32,44 @@ fn action(o: Outcome) -> Action {
 }
 
 async fn deployment_reconciler(obj: Arc<NanoVMDeployment>, ctx: Arc<Ctx>) -> Result<Action, Error> {
+    let ns = obj.namespace().unwrap_or_default();
+    let name = obj.name_any();
     if obj.metadata.deletion_timestamp.is_some() {
         // Children carry owner references; the garbage collector removes
         // them. The state PVC is intentionally retained (see docs).
+        // Drop the per-deployment gauge so the observed set tracks
+        // what is live — leaving it set would leak membership forever
+        // across recreates with the same name.
+        ctx.metrics.forget_deployment(&ns, &name);
         return Ok(Action::await_change());
     }
-    reconcile_deployment(&ctx.cluster, &obj, &ctx.opts)
-        .await
-        .map(action)
+    let result = reconcile_deployment(&ctx.cluster, &obj, &ctx.opts).await;
+    match &result {
+        Ok(_) => {
+            ctx.metrics.record_reconcile("NanoVMDeployment", "ok");
+            ctx.metrics.record_deployment_observed(&ns, &name);
+        }
+        Err(_) => {
+            ctx.metrics.record_reconcile("NanoVMDeployment", "error");
+            // Still mark it as observed: a deployment that only ever
+            // errors must stay visible on the per-tenant alert path,
+            // otherwise a chronic-error tenant is silently invisible.
+            ctx.metrics.record_deployment_observed(&ns, &name);
+        }
+    }
+    result.map(action)
 }
 
 async fn snapshot_reconciler(obj: Arc<NanoVMSnapshot>, ctx: Arc<Ctx>) -> Result<Action, Error> {
     if obj.metadata.deletion_timestamp.is_some() {
         return Ok(Action::await_change());
     }
-    reconcile_snapshot(&ctx.cluster, &obj).await.map(action)
+    let result = reconcile_snapshot(&ctx.cluster, &obj).await;
+    match &result {
+        Ok(_) => ctx.metrics.record_reconcile("NanoVMSnapshot", "ok"),
+        Err(_) => ctx.metrics.record_reconcile("NanoVMSnapshot", "error"),
+    }
+    result.map(action)
 }
 
 fn on_error<K: ResourceExt>(obj: Arc<K>, err: &Error, _ctx: Arc<Ctx>) -> Action {
@@ -64,10 +89,16 @@ where
 }
 
 /// Runs both controllers until SIGTERM/SIGINT.
-pub async fn run(client: Client, opts: RenderOptions, namespace: Option<String>) {
+pub async fn run(
+    client: Client,
+    opts: RenderOptions,
+    namespace: Option<String>,
+    metrics: Arc<OperatorMetrics>,
+) {
     let ctx = Arc::new(Ctx {
         cluster: KubeCluster::new(client.clone()),
         opts,
+        metrics,
     });
     let wc = watcher::Config::default();
     let nvds: Api<NanoVMDeployment> = scoped(&client, &namespace);
