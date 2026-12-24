@@ -256,23 +256,18 @@ actually close the gap; we pick **one** and land it in its own PR.
     nanovm-agent (e.g. tenant images that only link the JVM shim
     later).
 
-**Option B: VMGenID virtio-mmio device** (`vmgenid-device` branch).
-  - **What**: a tiny virtio-mmio device whose backing memory holds
-    a 16-byte identifier. On restore the host writes a fresh id
-    and raises its IRQ; Linux's `drivers/virt/vmgenid.c` consumes
-    the write and reseeds the kernel CRNG with no userspace
-    round-trip. Spec: Microsoft VMGenCounter; Linux driver as of
-    5.18.
-  - **Cost**: lower than A on paper — it's a one-register virtio
-    device with no queue. The firmware/ACPI story is simpler for
-    us because we don't go through ACPI (we're virtio-mmio +
-    kernel cmdline), so we can expose the id directly on an MMIO
-    region and bind the kernel driver by device-tree-style
-    binding.
-  - **Pros**: zero-RTT reseed, works even without the guest-agent.
-  - **Cons**: only addresses the **kernel RNG** half of G4.
-    Userspace Java PRNGs (SHA1PRNG, DRBG) still need the
-    `NotifyFork` path, so the vsock RPC does not go away.
+**Option B: VMGenID device.** Reviewed in detail in
+[Appendix B](#appendix-b-vmgenid-defence-in-depth-scoping), below.
+Short version: upstream Linux's `drivers/virt/vmgenid.c` binds via
+ACPI on x86_64 (and via a device-tree node on arm64 since kernel
+6.10). A pure virtio-mmio VMGenID is not consumed by any upstream
+driver. For our x86_64 v1 target, VMGenID is either (B1) a small
+out-of-tree guest kernel module we ship with the rootfs or (B2) a
+minimal ACPI SSDT exposing `VM_Gen_Counter` to the stock driver.
+Both are defence-in-depth and strictly smaller than Option A: they
+reseed only the **kernel** CRNG, so the `NotifyFork` RPC does not
+go away. Kept off the critical path until the laptop acceptance
+checks for Option A slice 2 have passed.
 
 **Recommended next step**: Option A, because (i) it's the smaller
 delta against this PR (vsock plumbing is already in-tree,
@@ -284,3 +279,101 @@ the guest-agent hasn't yet connected.
 
 Both options are tracked in separate follow-up branches; this PR
 stays focused on the mechanism.
+
+## Appendix B: VMGenID defence-in-depth scoping
+
+Earlier drafts of this document described VMGenID as a "virtio-mmio
+device with a 16-byte identifier register" and said the firmware
+story was simple "because we don't go through ACPI". That was
+wrong on two counts and we are recording the correction here so
+the follow-up PRs start from the facts:
+
+1. Linux's upstream `drivers/virt/vmgenid.c` binds in two ways
+   today, and **virtio-mmio is not one of them**:
+   - On x86_64 and arm64 with ACPI, it probes an ACPI device whose
+     `_HID` is `VM_Gen_Counter` (`VMGENID` in some BIOSes),
+     reads the 128-bit value through an `_ADR`-named buffer in
+     guest-physical memory, and arms itself on the ACPI `Notify`
+     opcode 0x80.
+   - On arm64 without ACPI, since kernel 6.10 the driver also
+     binds a device-tree node with
+     `compatible = "microsoft,vmgenid"` under a reserved-memory
+     region. (Patch series by Sudanl/Bchalios, 2024.)
+
+   There is no virtio-mmio binding upstream, and writing one would
+   not be a "tiny virtio device with no queue" — it would be a
+   non-standard kernel driver that no tenant image would carry.
+
+2. Our boot path emits neither ACPI tables nor a device-tree blob:
+   we start Linux with the x86 boot protocol and a kernel command
+   line, with `virtio-mmio.device=<size>@<base>:<irq>` entries
+   driving device discovery. That works for virtio devices
+   because the kernel's virtio-mmio stub parses the command line
+   itself; it does not work for VMGenID, which the upstream
+   driver only wires to ACPI (or DT on arm64).
+
+Two concrete options that would actually land the defence:
+
+**B1 — Out-of-tree guest kernel module (`nanovm-vmgenid.ko`).**
+We ship a tiny kernel module in the rootfs that:
+
+  - Binds a region we pass on the kernel command line
+    (`nanovm_vmgenid=<base>`).
+  - On `write_notify` from the host (an IRQ on a GSI we pick, or a
+    poll of a single page), reads the new 16-byte id and calls
+    `add_hwgenerator_randomness(id, 16, true)` and
+    `add_device_randomness(id, 16)`, then posts a sysfs change
+    event so userspace can re-seed.
+  - Is dead code on any kernel that already has the upstream
+    driver wired through other means, so having both is
+    harmless.
+
+  Pros: zero ACPI work. Full control over the ABI. No dependency
+  on kernel ≥ 6.10 for arm64, and it also covers x86_64 where
+  upstream still requires ACPI.
+
+  Cons: tenant images that do not use our rootfs cannot carry it
+  and will not benefit — same caveat as the guest agent today.
+  Needs to be built for each supported guest kernel version.
+
+**B2 — Minimal ACPI SSDT with `VM_Gen_Counter`.**
+We synthesize a small SSDT blob at VM-create time that declares
+an ACPI device named `VGID` with `_HID "VM_Gen_Counter"` and an
+`_ADR` returning the guest-physical address of a 16-byte region
+we own, and expose that blob plus a minimal FADT/RSDP through the
+Linux ACPI table-override path (or by extending the x86 setup
+header's `acpi_rsdp_addr` field used by stripped-down boot
+protocols). On restore, the host writes the new id into the
+region and uses KVM's APIC path (or an MMIO write that triggers
+an SCI) to raise the ACPI `Notify` on the device.
+
+  Pros: uses the stock upstream driver — any tenant Linux kernel
+  ≥ 5.18 benefits.
+
+  Cons: real ACPI table synthesis is new code for us (today we
+  emit zero ACPI). It is strictly smaller than a full ACPI stack
+  (one SSDT, one FADT entry, one RSDP), but it is still more
+  scaffolding than B1. Also pulls us into the `_CRS` /
+  reserved-memory story so the kernel doesn't try to use the
+  region for anything else.
+
+**Choice.** Start with B1 (`nanovm-vmgenid.ko` in the rootfs)
+because it is honest about where we run today: we control the
+guest image, the kernel-cmdline path is already how we discover
+every other device, and we can land it without ACPI emulation.
+Promote to B2 later, when either (i) tenants want to bring their
+own kernel and image and ACPI becomes necessary, or (ii) we need
+VMGenID on a configuration where we cannot build a custom module
+for that kernel. Both are defence-in-depth behind Option A slice 2
+(already shipped in PR #392) and the Java fork hook; neither is on
+the critical path for the laptop acceptance checks.
+
+**Scope of a first VMGenID PR.** No code shipped in this doc PR.
+The first code PR is a host-side `crates/vmgenid/` that allocates
+the 16-byte region, generates a fresh id on `on_restore`, and
+raises a GSI edge; the kernel-module half of B1 lands in
+`guest/vmgenid-module/` alongside, and the integration into
+`restore()` in `vm-kvm` comes last. All three can land behind a
+`vmgenid` cargo feature so the warm-fork path on main is
+unaffected until the module and SSDT paths have both been
+exercised on real KVM.

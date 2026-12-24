@@ -11,6 +11,7 @@ pub mod controller;
 pub mod crd;
 pub mod kube_cluster;
 pub mod manifests;
+pub mod metrics;
 pub mod reconcile;
 pub mod render;
 pub mod testing;

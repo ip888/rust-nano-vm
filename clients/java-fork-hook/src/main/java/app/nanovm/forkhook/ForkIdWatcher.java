@@ -1,0 +1,153 @@
+/* SPDX-License-Identifier: Apache-2.0 OR MIT */
+package app.nanovm.forkhook;
+
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.time.Duration;
+import java.util.List;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.atomic.AtomicReference;
+
+/**
+ * Watches the {@code fork_id} file written by the nanovm guest-agent and fires {@link
+ * ForkListener}s when its contents change. By default it watches {@code /run/nanovm/fork_id};
+ * override with {@code -Dnanovm.forkIdPath=...} or by passing a path to {@link #of(Path)}.
+ *
+ * <p>The guest-agent replaces this file atomically (write-new-then-rename), so a poll-based watcher
+ * sees every change exactly once. We use polling rather than {@code WatchService} on purpose: the
+ * fork happens under 100&nbsp;ms after {@code restore()} returns, {@code WatchService} on Linux
+ * delivers {@code ENTRY_MODIFY} on the parent directory with no payload and often debounces to
+ * ~1&nbsp;s, and a tiny poll loop both reads the new id directly and keeps the dependency surface
+ * at zero. 50&nbsp;ms is short enough that no realistic workload observes stale seeds before the
+ * hook fires.
+ *
+ * <p>This class is thread-safe. {@link #start()} spawns one daemon thread; {@link #close()} stops
+ * it and joins. Listeners added after {@code start()} begin receiving the next fork.
+ */
+public final class ForkIdWatcher implements AutoCloseable {
+    /** Default guest-agent fork-id path; see {@code crates/guest-agent/src/main.rs}. */
+    public static final String DEFAULT_PATH = "/run/nanovm/fork_id";
+
+    private static final Duration DEFAULT_POLL = Duration.ofMillis(50);
+
+    private final Path path;
+    private final Duration pollInterval;
+    private final List<ForkListener> listeners = new CopyOnWriteArrayList<>();
+    private final AtomicReference<String> last = new AtomicReference<>();
+    private volatile Thread worker;
+    private volatile boolean stopped;
+
+    private ForkIdWatcher(Path path, Duration pollInterval) {
+        this.path = path;
+        this.pollInterval = pollInterval;
+    }
+
+    /** Watch the system default path (honours {@code -Dnanovm.forkIdPath}). */
+    public static ForkIdWatcher ofDefault() {
+        String override = System.getProperty("nanovm.forkIdPath");
+        return of(Path.of(override != null ? override : DEFAULT_PATH));
+    }
+
+    /** Watch a specific file. */
+    public static ForkIdWatcher of(Path path) {
+        return new ForkIdWatcher(path, DEFAULT_POLL);
+    }
+
+    /** Only visible for tests: use a shorter poll interval than production. */
+    static ForkIdWatcher forTest(Path path, Duration pollInterval) {
+        return new ForkIdWatcher(path, pollInterval);
+    }
+
+    /** Register a listener. Returns {@code this} for chaining. */
+    public ForkIdWatcher addListener(ForkListener listener) {
+        listeners.add(listener);
+        return this;
+    }
+
+    /**
+     * Start the watcher thread. The first observed id is recorded without firing listeners (it is
+     * the pre-fork state, not a change). Idempotent: calling twice does nothing.
+     */
+    public synchronized void start() {
+        if (worker != null) {
+            return;
+        }
+        last.set(readOrNull(path));
+        Thread t =
+                new Thread(
+                        this::runLoop, "nanovm-fork-id-watcher-" + System.identityHashCode(this));
+        t.setDaemon(true);
+        worker = t;
+        t.start();
+    }
+
+    /** Current value of the fork id, or {@code null} if the file has never been seen. */
+    public String currentForkId() {
+        return last.get();
+    }
+
+    @Override
+    public void close() {
+        stopped = true;
+        Thread t = worker;
+        if (t == null) {
+            return;
+        }
+        t.interrupt();
+        try {
+            t.join(Duration.ofSeconds(2).toMillis());
+        } catch (InterruptedException ex) {
+            Thread.currentThread().interrupt();
+        }
+    }
+
+    private void runLoop() {
+        long pollNanos = pollInterval.toNanos();
+        while (!stopped) {
+            String current = readOrNull(path);
+            if (current != null) {
+                String prev = last.getAndUpdate(p -> current);
+                if (prev != null && !prev.equals(current)) {
+                    fire(new ForkEvent(current));
+                }
+            }
+            try {
+                Thread.sleep(pollNanos / 1_000_000, (int) (pollNanos % 1_000_000));
+            } catch (InterruptedException ex) {
+                Thread.currentThread().interrupt();
+                return;
+            }
+        }
+    }
+
+    private void fire(ForkEvent event) {
+        for (ForkListener l : listeners) {
+            try {
+                l.onFork(event);
+            } catch (Throwable t) {
+                // Listener error must not stop the next listener; log to stderr. No logging
+                // framework dependency on purpose — we live below the application's logging.
+                System.err.println(
+                        "nanovm fork hook: listener "
+                                + l.getClass().getName()
+                                + " threw "
+                                + t.getClass().getName()
+                                + ": "
+                                + t.getMessage());
+            }
+        }
+    }
+
+    private static String readOrNull(Path p) {
+        try {
+            if (!Files.isRegularFile(p)) {
+                return null;
+            }
+            String s = Files.readString(p).trim();
+            return s.isEmpty() ? null : s;
+        } catch (IOException ex) {
+            return null;
+        }
+    }
+}
