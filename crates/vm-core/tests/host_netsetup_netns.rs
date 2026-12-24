@@ -89,7 +89,7 @@ fn run_inner() {
     let mut sandbox = NetworkSandbox::create(
         &policy,
         sandbox_id,
-        Box::new(SystemCommandRunner::default()),
+        Box::new(SystemCommandRunner),
     )
     .expect("NetworkSandbox::create must succeed in a fresh netns");
 
