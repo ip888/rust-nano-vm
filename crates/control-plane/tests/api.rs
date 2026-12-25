@@ -2454,7 +2454,7 @@ async fn multi_tenant_revoke_cross_org_key_is_404() {
     )
     .await;
     assert_eq!(s, StatusCode::NOT_FOUND, "got body {body:?}");
-    assert_eq!(body["error"]["code"], "unknown_key");
+    assert_eq!(body["error"]["code"], "not_found");
 
     // Acme's token still works after the attempted revoke.
     let (s_list, body_list) =
@@ -2496,8 +2496,8 @@ async fn multi_tenant_cross_org_exec_is_forbidden() {
         Some("globex-token"),
     )
     .await;
-    assert_eq!(s, StatusCode::FORBIDDEN, "got body {body:?}");
-    assert_eq!(body["error"]["code"], "cross_org");
+    assert_eq!(s, StatusCode::NOT_FOUND, "got body {body:?}");
+    assert_eq!(body["error"]["code"], "not_found");
 }
 
 #[tokio::test]
@@ -2532,8 +2532,8 @@ async fn multi_tenant_cross_org_write_file_is_forbidden() {
         Some("globex-token"),
     )
     .await;
-    assert_eq!(s, StatusCode::FORBIDDEN, "got body {body:?}");
-    assert_eq!(body["error"]["code"], "cross_org");
+    assert_eq!(s, StatusCode::NOT_FOUND, "got body {body:?}");
+    assert_eq!(body["error"]["code"], "not_found");
 }
 
 #[tokio::test]
