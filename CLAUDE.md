@@ -35,8 +35,9 @@ database wherever it lives.
   ~0.8 ms CoW KVM fork) and `forkd / Sandstorm` (Apache-2.0, 126 ms
   clone) exist in open source. Our differentiator is production
   hardening around the fork: jailer with seccomp + landlock, signed
-  snapshots with SBOM (Stage 9B), egress policy, audit log, SLO
-  (Stage 9A), threat model (merged), plus enterprise contract.
+  snapshots with SBOM (Stage 9 option B, picked 2026-12-23), egress
+  policy, audit log, SLO (Stage 9 option A), threat model (merged),
+  plus enterprise contract.
 - Previously-cut AI-agent code paths (Python/TS SDKs, MCP bridge,
   marketplace, Stripe billing) will be **re-introduced deliberately**
   as part of the sandbox-API relaunch, not resurrected wholesale from
