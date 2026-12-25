@@ -140,10 +140,10 @@ and run their own TLS SNI check on the egress proxy.
   The qdisc is installed by `NetworkSandbox::create` after the
   TAP is up and is removed implicitly by `ip link del` at teardown.
 - `max_connections: Option<u32>` — per-sandbox concurrent TCP
-  connection ceiling, planned for `ct count` on conntrack entries.
-  Not yet wired into the generator: concurrent-count enforcement
-  needs the operator's conntrack hooks and is tracked for a
-  follow-up PR.
+  connection ceiling, enforced by an in-chain
+  `ct state new ct count over N drop` rule. Needs nftables ≥ 0.9.6
+  on the host. Placed before the allow-list so an allow-listed
+  destination also obeys the cap.
 - `new_tcp_conns_per_sec: Option<u32>` — per-sandbox cap on the
   rate of **new** outbound TCP connections, enforced by an in-chain
   `ct state new limit rate over N/second drop` rule. Protects the
