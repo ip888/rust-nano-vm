@@ -233,15 +233,18 @@ async fn destroy_then_get_is_not_found() {
 
     let (status, body) = send(app.clone(), Method::GET, &format!("/v1/vms/{id}"), None).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
-    assert_eq!(body["error"]["code"], "unknown_vm");
+    assert_eq!(body["error"]["code"], "not_found");
 }
 
 #[tokio::test]
 async fn get_unknown_vm_returns_structured_error() {
     let (status, body) = send(app(), Method::GET, "/v1/vms/99999", None).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
-    assert_eq!(body["error"]["code"], "unknown_vm");
-    assert!(body["error"]["message"].as_str().unwrap().contains("vm-"));
+    assert_eq!(body["error"]["code"], "not_found");
+    // G12: the 404 body is deliberately generic across resources so a
+    // caller cannot use it as an existence oracle; the previous assertion
+    // on `"vm-<id>"` leaking back is exactly what G12 fixes.
+    assert_eq!(body["error"]["message"], "resource not found");
 }
 
 #[tokio::test]
@@ -275,7 +278,73 @@ async fn double_start_returns_invalid_transition_conflict() {
 async fn restore_unknown_snapshot_is_not_found() {
     let (status, body) = send(app(), Method::POST, "/v1/snapshots/99999/restore", None).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
-    assert_eq!(body["error"]["code"], "unknown_snapshot");
+    assert_eq!(body["error"]["code"], "not_found");
+}
+
+/// G12: every 404 renders exactly the same wire body across resource
+/// kinds, so a caller cannot use the error envelope as an existence
+/// oracle for ids on routes they don't own.
+#[tokio::test]
+async fn unknown_resource_404s_are_byte_identical_across_kinds() {
+    let (status_v, body_v) = send(app(), Method::GET, "/v1/vms/99999", None).await;
+    let (status_s, body_s) = send(app(), Method::POST, "/v1/snapshots/99999/restore", None).await;
+    let (status_d, body_d) = send(app(), Method::DELETE, "/v1/snapshots/99999", None).await;
+    assert_eq!(status_v, StatusCode::NOT_FOUND);
+    assert_eq!(status_s, StatusCode::NOT_FOUND);
+    assert_eq!(status_d, StatusCode::NOT_FOUND);
+    assert_eq!(body_v, body_s, "VM vs snapshot 404 bodies differ");
+    assert_eq!(
+        body_s, body_d,
+        "snapshot restore vs delete 404 bodies differ"
+    );
+    assert_eq!(body_v["error"]["code"], "not_found");
+    assert_eq!(body_v["error"]["message"], "resource not found");
+}
+
+/// G12 (cross-org): a VM owned by another org must render as the
+/// same generic 404 body as a VM that does not exist. Otherwise the
+/// 403 shape would prove the id is real — exactly the oracle G12 is
+/// meant to close.
+#[tokio::test]
+async fn cross_org_access_404_is_identical_to_unknown_vm() {
+    let app = app_with_two_orgs();
+
+    // acme creates a VM that is real on the backend.
+    let (s, created) = send_with(
+        app.clone(),
+        Method::POST,
+        "/v1/vms",
+        Some(json!({})),
+        Some("acme-token"),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED);
+    let acme_vm_id = created["id"].as_u64().unwrap();
+
+    // globex probes acme's real id → must look the same as probing a
+    // genuinely unknown id.
+    let (status_cross, body_cross) = send_with(
+        app.clone(),
+        Method::GET,
+        &format!("/v1/vms/{acme_vm_id}"),
+        None,
+        Some("globex-token"),
+    )
+    .await;
+    let (status_unknown, body_unknown) = send_with(
+        app,
+        Method::GET,
+        "/v1/vms/99999",
+        None,
+        Some("globex-token"),
+    )
+    .await;
+    assert_eq!(status_cross, StatusCode::NOT_FOUND);
+    assert_eq!(status_unknown, StatusCode::NOT_FOUND);
+    assert_eq!(
+        body_cross, body_unknown,
+        "cross-org vs unknown-id 404 bodies MUST be byte-identical (G12)"
+    );
 }
 
 // --- Listing -----
@@ -739,7 +808,7 @@ async fn delete_snapshot_removes_it_and_subsequent_restore_404s() {
     )
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
-    assert_eq!(body["error"]["code"], "unknown_snapshot");
+    assert_eq!(body["error"]["code"], "not_found");
 
     // And the listing now omits it.
     let (_, list) = send(app.clone(), Method::GET, "/v1/snapshots", None).await;
@@ -750,7 +819,7 @@ async fn delete_snapshot_removes_it_and_subsequent_restore_404s() {
 async fn delete_unknown_snapshot_returns_structured_404() {
     let (status, body) = send(app(), Method::DELETE, "/v1/snapshots/99999", None).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
-    assert_eq!(body["error"]["code"], "unknown_snapshot");
+    assert_eq!(body["error"]["code"], "not_found");
 }
 
 #[tokio::test]
@@ -933,7 +1002,7 @@ async fn exec_unknown_vm_is_not_found() {
     )
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
-    assert_eq!(body["error"]["code"], "unknown_vm");
+    assert_eq!(body["error"]["code"], "not_found");
 }
 
 #[tokio::test]
@@ -1988,7 +2057,7 @@ async fn exec_stream_on_unknown_vm_returns_not_found_before_streaming() {
     )
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND, "got body {body:?}");
-    assert_eq!(body["error"]["code"], "unknown_vm");
+    assert_eq!(body["error"]["code"], "not_found");
 }
 
 // ---- warm pool ----------------------------------------------------------
@@ -2124,7 +2193,10 @@ async fn warm_pool_drains_on_snapshot_delete() {
 // Two orgs share one control plane. Each org has its own token. We
 // verify: each org sees only its own VMs and snapshots, and any
 // cross-org operation (start/stop/destroy/fork/exec/file ops on a
-// foreign id) returns 403 `cross_org` rather than leaking existence.
+// foreign id) returns 404 `not_found` rather than leaking existence.
+// G12: cross-org access renders as 404 on the wire so the body
+// doesn't prove the id exists; the detailed `cross_org` reason stays
+// in server logs via `error.rs`'s `detail_*` fields.
 
 fn app_with_two_orgs() -> Router {
     let tokens = ApiTokens::with_orgs([
@@ -2169,8 +2241,8 @@ async fn multi_tenant_create_vm_records_owning_org() {
         Some("globex-token"),
     )
     .await;
-    assert_eq!(s, StatusCode::FORBIDDEN);
-    assert_eq!(b["error"]["code"], "cross_org");
+    assert_eq!(s, StatusCode::NOT_FOUND);
+    assert_eq!(b["error"]["code"], "not_found");
 }
 
 #[tokio::test]
@@ -2234,8 +2306,8 @@ async fn multi_tenant_cross_org_destroy_is_forbidden() {
         Some("globex-token"),
     )
     .await;
-    assert_eq!(status, StatusCode::FORBIDDEN);
-    assert_eq!(body["error"]["code"], "cross_org");
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(body["error"]["code"], "not_found");
 }
 
 #[tokio::test]
@@ -2289,8 +2361,8 @@ async fn multi_tenant_snapshot_inherits_creator_org() {
         Some("globex-token"),
     )
     .await;
-    assert_eq!(s, StatusCode::FORBIDDEN);
-    assert_eq!(b["error"]["code"], "cross_org");
+    assert_eq!(s, StatusCode::NOT_FOUND);
+    assert_eq!(b["error"]["code"], "not_found");
 }
 
 #[tokio::test]
@@ -2382,7 +2454,7 @@ async fn multi_tenant_revoke_cross_org_key_is_404() {
     )
     .await;
     assert_eq!(s, StatusCode::NOT_FOUND, "got body {body:?}");
-    assert_eq!(body["error"]["code"], "unknown_key");
+    assert_eq!(body["error"]["code"], "not_found");
 
     // Acme's token still works after the attempted revoke.
     let (s_list, body_list) =
@@ -2424,8 +2496,8 @@ async fn multi_tenant_cross_org_exec_is_forbidden() {
         Some("globex-token"),
     )
     .await;
-    assert_eq!(s, StatusCode::FORBIDDEN, "got body {body:?}");
-    assert_eq!(body["error"]["code"], "cross_org");
+    assert_eq!(s, StatusCode::NOT_FOUND, "got body {body:?}");
+    assert_eq!(body["error"]["code"], "not_found");
 }
 
 #[tokio::test]
@@ -2460,8 +2532,8 @@ async fn multi_tenant_cross_org_write_file_is_forbidden() {
         Some("globex-token"),
     )
     .await;
-    assert_eq!(s, StatusCode::FORBIDDEN, "got body {body:?}");
-    assert_eq!(body["error"]["code"], "cross_org");
+    assert_eq!(s, StatusCode::NOT_FOUND, "got body {body:?}");
+    assert_eq!(body["error"]["code"], "not_found");
 }
 
 #[tokio::test]
@@ -2507,7 +2579,7 @@ async fn multi_tenant_forked_vm_belongs_to_forker_org() {
     .await;
     let forked_vm_id = fork["vm"]["id"].as_u64().unwrap();
 
-    // globex can't touch it.
+    // globex can't touch it — G12 renders as 404 not 403.
     let (s, _) = send_with(
         app,
         Method::GET,
@@ -2516,7 +2588,7 @@ async fn multi_tenant_forked_vm_belongs_to_forker_org() {
         Some("globex-token"),
     )
     .await;
-    assert_eq!(s, StatusCode::FORBIDDEN);
+    assert_eq!(s, StatusCode::NOT_FOUND);
 }
 
 // ===================== POST /v1/sandbox/invoke ========================
@@ -2731,7 +2803,7 @@ async fn sandbox_invoke_unknown_snapshot_is_404() {
     .await;
 
     assert_eq!(status, StatusCode::NOT_FOUND, "got body {body:?}");
-    assert_eq!(body["error"]["code"], "unknown_snapshot");
+    assert_eq!(body["error"]["code"], "not_found");
 }
 
 #[tokio::test]
@@ -2919,7 +2991,9 @@ async fn import_refuses_cross_org_durable_snapshot() {
     )
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND, "got body {body:?}");
-    assert_eq!(body["error"]["code"], "snapshot_not_in_store");
+    // G12: cross-tenant lookups render as the generic 404 so the
+    // existence of acme's snapshot is not leaked on the wire.
+    assert_eq!(body["error"]["code"], "not_found");
 
     // Acme can still import its own snapshot — the gate is about
     // ownership, not about blocking the legitimate path.
@@ -2958,7 +3032,7 @@ async fn import_missing_snapshot_returns_404() {
     )
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND, "got body {body:?}");
-    assert_eq!(body["error"]["code"], "snapshot_not_in_store");
+    assert_eq!(body["error"]["code"], "not_found");
 
     let _ = std::fs::remove_dir_all(&root);
 }
@@ -3250,7 +3324,7 @@ async fn keys_delete_other_orgs_id_returns_404() {
     )
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
-    assert_eq!(body["error"]["code"], "unknown_key");
+    assert_eq!(body["error"]["code"], "not_found");
 
     // acme's token still works.
     let (status, _) = send_with(app, Method::GET, "/v1/vms", None, Some(&acme_token)).await;
@@ -3270,7 +3344,7 @@ async fn keys_delete_unknown_id_returns_404() {
     )
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
-    assert_eq!(body["error"]["code"], "unknown_key");
+    assert_eq!(body["error"]["code"], "not_found");
 }
 
 #[tokio::test]
@@ -3338,8 +3412,8 @@ async fn sandbox_invoke_rejects_cross_org_snapshot() {
         Some("globex-tok"),
     )
     .await;
-    assert_eq!(status, StatusCode::FORBIDDEN);
-    assert_eq!(body["error"]["code"], "cross_org");
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(body["error"]["code"], "not_found");
 }
 
 #[tokio::test]
@@ -3375,8 +3449,8 @@ async fn exec_stream_rejects_cross_org_vm() {
         Some("globex-tok"),
     )
     .await;
-    assert_eq!(status, StatusCode::FORBIDDEN);
-    assert_eq!(body["error"]["code"], "cross_org");
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(body["error"]["code"], "not_found");
 }
 
 // -------- CORS -----------------------------------------------------
