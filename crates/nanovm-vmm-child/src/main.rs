@@ -38,6 +38,16 @@ struct Args {
     /// it cares about the leftover.
     #[arg(long)]
     socket: PathBuf,
+
+    /// Only accept the socket's peer when its effective UID matches
+    /// this value. Omit to disable the check (today's default, kept
+    /// so existing operators don't break on upgrade). Closes G11
+    /// from `docs/threat-model.md`: the Unix socket lives in a
+    /// shared directory and filesystem permissions alone are weak
+    /// defence in depth. Filled in by the fleet with the orchestrator's
+    /// own effective UID.
+    #[arg(long)]
+    expected_peer_uid: Option<u32>,
 }
 
 #[tokio::main(flavor = "current_thread")]
@@ -87,6 +97,57 @@ async fn main() -> anyhow::Result<()> {
             return Ok(());
         }
     };
+
+    // G11: verify the peer's effective UID over SO_PEERCRED before we
+    // process any frames. The socket lives in a shared directory, so
+    // mode bits alone don't prove the caller is the orchestrator.
+    // `tokio::net::UnixStream::peer_cred` wraps `getsockopt(SO_PEERCRED)`
+    // on Linux.
+    //
+    // IMPORTANT: the check compares the connector's EUID (what
+    // SO_PEERCRED latches at connect(2) time) against the EUID the
+    // *fleet* told us to expect via `--expected-peer-uid`. This worker
+    // may be running under a *different* EUID than the fleet (jailer's
+    // `--run-as-uid` from PR 350, G2), and that is fine: the identity
+    // we want to prove is the identity of whoever is talking to us, not
+    // our own. We never compare against `getuid()` of this process.
+    match stream.peer_cred() {
+        Ok(cred) => {
+            let peer_uid = cred.uid();
+            if let Some(expected) = args.expected_peer_uid {
+                if peer_uid != expected {
+                    tracing::error!(
+                        peer_uid,
+                        expected,
+                        peer_pid = ?cred.pid(),
+                        "peer UID does not match --expected-peer-uid; rejecting connection"
+                    );
+                    anyhow::bail!("peer UID {peer_uid} does not match expected {expected}");
+                }
+                tracing::info!(
+                    peer_uid,
+                    peer_pid = ?cred.pid(),
+                    "peer UID matches expected; accepting connection"
+                );
+            } else {
+                tracing::info!(
+                    peer_uid,
+                    peer_pid = ?cred.pid(),
+                    "accepted connection (peer UID check disabled; pass --expected-peer-uid to enforce)"
+                );
+            }
+        }
+        Err(e) => {
+            // Reading SO_PEERCRED is a Linux-first primitive; if the
+            // kernel refuses we can't verify the peer, so we fail
+            // closed only when enforcement was requested.
+            if args.expected_peer_uid.is_some() {
+                tracing::error!(error = %e, "peer_cred() failed; cannot verify peer");
+                anyhow::bail!("peer_cred() failed: {e}");
+            }
+            tracing::warn!(error = %e, "peer_cred() failed; continuing (enforcement disabled)");
+        }
+    }
 
     let (reader, writer) = stream.into_split();
 

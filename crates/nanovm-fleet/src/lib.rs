@@ -451,6 +451,32 @@ impl ProcessFleet {
         if let Some(parent) = &self.config.cgroup_parent {
             cmd.arg("--cgroup-parent").arg(parent);
         }
+        // G11: tell the worker to enforce SO_PEERCRED against our own
+        // effective UID. The orchestrator is the only process that
+        // should connect to a vmm-ipc socket; a sibling user on the
+        // host must not. We parse `/proc/self/status` `Uid:` directly
+        // so the value survives a non-dumpable exec.
+        match own_effective_uid() {
+            Some(uid) => {
+                cmd.arg("--expected-peer-uid").arg(uid.to_string());
+            }
+            None => {
+                // Fail closed: skipping enforcement here would silently
+                // regress G11, which is exactly the thing this PR exists
+                // to close. On a dev host without `/proc` the operator
+                // should set NANOVM_DISABLE_PEER_UID=1 to opt out.
+                if std::env::var("NANOVM_DISABLE_PEER_UID").is_err() {
+                    return Err(VmError::Backend(
+                        "could not determine own effective UID for vmm-child peer-UID \
+                         enforcement (G11); set NANOVM_DISABLE_PEER_UID=1 to opt out"
+                            .to_owned(),
+                    ));
+                }
+                tracing::warn!(
+                    "NANOVM_DISABLE_PEER_UID set; vmm-child peer-UID enforcement skipped (G11)"
+                );
+            }
+        }
         // CI occasionally races an in-flight relink of the jailer/worker
         // binary and returns ETXTBSY from execve(). Treat that as transient.
         let mut child = None;
@@ -665,6 +691,35 @@ impl ProcessFleet {
 }
 
 static NEXT_SNAPSHOT_NAMESPACE: AtomicU64 = AtomicU64::new(1);
+
+/// Read our own effective UID without a libc/nix dependency. On Linux,
+/// parse the `Uid:` line of `/proc/self/status` — its second field is
+/// the EUID the kernel will report over `SO_PEERCRED` on the vmm-child
+/// side, and unlike `/proc/self/stat`'s owner-uid, it stays correct
+/// after `prctl(PR_SET_DUMPABLE, 0)` or a non-dumpable setuid exec.
+/// Returns `None` on non-Linux hosts, if `/proc` is not mounted, or if
+/// the file cannot be parsed (fleet unit tests on macOS, hypothetical
+/// chroot without `/proc`).
+#[cfg(unix)]
+fn own_effective_uid() -> Option<u32> {
+    let text = std::fs::read_to_string("/proc/self/status").ok()?;
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("Uid:") {
+            // `Uid:\t<ruid>\t<euid>\t<suid>\t<fsuid>` — the second
+            // whitespace-separated field is the effective UID.
+            let mut fields = rest.split_ascii_whitespace();
+            let _ruid = fields.next()?;
+            let euid = fields.next()?;
+            return euid.parse().ok();
+        }
+    }
+    None
+}
+
+#[cfg(not(unix))]
+fn own_effective_uid() -> Option<u32> {
+    None
+}
 
 fn create_snapshot_namespace(root: &Path) -> std::io::Result<PathBuf> {
     std::fs::create_dir_all(root)?;

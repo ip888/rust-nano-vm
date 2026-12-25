@@ -132,6 +132,11 @@ pub struct JailerConfig {
     /// before `setuid`, regardless of the order these fields are
     /// populated.
     pub run_as_gid: Option<u32>,
+    /// If `Some`, forwarded to `nanovm-vmm-child` as `--expected-peer-uid`.
+    /// The worker then enforces SO_PEERCRED against this value before
+    /// processing any frames. `None` disables peer-UID enforcement in
+    /// the worker. Closes G11 from `docs/threat-model.md`.
+    pub expected_peer_uid: Option<u32>,
 }
 
 /// Errors the jailer can produce. Distinct from
@@ -444,6 +449,9 @@ fn exec_into_worker(cfg: &JailerConfig) -> Result<Infallible, JailerError> {
     use std::process::Command;
     let mut cmd = Command::new(&cfg.vmm_child_binary);
     cmd.arg("--socket").arg(&cfg.socket);
+    if let Some(uid) = cfg.expected_peer_uid {
+        cmd.arg("--expected-peer-uid").arg(uid.to_string());
+    }
     // `CommandExt::gid` / `uid` are safe Rust and translate to
     // `setgid` / `setuid` just before `execve`. The order in which
     // we call the two builders doesn't matter — Rust's stdlib
@@ -510,6 +518,7 @@ mod tests {
             chroot_dir: None,
             run_as_uid: None,
             run_as_gid: None,
+            expected_peer_uid: None,
         }
     }
 

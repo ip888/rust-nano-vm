@@ -639,8 +639,14 @@ block; "Low" is hygiene.
 
 ### Low
 
-- **G11 — `vmm-ipc` UDS has no peer-UID check.** Trust comes from
-  filesystem permissions. Adding `SO_PEERCRED` verification is cheap.
+- **G11 — `vmm-ipc` UDS has no peer-UID check.**
+  _Status: **RESOLVED** by [PR #365](https://github.com/ip888/rust-nano-vm/pull/365)._
+  `nanovm-vmm-child` now takes `--expected-peer-uid` and calls
+  `tokio::net::UnixStream::peer_cred()` (`SO_PEERCRED`) on the
+  accepted connection before processing any frames; a mismatch
+  rejects the peer and exits the worker non-zero. The fleet passes
+  its own effective UID through the jailer so a sibling local user
+  cannot drive a worker even if they can reach the socket file.
 - **G12 — Control-plane error bodies leak the resource kind on
   cross-org access.** The handler returns 404 with the standard JSON
   body `{"error":"vm not found"}` / `{"error":"snapshot not found"}`,

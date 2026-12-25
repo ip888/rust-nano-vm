@@ -87,6 +87,14 @@ struct Args {
     /// pass the kvm group here so the worker can still open it.
     #[arg(long)]
     run_as_gid: Option<u32>,
+
+    /// Forwarded verbatim to the worker as `--expected-peer-uid`. The
+    /// worker then enforces SO_PEERCRED against this value before it
+    /// processes any frames. Omit to let the worker run without
+    /// peer-UID enforcement (today's default). Closes G11 from
+    /// `docs/threat-model.md`.
+    #[arg(long)]
+    expected_peer_uid: Option<u32>,
 }
 
 fn main() -> anyhow::Result<()> {
@@ -125,6 +133,7 @@ fn main() -> anyhow::Result<()> {
         chroot_dir: args.chroot_dir,
         run_as_uid: args.run_as_uid,
         run_as_gid: args.run_as_gid,
+        expected_peer_uid: args.expected_peer_uid,
     };
     // apply_isolation_and_exec returns Infallible on success
     // (process replaced). Anything reaching us here is an error.
