@@ -64,6 +64,20 @@ with NanoVM(base_url=URL, api_token=TOKEN) as nv:
             print("exit", frame.exit_code, "in", frame.duration_ms, "ms")
 ```
 
+### Named templates
+
+```python
+from nanovm import NanoVM, CreateVmRequest
+
+with NanoVM(base_url=URL, api_token=TOKEN) as nv:
+    for t in nv.list_templates():
+        print(t.name, t.description, t.visibility)
+    vm = nv.create_vm(CreateVmRequest(template="python-3.12", memory_mib=2048))
+```
+
+Unknown or out-of-tenancy template names return `NotFoundError` (never
+`AuthError`), so callers can't probe other orgs' template inventories.
+
 ### Async
 
 ```python

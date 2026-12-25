@@ -48,6 +48,12 @@ class CreateVmRequest:
 
     Every field is optional so callers can lean on server-side defaults
     (``memory_mib=128``, ``vcpus=1``, ``net_backend=mock``).
+
+    ``template`` names a sandbox template that resolves on the server to
+    concrete kernel/rootfs/cmdline. An explicit ``kernel`` or ``rootfs`` on
+    the request still wins. Unknown or out-of-tenancy template names
+    resolve to 404 (:class:`NotFoundError`), never 403, so callers can't
+    probe other orgs' template inventories.
     """
 
     vcpus: Optional[int] = None
@@ -59,6 +65,7 @@ class CreateVmRequest:
     vsock_cid: Optional[int] = None
     net_backend: Optional[NetBackend] = None
     port_forwards: List[PortForward] = field(default_factory=list)
+    template: Optional[str] = None
 
     def to_json(self) -> dict[str, Any]:
         body: dict[str, Any] = {}
@@ -80,6 +87,8 @@ class CreateVmRequest:
             body["net_backend"] = self.net_backend
         if self.port_forwards:
             body["port_forwards"] = [p.to_json() for p in self.port_forwards]
+        if self.template is not None:
+            body["template"] = self.template
         return body
 
 
@@ -456,3 +465,46 @@ StreamFrame = Union[StdoutFrame, StderrFrame, ExitFrame]
 
 # Re-exported for the ``env`` argument on streaming and plain exec.
 EnvPair = Tuple[str, str]
+
+
+# ----------------------------------------------------------- templates
+
+
+TemplateVisibility = Literal["public", "private"]
+
+
+@dataclass
+class Template:
+    """One entry of the control-plane template registry.
+
+    Returned by ``GET /v1/templates`` and ``GET /v1/templates/{name}``.
+    Only ``name``, ``description``, ``visibility``, ``kernel``, ``rootfs``,
+    and ``cmdline`` are guaranteed by the server; the rest are present
+    only when the template overrides them.
+    """
+
+    name: str
+    description: str
+    visibility: TemplateVisibility
+    kernel: str
+    rootfs: str
+    cmdline: str
+    default_vcpus: Optional[int] = None
+    default_memory_mib: Optional[int] = None
+    base_snapshot_id: Optional[int] = None
+    labels: dict[str, str] = field(default_factory=dict)
+
+    @classmethod
+    def _from_dict(cls, d: Mapping[str, Any]) -> "Template":
+        return cls(
+            name=str(d["name"]),
+            description=str(d.get("description", "")),
+            visibility=d.get("visibility", "public"),  # type: ignore[arg-type]
+            kernel=str(d.get("kernel", "")),
+            rootfs=str(d.get("rootfs", "")),
+            cmdline=str(d.get("cmdline", "")),
+            default_vcpus=_opt(d, "default_vcpus"),
+            default_memory_mib=_opt(d, "default_memory_mib"),
+            base_snapshot_id=_opt(d, "base_snapshot_id"),
+            labels=dict(d.get("labels", {})),
+        )

@@ -20,6 +20,7 @@ import type {
   SnapshotDto,
   SnapshotListPage,
   StreamFrame,
+  Template,
   UsageResponse,
   VmHandle,
   VmListEntry,
@@ -346,6 +347,32 @@ export class NanoVM {
 
   forkSnapshot(id: number, signal?: AbortSignal): Promise<ForkResponse> {
     return this.#request({ method: "POST", path: `v1/snapshots/${id}/fork`, signal });
+  }
+
+  // -------------------------------------------------------- templates
+
+  /**
+   * List the sandbox templates the caller's org can see.
+   *
+   * A template's `visibility` is either `public` (every org) or
+   * `private` (owning org only). Unknown names and out-of-tenancy names
+   * both resolve to `NotFoundError` from {@link getTemplate}.
+   */
+  async listTemplates(signal?: AbortSignal): Promise<Template[]> {
+    const r = await this.#request<{ templates?: Template[] }>({
+      method: "GET",
+      path: "v1/templates",
+      signal,
+    });
+    return r.templates ?? [];
+  }
+
+  getTemplate(name: string, signal?: AbortSignal): Promise<Template> {
+    return this.#request({
+      method: "GET",
+      path: `v1/templates/${encodeURIComponent(name)}`,
+      signal,
+    });
   }
 
   // -------------------------------------------------------- sandbox/invoke

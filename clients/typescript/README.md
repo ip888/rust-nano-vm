@@ -63,6 +63,18 @@ for await (const frame of nv.execStream(42, { program: "bash", args: ["-c", "for
 }
 ```
 
+### Named templates
+
+```ts
+const templates = await nv.listTemplates();
+for (const t of templates) console.log(t.name, t.description, t.visibility);
+
+const vm = await nv.createVm({ template: "python-3.12", memory_mib: 2048 });
+```
+
+Unknown or out-of-tenancy template names return `NotFoundError` (never
+`AuthError`), so callers can't probe other orgs' template inventories.
+
 ### Cancellation
 
 Every method takes an optional `AbortSignal` as its last argument. Pair it

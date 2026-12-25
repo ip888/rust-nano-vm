@@ -1,0 +1,70 @@
+name: SDK (TypeScript) release
+
+# Publishes `clients/typescript/` to npm via Trusted Publishing
+# (https://docs.npmjs.com/trusted-publishers), the OIDC-based successor
+# to long-lived automation tokens. No npm token is stored in this repo.
+# Before this workflow can publish:
+#   1. The npm package must exist OR the npm owner must create a
+#      Pending Trusted Publisher at
+#      https://www.npmjs.com/settings/<account>/packages with Owner:
+#      ip888, Repository: rust-nano-vm, Workflow:
+#      sdk-typescript-release.yml, Environment: npm.
+#   2. A GitHub environment named `npm` must exist on this repo. Wire
+#      approval reviewers here if an owner should sign off per release.
+#
+# Triggers:
+#   - `workflow_dispatch` (owner opts in to a release)
+#   - A git tag matching `sdk-typescript-v*` on `main`.
+
+on:
+  push:
+    tags:
+      - "sdk-typescript-v*"
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  publish:
+    name: Publish to npm
+    runs-on: ubuntu-24.04
+    environment:
+      name: npm
+      url: https://www.npmjs.com/package/${{ vars.NPM_PACKAGE_NAME }}
+    permissions:
+      # Required for npm OIDC + the `--provenance` flag.
+      id-token: write
+    defaults:
+      run:
+        working-directory: clients/typescript
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "20"
+          cache: npm
+          cache-dependency-path: clients/typescript/package-lock.json
+          registry-url: "https://registry.npmjs.org"
+      - name: Verify tag matches package.json version
+        if: startsWith(github.ref, 'refs/tags/sdk-typescript-v')
+        run: |
+          set -euo pipefail
+          tag="${GITHUB_REF##*/sdk-typescript-v}"
+          ver=$(node -p "require('./package.json').version")
+          if [ "$tag" != "$ver" ]; then
+            echo "::error::tag sdk-typescript-v$tag does not match package version $ver"
+            exit 1
+          fi
+      - name: Install
+        run: npm ci
+      - name: Lint + typecheck + test + build
+        run: |
+          npm run lint
+          npm run typecheck
+          npm test
+          npm run build
+      # Publish with provenance — npm records the GitHub build that
+      # produced the tarball alongside the package, which is what makes
+      # trusted publishing meaningful for consumers.
+      - name: Publish
+        run: npm publish --provenance --access public
