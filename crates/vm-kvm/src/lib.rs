@@ -3635,8 +3635,7 @@ mod tests {
         cfg2.sandbox_id = before.clone();
         rewrite_config_for_fork_restore(&mut cfg2);
         assert_ne!(
-            after,
-            cfg2.sandbox_id,
+            after, cfg2.sandbox_id,
             "two forks of one snapshot must have distinct sandbox_ids"
         );
     }
