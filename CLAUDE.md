@@ -1,20 +1,48 @@
 # CLAUDE.md — working rules for `rust-nano-vm`
 
-## Product direction (as of 2026-09-21)
+## Product direction (as of 2026-12-25)
 
-The project's product line is **sub-second cold-start and fork for
-enterprise Java workloads** — primarily Spring Boot, secondarily Quarkus
-and Micronaut. The core primitives (KVM snapshot/restore, MAP_PRIVATE
-fork-many, jailer, control-plane) are DB-agnostic and JDK-vendor-agnostic
-by design: we do not build or ship per-database snapshots (Postgres,
-Oracle, MySQL, …) and do not integrate with any specific DB licensing or
-masking stack. Customers bring their own images and their own database
-wherever it lives.
+The project's product line is a **hybrid cloud sandbox engine** with two
+first-class applications on one KVM-snapshot/fork-many core:
 
-The earlier AI-agent code-execution positioning (Python/TS SDKs, MCP
-bridge, marketplace of curated snapshots, live Fly.io demo, Stripe
-consumer billing) was cut in the Java-enterprise pivot cleanup. Its full
-state is preserved on the `pre-java-pivot` branch for reference.
+1. **AI-agent / code-execution sandbox API (primary, first segment).**
+   Managed per-sandbox microVM with sub-second cold-start and fork,
+   Python + TypeScript SDKs, snapshot/template registry, per-sandbox
+   egress policy, per-fork billing, audit log, SLA. This is the first
+   paid cloud service to launch, driven by the 2026-12-25 segment
+   decision (see `docs/STAGES.md`).
+2. **Java workloads (secondary, same engine).** Sub-second cold-start
+   and fork for Spring Boot, Quarkus, Micronaut, served from the same
+   control plane. On-prem / private cloud / OpenShift remain
+   first-class targets where AWS Lambda Managed Instances is not an
+   option.
+
+The core primitives (KVM snapshot/restore, MAP_PRIVATE fork-many,
+jailer, control-plane) are DB-agnostic and JDK-vendor-agnostic by
+design: we do not build or ship per-database snapshots (Postgres,
+Oracle, MySQL, …) and do not integrate with any specific DB licensing
+or masking stack. Customers bring their own images and their own
+database wherever it lives.
+
+### Context for the 2026-12-25 hybrid direction
+
+- The 2026-09-21 Java-only pivot was reopened by the customer-needs
+  research at `/mnt/project-files/research/customer-needs-2026-12.md`.
+  Platform signals (Modal Sandboxes ~$300M run rate, E2B ~$120M, Daytona
+  $1B valuation) show paying demand in the AI-agent sandbox segment;
+  managed Java cold-start outside AWS has a much narrower market.
+- Fork-many is no longer technically unique: `zeroboot` (Apache-2.0,
+  ~0.8 ms CoW KVM fork) and `forkd / Sandstorm` (Apache-2.0, 126 ms
+  clone) exist in open source. Our differentiator is production
+  hardening around the fork: jailer with seccomp + landlock, signed
+  snapshots with SBOM (Stage 9 option B, picked 2026-12-23), egress
+  policy, audit log, SLO (Stage 9 option A), threat model (merged),
+  plus enterprise contract.
+- Previously-cut AI-agent code paths (Python/TS SDKs, MCP bridge,
+  marketplace, Stripe billing) will be **re-introduced deliberately**
+  as part of the sandbox-API relaunch, not resurrected wholesale from
+  `pre-java-pivot`. Each piece ships through a normal Stage PR with
+  current security posture applied.
 
 ## Public URLs
 
@@ -80,7 +108,9 @@ the user explicitly asks to check.
 - Target platforms (v1): Linux + KVM on x86_64 (Intel VT-x, AMD-V).
   OpenShift and vanilla Kubernetes are first-class deployment targets.
   ARM64 (aarch64) is a v2 goal; the KVM backend is x86-specific today.
-- Do NOT reintroduce AI-agent-specific code paths (marketplace, MCP
-  bridge, per-user Stripe signup, browser playground). Recover from
-  `pre-java-pivot` only if a specific piece needs to be reused
-  intentionally.
+- AI-agent code paths (Python/TS SDKs, snapshot/template registry,
+  per-sandbox egress policy, per-fork billing, audit log, web
+  console) are in scope again under the 2026-12-25 hybrid direction.
+  Reintroduce them through fresh Stage PRs with current security
+  posture applied, not by cherry-picking `pre-java-pivot` wholesale;
+  the old branch is reference material, not a shipping path.

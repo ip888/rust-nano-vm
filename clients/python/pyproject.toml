@@ -1,0 +1,58 @@
+[build-system]
+requires = ["hatchling>=1.27"]
+build-backend = "hatchling.build"
+
+[project]
+name = "nanovm"
+version = "0.0.1"
+description = "Python SDK for the NanoVM control-plane REST API (sub-second microVM fork sandboxes for AI agents)"
+readme = "README.md"
+requires-python = ">=3.9"
+license = "Apache-2.0 OR MIT"
+license-files = ["LICENSE-APACHE", "LICENSE-MIT"]
+authors = [{ name = "NanoVM" }]
+keywords = ["sandbox", "microvm", "kvm", "agent", "llm", "nanovm"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: Apache Software License",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Topic :: Software Development :: Libraries :: Python Modules",
+]
+dependencies = [
+    "httpx>=0.27,<0.29",
+]
+
+[project.urls]
+Homepage = "https://nanovm.app"
+Source = "https://github.com/ip888/Rust-nano-vm"
+Issues = "https://github.com/ip888/Rust-nano-vm/issues"
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8",
+    "pytest-asyncio>=0.23",
+    "respx>=0.21",
+    "ruff>=0.5",
+    "mypy>=1.10",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/nanovm"]
+
+[tool.hatch.build.targets.sdist]
+include = ["src/nanovm", "README.md", "LICENSE-APACHE", "LICENSE-MIT"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py39"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+testpaths = ["tests"]

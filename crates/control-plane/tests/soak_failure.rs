@@ -368,6 +368,10 @@ impl SnapshotStore for InterruptedStore {
     fn display(&self) -> String {
         "test://interrupted".into()
     }
+
+    fn size_bytes(&self, snap_id: u64) -> Result<u64, StoreError> {
+        Err(StoreError::NotFound(snap_id))
+    }
 }
 
 #[tokio::test]

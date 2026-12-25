@@ -463,21 +463,47 @@ pub const TABLE_PREFIX: &str = "nanovm_";
 /// sandbox and let them attach to each other's TAP fds. Keep it
 /// internal.
 ///
-/// Format: 11 lowercase hex chars (4 from a wall-clock nanosecond
-/// sample + 7 from a process-local atomic counter). The
-/// nanosecond prefix cushions against counter resets across
-/// restarts; the orphan-cleanup + live-set check on startup
-/// handles actual collisions in the kernel namespace.
+/// Format: 11 lowercase hex chars (44 bits of entropy).
+///
+/// Primary source: `/dev/urandom` — 44 bits give a birthday
+/// collision probability of ~1 in 2^22 at 1 million ids, which is
+/// safe for the largest fleet we plan to run and survives a
+/// control-plane restart (previous counter + 16-bit-nanos scheme
+/// was weak across restarts: after a restart the counter is 0
+/// again and `nanos % 65536` cycles every 65 microseconds, so a
+/// birthday collision with an orphan from the pre-restart process
+/// was likely within a few hundred new VMs).
+///
+/// Fallback: if `/dev/urandom` cannot be read (should not happen
+/// on Linux hosts we target), combine a wall-clock nanosecond
+/// sample with a process-local atomic counter. The orphan-cleanup
+/// + live-set check on startup is the second line of defence
+/// against any collision that still slips through.
 pub fn new_sandbox_id() -> String {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    use std::time::{SystemTime, UNIX_EPOCH};
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
-    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos() as u64)
-        .unwrap_or(0);
-    format!("{:04x}{:07x}", (nanos & 0xFFFF) as u16, n & 0xFFF_FFFF)
+    use std::io::Read;
+    let mut buf = [0u8; 6];
+    let from_urandom = std::fs::File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(&mut buf).map(|_| ()))
+        .is_ok();
+    let bits: u64 = if from_urandom {
+        // Take all 48 bits read, mask to 44 (11 hex chars).
+        let mut v: u64 = 0;
+        for b in &buf {
+            v = (v << 8) | u64::from(*b);
+        }
+        v & 0x0FFF_FFFF_FFFF
+    } else {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::time::{SystemTime, UNIX_EPOCH};
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0);
+        ((nanos & 0xFFFF) << 28) | (n & 0x0FFF_FFFF)
+    };
+    format!("{bits:011x}")
 }
 
 /// Variant of [`reap_orphans_from_lists`] that **skips** any name
@@ -849,6 +875,19 @@ mod tests {
             table.is_some(),
             "generated id must satisfy table-name regex"
         );
+    }
+
+    #[test]
+    fn new_sandbox_id_many_ids_have_no_near_term_collisions() {
+        // Birthday-style probe: 2000 consecutive ids. With 44 bits
+        // the expected collision count is ~4.5e-8, so any collision
+        // here points at a bug in the generator (e.g. counter-only
+        // fallback after an urandom regression).
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..2000 {
+            let id = new_sandbox_id();
+            assert!(seen.insert(id.clone()), "duplicate id `{id}` within 2000");
+        }
     }
 
     #[test]
