@@ -53,18 +53,14 @@ echo "   image.tar sha256: $(cat "${CACHE}/image.sha256")"
 if [[ "${SKIP_EXT4:-0}" == "1" ]]; then
     echo "==> SKIP_EXT4=1 — not packing rootfs.ext4"; exit 0
 fi
-if [[ "$(id -u)" -ne 0 ]]; then
-    echo "==> not root — skipping ext4 pack (set SKIP_EXT4=1 to silence)"; exit 0
-fi
 
-echo "==> pack rootfs.ext4 (${ROOTFS_MB} MiB)"
+echo "==> pack rootfs.ext4 (${ROOTFS_MB} MiB) via mkfs.ext4 -d"
 img="${CACHE}/rootfs.ext4"
+stage=$(mktemp -d)
+sudo tar -C "${stage}" -xf "${CACHE}/image.tar"
 truncate -s "${ROOTFS_MB}M" "${img}"
-mkfs.ext4 -F -q "${img}"
-mnt=$(mktemp -d)
-mount -o loop "${img}" "${mnt}"
-tar -C "${mnt}" -xf "${CACHE}/image.tar"
-umount "${mnt}"
-rmdir "${mnt}"
+sudo mkfs.ext4 -F -q -d "${stage}" "${img}"
+sudo rm -rf "${stage}"
+sudo chown "$(id -u):$(id -g)" "${img}"
 sha256sum "${img}" | awk '{print $1}' > "${CACHE}/rootfs.sha256"
 echo "   rootfs.ext4 sha256: $(cat "${CACHE}/rootfs.sha256")"

@@ -56,19 +56,20 @@ if [[ "${SKIP_EXT4:-0}" == "1" ]]; then
     exit 0
 fi
 
-if [[ "$(id -u)" -ne 0 ]]; then
-    echo "==> not root — skipping ext4 pack (set SKIP_EXT4=1 to silence)"
-    exit 0
-fi
-
-echo "==> pack rootfs.ext4 (${ROOTFS_MB} MiB)"
+# `mkfs.ext4 -d` populates the image from a directory without a
+# loopback mount, which lets CI runners (where mount(2) is refused)
+# produce the finished rootfs.ext4 the laptop and the production
+# server can just download. The staging directory holds the exported
+# docker rootfs; root (via sudo on GH runners) is needed so file
+# ownership inside the image matches the container's — the guest init
+# must find root-owned /sbin/init and /usr/sbin/nanovm-agent.
+echo "==> pack rootfs.ext4 (${ROOTFS_MB} MiB) via mkfs.ext4 -d"
 img="${CACHE}/rootfs.ext4"
+stage=$(mktemp -d)
+sudo tar -C "${stage}" -xf "${CACHE}/image.tar"
 truncate -s "${ROOTFS_MB}M" "${img}"
-mkfs.ext4 -F -q "${img}"
-mnt=$(mktemp -d)
-mount -o loop "${img}" "${mnt}"
-tar -C "${mnt}" -xf "${CACHE}/image.tar"
-umount "${mnt}"
-rmdir "${mnt}"
+sudo mkfs.ext4 -F -q -d "${stage}" "${img}"
+sudo rm -rf "${stage}"
+sudo chown "$(id -u):$(id -g)" "${img}"
 sha256sum "${img}" | awk '{print $1}' > "${CACHE}/rootfs.sha256"
 echo "   rootfs.ext4 sha256: $(cat "${CACHE}/rootfs.sha256")"
