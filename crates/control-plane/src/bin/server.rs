@@ -367,13 +367,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // additionally requires every entry to carry kernel+rootfs SHA-256
     // hashes and verifies them on load. Unset → no templates, and
     // `CreateVmRequest.template` resolves to 404 for every name.
-    let templates_registry = match std::env::var("NANOVM_TEMPLATES_PATH").ok().filter(|s| !s.is_empty()) {
+    let templates_registry = match std::env::var("NANOVM_TEMPLATES_PATH")
+        .ok()
+        .filter(|s| !s.is_empty())
+    {
         Some(path) => {
             let opts = templates::LoadOptions {
                 hash_policy: Some(templates::HashPolicy::Strict),
                 require_hashes: std::env::var("NANOVM_TEMPLATE_IMAGE_VERIFY")
                     .ok()
-                    .as_deref() == Some("1"),
+                    .as_deref()
+                    == Some("1"),
             };
             match templates::TemplateRegistry::load_from_file(&path, opts) {
                 Ok(r) => {

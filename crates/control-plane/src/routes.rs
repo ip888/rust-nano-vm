@@ -203,10 +203,7 @@ impl AppState {
     /// Install the sandbox template registry. Reached from
     /// `create_vm` when a request sets `template`, and from
     /// `GET /v1/templates`. Default is `None` (no templates).
-    pub fn with_templates(
-        mut self,
-        registry: Option<Arc<templates::TemplateRegistry>>,
-    ) -> Self {
+    pub fn with_templates(mut self, registry: Option<Arc<templates::TemplateRegistry>>) -> Self {
         self.templates = registry;
         self
     }
@@ -875,7 +872,11 @@ async fn list_templates(
     Extension(org): Extension<OrgId>,
 ) -> Json<serde_json::Value> {
     let templates: Vec<TemplateView> = match state.templates.as_ref() {
-        Some(r) => r.list_for(Some(org.as_str())).into_iter().map(Into::into).collect(),
+        Some(r) => r
+            .list_for(Some(org.as_str()))
+            .into_iter()
+            .map(Into::into)
+            .collect(),
         None => Vec::new(),
     };
     Json(serde_json::json!({ "templates": templates }))

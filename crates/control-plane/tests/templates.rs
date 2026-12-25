@@ -49,9 +49,8 @@ fn org_template(name: &str, owner: &str) -> Template {
 }
 
 fn app_with_registry(reg: Option<Arc<TemplateRegistry>>) -> Router {
-    let tokens = ApiTokens::from_csv(
-        "orgA:tok-a@developer,orgB:tok-b@developer,orgA:admin-a@admin",
-    );
+    let tokens =
+        ApiTokens::from_csv("orgA:tok-a@developer,orgB:tok-b@developer,orgA:admin-a@admin");
     let hv: Arc<dyn vm_core::Hypervisor> = Arc::new(MockHypervisor::new());
     router()
         .layer(Extension(Arc::new(tokens)))
@@ -127,26 +126,21 @@ async fn list_empty_when_no_registry() {
 
 #[tokio::test]
 async fn get_other_orgs_template_returns_404_not_403() {
-    let reg = Arc::new(
-        TemplateRegistry::from_templates(vec![org_template("secret-a", "orgA")]).unwrap(),
-    );
+    let reg =
+        Arc::new(TemplateRegistry::from_templates(vec![org_template("secret-a", "orgA")]).unwrap());
     let app = app_with_registry(Some(reg));
 
     // orgB probes orgA's template — must be 404, never 403, so it
     // cannot tell "exists but forbidden" from "does not exist".
     let (status, body) = send(app, Method::GET, "/v1/templates/secret-a", None, "tok-b").await;
     assert_eq!(status, StatusCode::NOT_FOUND);
-    assert_eq!(
-        body["error"]["code"].as_str(),
-        Some("template_not_found")
-    );
+    assert_eq!(body["error"]["code"].as_str(), Some("template_not_found"));
 }
 
 #[tokio::test]
 async fn get_own_org_template_returns_200() {
-    let reg = Arc::new(
-        TemplateRegistry::from_templates(vec![org_template("secret-a", "orgA")]).unwrap(),
-    );
+    let reg =
+        Arc::new(TemplateRegistry::from_templates(vec![org_template("secret-a", "orgA")]).unwrap());
     let app = app_with_registry(Some(reg));
 
     let (status, body) = send(app, Method::GET, "/v1/templates/secret-a", None, "tok-a").await;
@@ -159,9 +153,8 @@ async fn get_own_org_template_returns_200() {
 
 #[tokio::test]
 async fn create_vm_with_other_orgs_template_returns_404() {
-    let reg = Arc::new(
-        TemplateRegistry::from_templates(vec![org_template("secret-a", "orgA")]).unwrap(),
-    );
+    let reg =
+        Arc::new(TemplateRegistry::from_templates(vec![org_template("secret-a", "orgA")]).unwrap());
     let app = app_with_registry(Some(reg));
 
     let (status, body) = send(
@@ -173,17 +166,13 @@ async fn create_vm_with_other_orgs_template_returns_404() {
     )
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
-    assert_eq!(
-        body["error"]["code"].as_str(),
-        Some("template_not_found")
-    );
+    assert_eq!(body["error"]["code"].as_str(), Some("template_not_found"));
 }
 
 #[tokio::test]
 async fn create_vm_with_unknown_template_returns_404() {
-    let reg = Arc::new(
-        TemplateRegistry::from_templates(vec![pub_template("alpine-base")]).unwrap(),
-    );
+    let reg =
+        Arc::new(TemplateRegistry::from_templates(vec![pub_template("alpine-base")]).unwrap());
     let app = app_with_registry(Some(reg));
 
     let (status, body) = send(
@@ -195,10 +184,7 @@ async fn create_vm_with_unknown_template_returns_404() {
     )
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
-    assert_eq!(
-        body["error"]["code"].as_str(),
-        Some("template_not_found")
-    );
+    assert_eq!(body["error"]["code"].as_str(), Some("template_not_found"));
 }
 
 #[tokio::test]
@@ -213,17 +199,13 @@ async fn create_vm_with_template_and_no_registry_returns_404() {
     )
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
-    assert_eq!(
-        body["error"]["code"].as_str(),
-        Some("template_not_found")
-    );
+    assert_eq!(body["error"]["code"].as_str(), Some("template_not_found"));
 }
 
 #[tokio::test]
 async fn create_vm_with_public_template_succeeds() {
-    let reg = Arc::new(
-        TemplateRegistry::from_templates(vec![pub_template("alpine-base")]).unwrap(),
-    );
+    let reg =
+        Arc::new(TemplateRegistry::from_templates(vec![pub_template("alpine-base")]).unwrap());
     let app = app_with_registry(Some(reg));
 
     // MockHypervisor accepts any VmConfig; the handler returning
@@ -244,9 +226,8 @@ async fn request_kernel_overrides_template() {
     // The explicit `kernel`/`rootfs` on the request still wins over
     // the template — that's the documented precedence ("explicit
     // override") in the design.
-    let reg = Arc::new(
-        TemplateRegistry::from_templates(vec![pub_template("alpine-base")]).unwrap(),
-    );
+    let reg =
+        Arc::new(TemplateRegistry::from_templates(vec![pub_template("alpine-base")]).unwrap());
     let app = app_with_registry(Some(reg));
 
     let (status, _) = send(
