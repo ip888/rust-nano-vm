@@ -362,12 +362,40 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         ),
     }
 
+    // Sandbox templates (optional). `NANOVM_TEMPLATES_PATH` points at
+    // a JSON registry file. When set, `NANOVM_TEMPLATE_IMAGE_VERIFY=1`
+    // additionally requires every entry to carry kernel+rootfs SHA-256
+    // hashes and verifies them on load. Unset → no templates, and
+    // `CreateVmRequest.template` resolves to 404 for every name.
+    let templates_registry = match std::env::var("NANOVM_TEMPLATES_PATH").ok().filter(|s| !s.is_empty()) {
+        Some(path) => {
+            let opts = templates::LoadOptions {
+                hash_policy: Some(templates::HashPolicy::Strict),
+                require_hashes: std::env::var("NANOVM_TEMPLATE_IMAGE_VERIFY")
+                    .ok()
+                    .as_deref() == Some("1"),
+            };
+            match templates::TemplateRegistry::load_from_file(&path, opts) {
+                Ok(r) => {
+                    info!(path = %path, count = r.len(), "loaded sandbox template registry");
+                    Some(Arc::new(r))
+                }
+                Err(e) => {
+                    tracing::error!(path = %path, error = %e, "failed to load sandbox template registry; refusing to start");
+                    std::process::exit(1);
+                }
+            }
+        }
+        None => None,
+    };
+
     let state = AppState::new(hypervisor)
         .with_warm_pool(warm_pool)
         .with_snapshot_store(snapshot_store)
         .with_backend_label(backend_label)
         .with_ownership_map(Arc::new(ownership))
-        .with_vm_defaults(vm_defaults);
+        .with_vm_defaults(vm_defaults)
+        .with_templates(templates_registry);
     let state = if let Some(store) = recovery {
         state.with_recovery_store(store)
     } else {

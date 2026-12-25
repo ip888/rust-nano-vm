@@ -30,6 +30,7 @@ nanovm-fleet.workspace = true
 # durable S3 snapshot storage. The default build still works without
 # it (filesystem store only).
 snapshot.workspace = true
+templates.workspace = true
 axum.workspace = true
 base64.workspace = true
 tokio = { workspace = true, features = ["sync"] }

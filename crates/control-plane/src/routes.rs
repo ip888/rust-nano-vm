@@ -140,6 +140,11 @@ pub struct AppState {
     /// via [`crate::org_limits::OrgLimits::from_env`]; default is
     /// unlimited so existing deployments keep working byte-for-byte.
     org_limits: crate::org_limits::OrgLimits,
+    /// Named sandbox templates, loaded at startup from
+    /// `NANOVM_TEMPLATES_PATH`. `None` means `/v1/templates` returns an
+    /// empty list and `CreateVmRequest.template` resolves to a 404 for
+    /// every name; the legacy `kernel` / `rootfs` fields still work.
+    templates: Option<Arc<templates::TemplateRegistry>>,
 }
 
 impl std::fmt::Debug for AppState {
@@ -191,7 +196,24 @@ impl AppState {
             billing: None,
             vm_defaults: crate::api::VmConfigDefaults::default(),
             org_limits: crate::org_limits::OrgLimits::from_env(),
+            templates: None,
         }
+    }
+
+    /// Install the sandbox template registry. Reached from
+    /// `create_vm` when a request sets `template`, and from
+    /// `GET /v1/templates`. Default is `None` (no templates).
+    pub fn with_templates(
+        mut self,
+        registry: Option<Arc<templates::TemplateRegistry>>,
+    ) -> Self {
+        self.templates = registry;
+        self
+    }
+
+    /// Borrow the installed template registry, if any.
+    pub fn templates(&self) -> Option<&Arc<templates::TemplateRegistry>> {
+        self.templates.as_ref()
     }
 
     /// Install `NANOVM_DEFAULT_*` server-side fallbacks. The
@@ -525,6 +547,8 @@ pub fn router() -> Router<AppState> {
             "/orgs/me/data",
             axum::routing::delete(crate::org_purge::purge_my_org),
         )
+        .route("/templates", get(list_templates))
+        .route("/templates/:name", get(get_template))
         .route("/health", get(health));
     // Billing portal is inside the tenant-auth layer — the caller is a
     // known tenant asking to manage their own subscription.
@@ -782,6 +806,97 @@ async fn metrics_text(
 // non-numeric path segment, wrong content-type) in the same structured error
 // envelope as hypervisor errors, instead of leaking axum's plain-text defaults.
 
+/// Minimal, serde-safe view of a template surfaced on
+/// `GET /v1/templates` and resolved into the concrete overrides
+/// `create_vm` uses. Kept separate from the on-disk struct so wire
+/// shape and on-disk shape can evolve independently.
+#[derive(Debug, Clone, serde::Serialize)]
+struct TemplateView {
+    name: String,
+    description: String,
+    visibility: templates::TemplateVisibility,
+    kernel: std::path::PathBuf,
+    rootfs: std::path::PathBuf,
+    cmdline: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    default_vcpus: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    default_memory_mib: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    base_snapshot_id: Option<u64>,
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    labels: std::collections::BTreeMap<String, String>,
+}
+
+impl From<&templates::Template> for TemplateView {
+    fn from(t: &templates::Template) -> Self {
+        Self {
+            name: t.name.clone(),
+            description: t.description.clone(),
+            visibility: t.visibility,
+            kernel: t.kernel.clone(),
+            rootfs: t.rootfs.clone(),
+            cmdline: t.cmdline.clone(),
+            default_vcpus: t.default_vcpus,
+            default_memory_mib: t.default_memory_mib,
+            base_snapshot_id: t.base_snapshot_id,
+            labels: t.labels.clone(),
+        }
+    }
+}
+
+/// Resolve `req.template` to a concrete (kernel, rootfs, cmdline)
+/// override, honouring tenancy: an org-scoped template whose owner
+/// does not match the caller's org, and an unknown name, both
+/// surface as 404 — never 403, so callers cannot probe other orgs'
+/// template inventories. Returns `None` when the request did not
+/// name a template.
+fn resolve_template(
+    state: &AppState,
+    req: &crate::api::CreateVmRequest,
+    org: &OrgId,
+) -> Result<Option<templates::Template>, ApiError> {
+    let Some(name) = req.template.as_deref() else {
+        return Ok(None);
+    };
+    let not_found = || ApiError::NotFound {
+        code: "template_not_found",
+        message: format!("template '{name}' not found"),
+    };
+    let registry = state.templates.as_ref().ok_or_else(not_found)?;
+    let template = registry
+        .get_for(name, Some(org.as_str()))
+        .ok_or_else(not_found)?;
+    Ok(Some(template.clone()))
+}
+
+async fn list_templates(
+    State(state): State<AppState>,
+    Extension(org): Extension<OrgId>,
+) -> Json<serde_json::Value> {
+    let templates: Vec<TemplateView> = match state.templates.as_ref() {
+        Some(r) => r.list_for(Some(org.as_str())).into_iter().map(Into::into).collect(),
+        None => Vec::new(),
+    };
+    Json(serde_json::json!({ "templates": templates }))
+}
+
+async fn get_template(
+    State(state): State<AppState>,
+    Extension(org): Extension<OrgId>,
+    Path(name): Path<String>,
+) -> Result<Json<TemplateView>, ApiError> {
+    let not_found = || ApiError::NotFound {
+        code: "template_not_found",
+        message: format!("template '{name}' not found"),
+    };
+    let registry = state.templates.as_ref().ok_or_else(not_found)?;
+    let template = registry
+        .get_for(&name, Some(org.as_str()))
+        .ok_or_else(not_found)?;
+    Ok(Json(TemplateView::from(template)))
+}
+
 async fn create_vm(
     State(state): State<AppState>,
     Extension(org): Extension<OrgId>,
@@ -791,6 +906,11 @@ async fn create_vm(
     require_role(role, Role::Developer)?;
     let _vm_slot = state.org_limits.enforce_vm_cap(&state.ownership, &org)?;
     let Json(req) = body?;
+    // Resolve the named template, if any, into concrete kernel /
+    // rootfs / cmdline overrides. The request's own `kernel` /
+    // `rootfs` still wins over the template (explicit override); the
+    // template then wins over server-side env defaults.
+    let template_override = resolve_template(&state, &req, &org)?;
     // Server-side defaults (from `NANOVM_DEFAULT_*`) fill any field the
     // request left unset. For `kernel`/`rootfs` a set field wins over
     // the default; for `cmdline` an empty string is treated as "unset"
@@ -799,6 +919,17 @@ async fn create_vm(
     // This is what makes `POST /v1/vms {}` succeed on a KVM image with
     // bundled kernel + rootfs.
     let mut cfg = VmConfig::try_from(req).map_err(ApiError::Bad)?;
+    if let Some(t) = template_override {
+        if cfg.kernel.is_none() {
+            cfg.kernel = Some(t.kernel);
+        }
+        if cfg.rootfs.is_none() {
+            cfg.rootfs = Some(t.rootfs);
+        }
+        if cfg.cmdline.is_empty() && !t.cmdline.is_empty() {
+            cfg.cmdline = t.cmdline;
+        }
+    }
     state.vm_defaults.apply_to(&mut cfg);
     let handle = state.hypervisor.create_vm(&cfg)?;
     state.ownership.record_vm(handle.id, org.clone());

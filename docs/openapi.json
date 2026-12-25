@@ -75,6 +75,10 @@
           "snapshot_dir": {
             "type": "string"
           },
+          "template": {
+            "description": "Named sandbox template. Resolves to concrete kernel/rootfs/cmdline before dispatch. An explicit kernel or rootfs on the request still wins. A template the caller cannot see returns 404 (never 403).",
+            "type": "string"
+          },
           "vcpus": {
             "default": 1,
             "minimum": 1,

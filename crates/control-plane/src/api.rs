@@ -44,6 +44,13 @@ pub(crate) struct CreateVmRequest {
     /// Guest TCP ports exposed through process-local host proxies.
     #[serde(default)]
     pub port_forwards: Vec<PortForwardRequest>,
+    /// Named template to launch from. When set the control plane
+    /// resolves it to concrete `kernel` / `rootfs` / `cmdline` /
+    /// vcpu+mem defaults before dispatch. A set `kernel` or `rootfs`
+    /// on the request wins over the template (explicit override). A
+    /// template the caller's org cannot see resolves to 404.
+    #[serde(default)]
+    pub template: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1090,6 +1097,10 @@ pub fn openapi_spec() -> Value {
                         "port_forwards": {
                             "type": "array",
                             "items": { "$ref": "#/components/schemas/PortForwardRequest" }
+                        },
+                        "template": {
+                            "type": "string",
+                            "description": "Named sandbox template. Resolves to concrete kernel/rootfs/cmdline before dispatch. An explicit kernel or rootfs on the request still wins. A template the caller cannot see returns 404 (never 403)."
                         }
                     }
                 },
