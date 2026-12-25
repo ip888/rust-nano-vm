@@ -157,6 +157,47 @@ fn decrement(map: &Arc<Mutex<HashMap<String, u32>>>, key: &str) {
     }
 }
 
+/// RAII guard returned by [`OrgLimits::enforce_monthly_fork_budget`].
+/// The monthly counter has already been incremented when this value
+/// is handed out; dropping without [`Self::consume`] refunds the
+/// increment so a fork that is admitted but then fails (hypervisor
+/// error, backing-store lookup, OOM) does not permanently charge the
+/// org's monthly spend cap.
+#[must_use = "a budget token that isn't consumed is treated as a failed fork and refunded"]
+#[derive(Debug)]
+pub struct BudgetToken {
+    usage: Arc<Mutex<HashMap<String, MonthlyFork>>>,
+    org_key: Option<String>,
+    year_month: u32,
+}
+
+impl BudgetToken {
+    /// Mark the fork as successfully admitted. Keeps the increment.
+    pub fn consume(mut self) {
+        self.org_key.take();
+    }
+}
+
+impl Drop for BudgetToken {
+    fn drop(&mut self) {
+        let Some(key) = self.org_key.take() else {
+            return;
+        };
+        let Ok(mut inner) = self.usage.lock() else {
+            return;
+        };
+        if let Some(entry) = inner.get_mut(&key) {
+            // Only refund if we're still in the same month window:
+            // a month rollover between charge and drop would have
+            // reset the counter, and refunding then would underflow
+            // the new month's budget.
+            if entry.year_month == self.year_month {
+                entry.count = entry.count.saturating_sub(1);
+            }
+        }
+    }
+}
+
 impl OrgLimits {
     /// Construct with an explicit VM cap. Mostly for tests;
     /// production uses [`OrgLimits::from_env`].
@@ -227,9 +268,13 @@ impl OrgLimits {
     /// `restore_snapshot`, `fork_snapshot`) after the other caps so
     /// a user's monthly budget is only consumed on forks that would
     /// otherwise have been admitted.
-    pub(crate) fn enforce_monthly_fork_budget(&self, org: &OrgId) -> Result<(), ApiError> {
+    pub(crate) fn enforce_monthly_fork_budget(&self, org: &OrgId) -> Result<BudgetToken, ApiError> {
         let Some(cap) = self.max_forks_per_org_per_month else {
-            return Ok(());
+            return Ok(BudgetToken {
+                usage: Arc::clone(&self.monthly_fork_usage),
+                org_key: None,
+                year_month: 0,
+            });
         };
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -242,7 +287,7 @@ impl OrgLimits {
             Ok(guard) => guard,
             Err(poisoned) => poisoned.into_inner(),
         };
-        let entry = map.entry(key).or_insert(MonthlyFork {
+        let entry = map.entry(key.clone()).or_insert(MonthlyFork {
             year_month,
             count: 0,
         });
@@ -264,7 +309,11 @@ impl OrgLimits {
             });
         }
         entry.count += 1;
-        Ok(())
+        Ok(BudgetToken {
+            usage: Arc::clone(&self.monthly_fork_usage),
+            org_key: Some(key),
+            year_month,
+        })
     }
 
     /// Check-and-reserve an admission slot for a new VM for `org`.
@@ -559,9 +608,18 @@ mod tests {
     fn monthly_fork_budget_blocks_once_reached() {
         let limits = OrgLimits::with_max_forks_per_org_per_month(Some(3));
         let org = OrgId::new("acme");
-        limits.enforce_monthly_fork_budget(&org).expect("1st");
-        limits.enforce_monthly_fork_budget(&org).expect("2nd");
-        limits.enforce_monthly_fork_budget(&org).expect("3rd");
+        limits
+            .enforce_monthly_fork_budget(&org)
+            .expect("1st")
+            .consume();
+        limits
+            .enforce_monthly_fork_budget(&org)
+            .expect("2nd")
+            .consume();
+        limits
+            .enforce_monthly_fork_budget(&org)
+            .expect("3rd")
+            .consume();
         let err = limits
             .enforce_monthly_fork_budget(&org)
             .expect_err("4th blocked");
@@ -572,15 +630,33 @@ mod tests {
                 ..
             } => {
                 assert_eq!(code, "monthly_fork_budget_exceeded");
-                // Retry-after is non-zero (seconds to next month)
-                // unless the test happens to run in the final
-                // second of a month, which we don't gate against
-                // because the assertion would be flakier than the
-                // thing it protects.
                 let _ = retry_after_secs;
             }
             other => panic!("expected TooManyRequests, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn monthly_fork_budget_refunds_on_drop_without_consume() {
+        let limits = OrgLimits::with_max_forks_per_org_per_month(Some(2));
+        let org = OrgId::new("acme");
+        // Simulate two forks that fail after admission (tokens dropped
+        // without consume). The budget should refund both.
+        drop(limits.enforce_monthly_fork_budget(&org).expect("1st"));
+        drop(limits.enforce_monthly_fork_budget(&org).expect("2nd"));
+        // Cap is 2 but both were refunded, so two more must succeed.
+        limits
+            .enforce_monthly_fork_budget(&org)
+            .expect("3rd")
+            .consume();
+        limits
+            .enforce_monthly_fork_budget(&org)
+            .expect("4th")
+            .consume();
+        // Now at 2/2 for real; the next call must be blocked.
+        limits
+            .enforce_monthly_fork_budget(&org)
+            .expect_err("5th blocked");
     }
 
     #[test]
