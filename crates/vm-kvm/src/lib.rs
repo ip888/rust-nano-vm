@@ -1441,22 +1441,31 @@ impl KvmHypervisor {
                 }
             }
             vm_core::NetBackendChoice::Tap => {
-                // The Tap datapath is wired at the policy + host-side
-                // (vm-core::NetworkSandbox creates the TAP and loads
-                // the per-sandbox nft ruleset before this runtime is
-                // built) but the virtio-net device still does not
-                // accept the TAP fd. Until that handoff ships and the
-                // acceptance checks in
-                // `docs/network-policy-kvm-validation.md` pass on
-                // real KVM, fall back to Mock with a loud warning so
-                // the guest never gets a routed path that has not
-                // been validated — guest networking stays OFF by
-                // default until laptop sign-off.
+                // The Tap datapath relies on
+                // `vm_core::host_netsetup::NetworkSandbox` having
+                // already created the persistent `nvt-<id>`
+                // interface (with the nft ruleset loaded and, when
+                // requested, the tc qdisc installed) BEFORE this
+                // runtime is built. The control plane holds the
+                // sandbox handle; here we only attach a fd to the
+                // existing interface.
+                //
+                // The expected iface name is `nvt-<sandbox_id>` —
+                // but `VmConfig` does not currently carry the
+                // sandbox id. Until that plumbing lands (one line
+                // in `CreateVmRequest` + `VmConfig`), a `Tap`
+                // selection cannot know which interface to attach
+                // to and falls back to Mock with a loud warning.
+                // Guest networking stays OFF by default until the
+                // laptop acceptance checks in
+                // `docs/network-policy-kvm-validation.md` pass.
                 eprintln!(
-                    "vm-kvm: NetBackendChoice::Tap requested but the virtio-net TAP fd \
-                     handoff has not yet been validated on real KVM; falling back to \
-                     Mock. Guest networking is intentionally OFF until the laptop \
-                     acceptance checks in docs/network-policy-kvm-validation.md pass."
+                    "vm-kvm: NetBackendChoice::Tap requested but VmConfig has no \
+                     sandbox_id field to resolve the TAP interface name yet; \
+                     falling back to Mock. The TAP attach primitive \
+                     (`virtio_net::TapDevice::attach`) is in place — once a \
+                     sandbox_id is plumbed through, this arm will call \
+                     `with_tap_backend`. See docs/network-policy-kvm-validation.md."
                 );
                 Some(virtio_net_dev::NetBackend::with_mock_backend(
                     DEFAULT_MAC,

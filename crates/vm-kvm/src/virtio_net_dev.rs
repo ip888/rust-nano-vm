@@ -315,6 +315,28 @@ impl NetBackend {
         )
     }
 
+    /// Wire a [`virtio_net::TapDevice`] as the transport. The TAP
+    /// interface must already exist and be up — typically set up by
+    /// [`vm_core::host_netsetup::NetworkSandbox`] which creates the
+    /// persistent interface and loads the per-sandbox nft ruleset
+    /// before this constructor is called; the device then attaches
+    /// to the existing iface via `TapDevice::attach`. Guest
+    /// Ethernet frames leave the virtqueue through the TAP fd and
+    /// are filtered on the host by the sandbox's chain.
+    pub fn with_tap_backend(
+        mac: [u8; 6],
+        tap: virtio_net::TapDevice,
+        guest_mem: GuestMemoryMmap,
+        vm_fd: Arc<VmFd>,
+    ) -> Self {
+        Self::new(
+            mac,
+            Arc::new(tap) as Arc<dyn NetworkBackend>,
+            guest_mem,
+            vm_fd,
+        )
+    }
+
     /// Capture mutable virtio-net state while the queue drain gate is held.
     fn snapshot_state_unlocked(&self) -> NetDeviceSnapshot {
         let transport = self
