@@ -323,6 +323,13 @@ impl NetBackend {
     /// to the existing iface via `TapDevice::attach`. Guest
     /// Ethernet frames leave the virtqueue through the TAP fd and
     /// are filtered on the host by the sandbox's chain.
+    //
+    // Not called yet: the TAP arm in `KvmHypervisor::create_vm`
+    // currently falls back to `with_mock_backend` because `VmConfig`
+    // has no `sandbox_id` to resolve the TAP iface name. Kept in
+    // place as the entry point for when that plumbing lands — see
+    // `docs/network-policy-kvm-validation.md`.
+    #[allow(dead_code)]
     pub fn with_tap_backend(
         mac: [u8; 6],
         tap: virtio_net::TapDevice,

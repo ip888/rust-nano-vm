@@ -86,10 +86,17 @@ pub struct OrgLimits {
     /// `None` = unlimited.
     max_vms_per_org: Option<u32>,
     /// Maximum snapshots any one org is allowed to retain. `None`
-    /// = unlimited. This is the count half of a storage cap; a
-    /// byte-level cap (§6.2 of production-readiness.md) will come
-    /// when the snapshot store exposes per-snapshot sizes.
+    /// = unlimited. This is the count half of a storage cap; the
+    /// byte-level cap below is the other half.
     max_snapshots_per_org: Option<u32>,
+    /// Maximum total snapshot bytes any one org is allowed to
+    /// retain. `None` = unlimited. Enforced on admission to
+    /// `POST /v1/vms/:id/snapshot`: if the sum of the caller's
+    /// already-retained snapshot sizes is at or over the cap, the
+    /// new snapshot is refused with 429
+    /// `snapshot_bytes_cap_exceeded`. Covers the byte half of
+    /// production-readiness.md §6.2.
+    max_bytes_per_org: Option<u64>,
     /// Maximum fork-equivalent VM starts an org may initiate per
     /// UTC calendar month. `None` = unlimited. In-memory counter
     /// resets on restart; see the module doc.
@@ -224,6 +231,14 @@ impl OrgLimits {
         }
     }
 
+    /// Construct with an explicit byte-level snapshot cap.
+    pub fn with_max_bytes_per_org(max: Option<u64>) -> Self {
+        Self {
+            max_bytes_per_org: max.filter(|n| *n > 0),
+            ..Self::default()
+        }
+    }
+
     /// Read [`OrgLimits`] from the environment.
     ///
     /// - Unset → `None` (unlimited).
@@ -238,6 +253,7 @@ impl OrgLimits {
             max_vms_per_org: parse_env_cap("NANOVM_MAX_VMS_PER_ORG"),
             max_snapshots_per_org: parse_env_cap("NANOVM_MAX_SNAPSHOTS_PER_ORG"),
             max_forks_per_org_per_month: parse_env_cap_u64("NANOVM_MAX_FORKS_PER_ORG_PER_MONTH"),
+            max_bytes_per_org: parse_env_cap_u64("NANOVM_MAX_BYTES_PER_ORG"),
             vm_in_flight: Arc::default(),
             snapshot_in_flight: Arc::default(),
             monthly_fork_usage: Arc::default(),
@@ -257,6 +273,37 @@ impl OrgLimits {
     /// Return the configured monthly fork budget, if any.
     pub fn max_forks_per_org_per_month(&self) -> Option<u64> {
         self.max_forks_per_org_per_month
+    }
+
+    /// Return the configured byte-level snapshot cap, if any.
+    pub fn max_bytes_per_org(&self) -> Option<u64> {
+        self.max_bytes_per_org
+    }
+
+    /// Admission check for `POST /v1/vms/:id/snapshot` on the byte
+    /// axis. Refuses when the caller's already-retained snapshot
+    /// bytes meet or exceed `max_bytes_per_org`. `current_bytes` is
+    /// computed lazily via the supplied closure so unlimited orgs
+    /// don't walk the snapshot store on every admission.
+    pub(crate) fn enforce_bytes_cap<F>(&self, current_bytes: F) -> Result<(), ApiError>
+    where
+        F: FnOnce() -> u64,
+    {
+        let Some(cap) = self.max_bytes_per_org else {
+            return Ok(());
+        };
+        let used = current_bytes();
+        if used >= cap {
+            return Err(ApiError::TooManyRequests {
+                code: "snapshot_bytes_cap_exceeded",
+                message: format!(
+                    "org has reached its snapshot byte cap ({used}/{cap}); delete an existing \
+                     snapshot and retry"
+                ),
+                retry_after_secs: 10,
+            });
+        }
+        Ok(())
     }
 
     /// Record one fork-equivalent VM start for `org`. If the org is
@@ -631,6 +678,35 @@ mod tests {
             } => {
                 assert_eq!(code, "monthly_fork_budget_exceeded");
                 let _ = retry_after_secs;
+            }
+            other => panic!("expected TooManyRequests, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn bytes_cap_unlimited_is_noop() {
+        let limits = OrgLimits::default();
+        limits
+            .enforce_bytes_cap(|| panic!("closure must not run when no cap is set"))
+            .expect("no cap → ok");
+    }
+
+    #[test]
+    fn bytes_cap_allows_below_and_refuses_at_cap() {
+        let limits = OrgLimits::with_max_bytes_per_org(Some(1024));
+        limits.enforce_bytes_cap(|| 512).expect("below cap");
+        limits.enforce_bytes_cap(|| 1023).expect("just below cap");
+        let err = limits
+            .enforce_bytes_cap(|| 1024)
+            .expect_err("at cap refuses");
+        match err {
+            ApiError::TooManyRequests {
+                code,
+                retry_after_secs,
+                ..
+            } => {
+                assert_eq!(code, "snapshot_bytes_cap_exceeded");
+                assert_eq!(retry_after_secs, 10);
             }
             other => panic!("expected TooManyRequests, got {other:?}"),
         }
