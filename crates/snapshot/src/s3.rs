@@ -590,6 +590,13 @@ impl SnapshotStore for S3SnapshotStore {
             // committed snap dirs) and keeps the admission cap from
             // pre-charging an in-flight publish.
             let committed = self.committed_snapshot(snap_id).await?;
+            // Legacy layouts store the commit marker inside the same
+            // prefix as the committed artifacts; modern layouts keep
+            // it outside, under `snap-<id>/.complete`. Exclude the
+            // marker key either way so size_bytes is layout-agnostic
+            // and matches FsSnapshotStore (which skips the local
+            // `.complete` marker).
+            let marker_key = self.completion_key(snap_id);
             let mut total: u64 = 0;
             let mut continuation: Option<String> = None;
             loop {
@@ -606,7 +613,10 @@ impl SnapshotStore for S3SnapshotStore {
                     .await
                     .map_err(|e| sdk_to_store_err("list snapshot artifacts for size", e))?;
                 for object in resp.contents() {
-                    let size = object.size().unwrap_or(0).max(0) as u64;
+                    if object.key() == Some(marker_key.as_str()) {
+                        continue;
+                    }
+                    let size = u64::try_from(object.size().unwrap_or(0)).unwrap_or(0);
                     total = total.saturating_add(size);
                 }
                 continuation = resp.next_continuation_token().map(|s| s.to_string());

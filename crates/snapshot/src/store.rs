@@ -141,11 +141,17 @@ pub trait SnapshotStore: Send + Sync + std::fmt::Debug {
     /// summed across every artifact in its snapshot directory /
     /// prefix (manifest + backing file + sidecars).
     ///
-    /// Returns `Err(StoreError::NotFound)` when the snapshot does not
-    /// exist. The value is observable only — callers must not assume
-    /// it accounts for store-level overheads (block padding, erasure
-    /// coding, replication) that the backend does not report; it is
-    /// the sum of object content lengths.
+    /// The sum excludes backend-internal bookkeeping (completion
+    /// markers, staging directories), so the result is comparable
+    /// across `FsSnapshotStore` and `S3SnapshotStore` for the same
+    /// payload. Values exclude store-level overheads (block padding,
+    /// erasure coding, replication) that the backend does not report.
+    ///
+    /// Returns `Err(StoreError::NotFound)` for any snapshot that is
+    /// not committed — missing, partially uploaded, or in-flight.
+    /// This invariant is load-bearing for the per-org byte-level
+    /// storage cap: an admission check must never pre-charge an
+    /// upload that has not yet committed.
     ///
     /// Used by the control plane to enforce per-org byte-level
     /// storage caps on admission to `POST /v1/vms/:id/snapshot`.
@@ -942,5 +948,20 @@ mod tests {
         let store = FsSnapshotStore::new(&root);
         let err = store.size_bytes(999).expect_err("missing");
         assert!(matches!(err, StoreError::NotFound(999)), "got {err:?}");
+    }
+
+    #[test]
+    fn fs_store_size_bytes_treats_uncommitted_snap_dir_as_missing() {
+        // An on-disk `snap-<id>/` with neither the completion marker
+        // nor a readable manifest is an aborted stage: admission
+        // must not charge the org for it.
+        let root = tmp_dir("size-uncommitted");
+        let store = FsSnapshotStore::new(&root);
+        let dir = root.join("snap-77");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("stray.bin"), b"\x00\x01\x02\x03").unwrap();
+        let err = store.size_bytes(77).expect_err("uncommitted");
+        assert!(matches!(err, StoreError::NotFound(77)), "got {err:?}");
+        let _ = fs::remove_dir_all(&root);
     }
 }
