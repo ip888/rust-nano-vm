@@ -790,6 +790,7 @@ async fn create_vm(
 ) -> Result<(StatusCode, Json<VmHandleDto>), ApiError> {
     require_role(role, Role::Developer)?;
     let _vm_slot = state.org_limits.enforce_vm_cap(&state.ownership, &org)?;
+    let _budget = state.org_limits.enforce_monthly_fork_budget(&org)?;
     let Json(req) = body?;
     // Server-side defaults (from `NANOVM_DEFAULT_*`) fill any field the
     // request left unset. For `kernel`/`rootfs` a set field wins over
@@ -818,6 +819,7 @@ async fn create_vm(
             });
         }
     }
+    _budget.consume();
     Ok((StatusCode::CREATED, Json(handle.into())))
 }
 
@@ -1209,6 +1211,7 @@ async fn restore_snapshot(
     let snap_id = SnapshotId(id);
     state.ownership.require_snapshot_access(snap_id, &org)?;
     let _vm_slot = state.org_limits.enforce_vm_cap(&state.ownership, &org)?;
+    let _budget = state.org_limits.enforce_monthly_fork_budget(&org)?;
     let operation = state.snapshot_operation(snap_id);
     let _guard = operation.lock_owned().await;
     let handle = state.hypervisor.restore(snap_id)?;
@@ -1230,6 +1233,7 @@ async fn restore_snapshot(
             });
         }
     }
+    _budget.consume();
     Ok((StatusCode::CREATED, Json(handle.into())))
 }
 
@@ -1300,6 +1304,11 @@ async fn fork_snapshot(
     // runaway bearer gets 429 from the per-token bucket (cheaper
     // than the ownership-map count) before any cap lookup.
     let _vm_slot = state.org_limits.enforce_vm_cap(&state.ownership, &org)?;
+    // Monthly fork budget runs after the concurrency cap so we
+    // only burn budget on calls that would otherwise have been
+    // admitted. The returned token refunds the increment on drop
+    // unless `.consume()` is called after the fork actually lands.
+    let _budget = state.org_limits.enforce_monthly_fork_budget(&org)?;
     let started = Instant::now();
     // Try the warm pool first — sub-millisecond pop when populated.
     // Disabled / empty pool falls straight through to the cold path,
@@ -1331,6 +1340,7 @@ async fn fork_snapshot(
         }
     }
     let fork_ms = started.elapsed().as_millis() as u64;
+    _budget.consume();
 
     let mut fork_count = 1u64;
     let mut fork_total_ms = fork_ms;
