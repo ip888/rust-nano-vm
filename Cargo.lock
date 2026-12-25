@@ -952,6 +952,7 @@ dependencies = [
  "snapshot",
  "subtle",
  "tempfile",
+ "templates",
  "thiserror",
  "tokio",
  "tokio-stream",
