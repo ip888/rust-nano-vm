@@ -220,6 +220,24 @@ pub enum NetBackendChoice {
     /// support smoltcp fall back to `Mock` with a warning rather
     /// than failing VM creation.
     Smoltcp,
+    /// Linux TAP interface backed by the host-side
+    /// [`crate::NetworkSandbox`]: before the vCPU runs, the control
+    /// plane creates a per-sandbox `nvt-<id>` TAP, loads the
+    /// `GuestNetworkPolicy` ruleset via nftables, and (when set)
+    /// installs the `tc qdisc tbf` bandwidth cap. Guest Ethernet
+    /// frames leave the virtqueue through `/dev/net/tun` and are
+    /// filtered by the per-sandbox chain on the host. Needs
+    /// `CAP_NET_ADMIN` on the parent process, the `virtio-net-tap`
+    /// cargo feature, and nftables ≥ 0.9.6 on the host.
+    ///
+    /// **Guest networking is still OFF by default** — this variant
+    /// is not yet validated on real KVM (no `/dev/kvm` in CI). Until
+    /// the acceptance checks in `docs/network-policy-kvm-validation.md`
+    /// pass on a laptop, selecting [`Tap`] without the feature or
+    /// outside Linux falls back to [`Mock`] with a warning rather
+    /// than failing VM creation. Operator production enablement
+    /// comes after the laptop sign-off.
+    Tap,
 }
 
 impl Default for VmConfig {
@@ -683,6 +701,23 @@ mod tests {
         }"#;
         let cfg: VmConfig = serde_json::from_str(payload).unwrap();
         assert!(!cfg.require_fork_entropy_seal);
+    }
+
+    #[cfg(feature = "serde")]
+    #[test]
+    fn net_backend_choice_tap_round_trips_json() {
+        let as_json = serde_json::to_string(&NetBackendChoice::Tap).unwrap();
+        assert_eq!(as_json, "\"Tap\"");
+        let back: NetBackendChoice = serde_json::from_str(&as_json).unwrap();
+        assert_eq!(back, NetBackendChoice::Tap);
+    }
+
+    #[test]
+    fn net_backend_choice_default_is_mock_not_tap() {
+        // Guest networking is intentionally OFF by default until the
+        // Tap datapath is validated on real KVM — see
+        // docs/network-policy-kvm-validation.md.
+        assert_eq!(NetBackendChoice::default(), NetBackendChoice::Mock);
     }
 
     #[test]
