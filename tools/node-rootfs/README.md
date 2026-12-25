@@ -22,10 +22,11 @@ mounts the pseudo-filesystems and execs it.
 
 `.github/workflows/sandbox-images.yml` builds this image on every PR
 that touches `tools/node-rootfs/**` or `crates/guest-agent/**` and
-runs the same smoke test in the container. The ext4 pack needs
-loopback mount, which GitHub-hosted runners don't allow, so CI
-leaves `SKIP_EXT4=1` and the ext4 artefact is produced on the
-laptop at template-install time.
+runs the same smoke test in the container. The rootfs.ext4 pack
+uses `mkfs.ext4 -d` to fill the image from the exported docker
+tarball without a loopback mount, so CI produces the finished
+rootfs.ext4 as a workflow artefact (14-day retention) — the laptop
+and the production server only download and verify it.
 
 ## Pins
 
