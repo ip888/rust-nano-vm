@@ -118,10 +118,30 @@ below is a recommendation, not a requirement.
 
 ### Stage 10 — Monetisation plumbing ⚪
 
-See the companion monetisation plan (coming in the next doc).
-Not technical-engine work per se; blocks on a decision on
-distribution model (bring-your-own vs managed service) rather
-than code.
+**2026-12-25 direction decided:** hybrid managed cloud service —
+AI-agent sandbox API first, Java as second use on the same engine.
+See `CLAUDE.md` § Product direction and the customer-needs
+research at `/mnt/project-files/research/customer-needs-2026-12.md`.
+
+Work tracked by this stage (each a separate PR / thread):
+
+- Python + TypeScript SDKs for the sandbox API (re-introduced,
+  not resurrected from `pre-java-pivot`).
+- Snapshot / template registry with public starter templates
+  (node, python, headless chrome).
+- Per-sandbox egress allow-list policy (continuation of thread
+  "Control sandbox network access", PR #382).
+- Per-fork billing SKU and Stripe metered-usage plumbing with
+  MRR-tier floor to absorb payment processing overhead.
+- Audit log of every sandbox exec (tenant, command, exit, stdout
+  hash) suitable for SOC2 roadmap.
+- Public status page and SLO wiring (Stage 9A).
+- Web console (create sandbox, terminal, filesystem view).
+
+Hosting spend for the live service is **not yet approved**;
+Ihor will pick the host when the SDK + registry PRs are
+substantially green. US bare-metal candidates: Latitude.sh Miami,
+OVHcloud US (Virginia / Hillsboro), Vultr Bare Metal Miami.
 
 ### Stage 11 — ARM64 (v2 goal) ⚪
 
