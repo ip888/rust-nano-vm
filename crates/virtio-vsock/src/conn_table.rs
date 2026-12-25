@@ -128,6 +128,15 @@ impl ConnectionTable {
         self.connections.is_empty()
     }
 
+    /// Drop every live connection, keeping the listener set
+    /// intact. Used by the host-side vsock snapshot path, which
+    /// relies on `VIRTIO_VSOCK_EVENT_TRANSPORT_RESET` to tell the
+    /// restored guest to close the matching sockets; see
+    /// `docs/vsock-snapshot-design.md`.
+    pub fn clear_connections(&mut self) {
+        self.connections.clear();
+    }
+
     /// Borrow the table's config (local cid + default buffer size).
     /// Used by snapshot serialization.
     pub fn config(&self) -> &TableConfig {

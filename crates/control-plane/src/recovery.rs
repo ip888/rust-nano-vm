@@ -49,12 +49,12 @@ impl From<VmState> for DesiredVmState {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 enum VmOrigin {
-    Cold { config: VmConfig },
+    Cold { config: Box<VmConfig> },
     Snapshot { snapshot_intent: String },
 }
 
 enum VmRecoverySource {
-    Cold(VmConfig),
+    Cold(Box<VmConfig>),
     Snapshot(SnapshotId),
     Failed(RecoveryDecision, String),
 }
@@ -203,7 +203,9 @@ impl RecoveryStore {
                     runtime_id: Some(id.0),
                     owner: owner.as_str().to_owned(),
                     desired_state: state.into(),
-                    origin: VmOrigin::Cold { config },
+                    origin: VmOrigin::Cold {
+                        config: Box::new(config),
+                    },
                     deletion: None,
                 },
             );
@@ -786,11 +788,11 @@ pub(crate) fn reconcile(
         let previous_id = intent.runtime_id.unwrap_or_default();
         let origin = match &intent.origin {
             VmOrigin::Cold { config } => {
-                let mut config = config.clone();
+                let mut config = (**config).clone();
                 for forward in &mut config.port_forwards {
                     forward.host_port = 0;
                 }
-                VmRecoverySource::Cold(config)
+                VmRecoverySource::Cold(Box::new(config))
             }
             VmOrigin::Snapshot { snapshot_intent } => {
                 if let Some(local_id) = snapshot_ids.get(snapshot_intent) {

@@ -79,6 +79,40 @@ pub struct JailerConfig {
     /// compromise from reading sibling VMMs' snapshot files and
     /// sockets.
     ///
+    /// Optional per-VM rootfs. When set, the jailer calls
+    /// `chroot(2)` into this directory before `execve`, so the
+    /// worker sees it as `/`. Must be an absolute path. The
+    /// jailer must still have `CAP_SYS_CHROOT` at the chroot
+    /// call, which is why it runs before the UID drop.
+    ///
+    /// After chroot, the kernel resolves every path relative to
+    /// this directory. The operator is responsible for staging it
+    /// so that the worker can find everything it needs:
+    ///
+    /// - `vmm_child_binary` at its exact absolute path (the
+    ///   `execve` target).
+    /// - Dynamic linker + shared libraries `nanovm-vmm-child` is
+    ///   linked against (`/lib64/ld-linux-*`, `/lib`, `/usr/lib`),
+    ///   unless the worker is a static build.
+    /// - `socket`'s parent directory so the worker can bind to it.
+    /// - `/dev/kvm` — bind-mount it in (`mount --bind /dev/kvm
+    ///   <chroot_dir>/dev/kvm`) or create it with `mknod c 10 232`
+    ///   so the worker can open it after the UID drop; make sure
+    ///   permissions still let the `--run-as-gid` group read/write.
+    /// - `/proc` and `/sys` if the worker reads either (the
+    ///   current code reads neither, but the Rust runtime may).
+    ///
+    /// `cwd` is set to `/` (= the new root) after chroot so
+    /// relative lookups stay inside the sandbox.
+    ///
+    /// Closes the second half of G2 in `docs/threat-model.md`.
+    /// This is `chroot`, not `pivot_root`: it is weaker than a
+    /// proper mount namespace, but combined with the UID drop
+    /// (which strips `CAP_SYS_CHROOT` from the worker) it closes
+    /// the "worker can read sibling snapshot files by path" half
+    /// of G2. Mount-namespace isolation (`CLONE_NEWNS` +
+    /// `pivot_root`) remains a separate follow-up.
+    pub chroot_dir: Option<PathBuf>,
     /// When the jailer runs as root and `run_as_uid` is set
     /// without an explicit group list, Rust's stdlib clears
     /// supplementary groups via `setgroups(0, NULL)` before the
@@ -111,6 +145,17 @@ pub struct JailerConfig {
 /// process-spawn-failed rather than VM-side errors.
 #[derive(Debug, thiserror::Error)]
 pub enum JailerError {
+    /// `chroot(2)` into the per-VM rootfs failed. Usually means
+    /// the jailer lacks `CAP_SYS_CHROOT`, the directory doesn't
+    /// exist, or the path crosses a mount that forbids chroot.
+    #[error("chroot into {path}: {source}")]
+    Chroot {
+        /// The directory we tried to chroot into.
+        path: PathBuf,
+        /// The underlying OS error.
+        #[source]
+        source: std::io::Error,
+    },
     /// Reading or writing a cgroup file failed.
     #[error("cgroup I/O at {path}: {source}")]
     Io {
@@ -332,6 +377,27 @@ pub fn apply_isolation_and_exec(cfg: JailerConfig) -> Result<Infallible, JailerE
     })?;
     tracing::debug!("attached self to child cgroup");
 
+    // chroot into the per-VM rootfs if one was requested. Must
+    // happen BEFORE the UID drop in `exec_into_worker`, because
+    // `chroot(2)` needs CAP_SYS_CHROOT. After chrooting we also
+    // chdir("/") — otherwise the cwd would still point at a path
+    // outside the new root and relative lookups would escape via
+    // the dot-dot trick. The worker binary path we exec into is
+    // resolved AFTER chroot, so it must be reachable at the same
+    // absolute path inside the rootfs. See G2 in
+    // `docs/threat-model.md`.
+    if let Some(rootfs) = &cfg.chroot_dir {
+        tracing::info!(rootfs = %rootfs.display(), "chrooting into per-VM rootfs");
+        std::os::unix::fs::chroot(rootfs).map_err(|source| JailerError::Chroot {
+            path: rootfs.clone(),
+            source,
+        })?;
+        std::env::set_current_dir("/").map_err(|source| JailerError::Chroot {
+            path: PathBuf::from("/"),
+            source,
+        })?;
+    }
+
     // exec into the worker. From here, errors only return on
     // failure; success replaces the process. If exec fails we'd
     // otherwise leave the child cgroup (with our PID still
@@ -353,6 +419,12 @@ pub fn apply_isolation_and_exec(cfg: JailerConfig) -> Result<Infallible, JailerE
 /// the empty child cgroup. Best-effort — every step logs at `warn`
 /// on failure and continues; the original exec error is what the
 /// caller cares about.
+///
+/// When `cfg.chroot_dir` was set, the cgroupfs paths this function
+/// touches no longer resolve (they are outside the new root). The
+/// warn-log path handles that — nothing silently succeeds — but the
+/// child cgroup leaks until the next spawn with the same `vm_id`
+/// hits `JailerError::AlreadyExists` and the operator reconciles.
 fn cleanup_after_exec_failure(parent: &Path, child: &Path) {
     let parent_procs = parent.join("cgroup.procs");
     if let Err(e) = fs::write(&parent_procs, std::process::id().to_string()) {
@@ -443,10 +515,22 @@ mod tests {
             socket: PathBuf::from("/tmp/vm-7.sock"),
             vmm_child_binary: PathBuf::from("/usr/local/bin/nanovm-vmm-child"),
             cgroup_parent: None,
+            chroot_dir: None,
             run_as_uid: None,
             run_as_gid: None,
             expected_peer_uid: None,
         }
+    }
+
+    #[test]
+    fn jailer_config_round_trips_chroot_dir() {
+        let mut c = cfg();
+        assert_eq!(c.chroot_dir, None);
+        c.chroot_dir = Some(PathBuf::from("/var/lib/nanovm/rootfs-7"));
+        assert_eq!(
+            c.chroot_dir.as_deref(),
+            Some(Path::new("/var/lib/nanovm/rootfs-7"))
+        );
     }
 
     #[test]

@@ -29,7 +29,10 @@
 //!   with host→guest packets.
 //! - queue 1 (**tx**): the guest posts readable buffers holding guest→host
 //!   packets; we consume them.
-//! - queue 2 (**event**): config-change events; unused today.
+//! - queue 2 (**event**): host→guest transport events. Today we use it only
+//!   for `VIRTIO_VSOCK_EVENT_TRANSPORT_RESET`, raised on snapshot/restore so
+//!   the guest kernel closes the sockets inherited from the pre-snapshot
+//!   process (see `docs/vsock-snapshot-design.md`).
 
 use std::collections::VecDeque;
 
@@ -42,6 +45,12 @@ use crate::{
 const RX_QUEUE: usize = 0;
 /// Device's tx queue (guest→host): guest supplies readable buffers.
 const TX_QUEUE: usize = 1;
+/// Device's event queue (host→guest): one-shot transport events.
+const EVT_QUEUE: usize = 2;
+
+/// Per the virtio-vsock spec, event ids are `u32`-LE. We only emit
+/// `VIRTIO_VSOCK_EVENT_TRANSPORT_RESET`, which has id `0`.
+const VIRTIO_VSOCK_EVENT_TRANSPORT_RESET: u32 = 0;
 
 /// A packet waiting for an rx descriptor so it can be delivered to the guest.
 #[derive(Debug, Clone)]
@@ -55,14 +64,20 @@ struct OutPacket {
 pub struct VsockDevice {
     transport: MmioTransport,
     table: ConnectionTable,
-    /// rx/tx split queues, lazily built once the driver marks them ready.
-    /// Indices match [`RX_QUEUE`] / [`TX_QUEUE`].
+    /// rx/tx/evt split queues, lazily built once the driver marks them ready.
+    /// Indices match [`RX_QUEUE`] / [`TX_QUEUE`] / [`EVT_QUEUE`].
     rx: Option<crate::SplitQueue>,
     tx: Option<crate::SplitQueue>,
+    evt: Option<crate::SplitQueue>,
     /// Host→guest packets awaiting an rx buffer.
     outbound: VecDeque<OutPacket>,
     /// Guest→host stream payloads, ready for the application layer.
     inbound: VecDeque<(ConnectionId, Vec<u8>)>,
+    /// `true` when the host has queued a `TRANSPORT_RESET` event but the
+    /// event queue was not ready at the time (e.g. restore before the
+    /// driver has re-marked the queue DRIVER_OK on resume). Cleared once
+    /// the event has been delivered into the used ring.
+    pending_transport_reset: bool,
     guest_cid: u64,
 }
 
@@ -75,8 +90,10 @@ impl VsockDevice {
             table: ConnectionTable::new(cfg),
             rx: None,
             tx: None,
+            evt: None,
             outbound: VecDeque::new(),
             inbound: VecDeque::new(),
+            pending_transport_reset: false,
             guest_cid,
         }
     }
@@ -161,17 +178,38 @@ impl VsockDevice {
     }
 
     /// Run one device cycle: drain the tx queue through the connection table,
-    /// then flush outbound packets onto the rx queue. Returns `true` if any
-    /// buffer was completed (an interrupt was asserted). The caller injects
-    /// the device IRQ into the guest when this returns `true`.
+    /// flush outbound packets onto the rx queue, and deliver any
+    /// pending transport-reset event onto the event queue. Returns
+    /// `true` if any buffer was completed (an interrupt was
+    /// asserted). The caller injects the device IRQ into the guest
+    /// when this returns `true`.
     pub fn process(&mut self, mem: &impl GuestRam) -> Result<bool, QueueError> {
         self.sync_queues();
         let mut completed = self.drain_tx(mem)?;
         completed |= self.flush_rx(mem)?;
+        completed |= self.flush_transport_reset(mem)?;
         if completed {
             self.transport.raise_interrupt();
         }
         Ok(completed)
+    }
+
+    /// Queue a `VIRTIO_VSOCK_EVENT_TRANSPORT_RESET` for delivery to
+    /// the guest on the next [`process`](Self::process). If the event
+    /// queue is not yet ready, the request stays pending; the next
+    /// `process` after the driver posts a buffer delivers it. See
+    /// `docs/vsock-snapshot-design.md` for how snapshot/restore uses
+    /// this to force the guest kernel to close the sockets it inherited
+    /// from the pre-snapshot process.
+    pub fn queue_transport_reset(&mut self) {
+        self.pending_transport_reset = true;
+    }
+
+    /// `true` while a [`queue_transport_reset`] has not yet been
+    /// drained onto the event queue. Exposed for tests and for the
+    /// vm-kvm restore path.
+    pub fn transport_reset_pending(&self) -> bool {
+        self.pending_transport_reset
     }
 
     /// Bring the cached split queues in line with the transport's programmed
@@ -181,8 +219,13 @@ impl VsockDevice {
         if self.transport.status() == 0 {
             self.rx = None;
             self.tx = None;
+            self.evt = None;
             self.outbound.clear();
             self.inbound.clear();
+            // A driver-initiated device reset supersedes any
+            // host-queued transport reset: on the next DRIVER_OK the
+            // guest has already re-initialised the stack.
+            self.pending_transport_reset = false;
             return;
         }
         if self.rx.is_none() {
@@ -193,6 +236,11 @@ impl VsockDevice {
         if self.tx.is_none() {
             if let Some(cfg) = self.transport.queue(TX_QUEUE) {
                 self.tx = crate::SplitQueue::new(cfg);
+            }
+        }
+        if self.evt.is_none() {
+            if let Some(cfg) = self.transport.queue(EVT_QUEUE) {
+                self.evt = crate::SplitQueue::new(cfg);
             }
         }
     }
@@ -285,33 +333,70 @@ impl VsockDevice {
         Ok(completed)
     }
 
-    /// `true` when this device has no in-flight state: no
-    /// established connections, no pending inbound/outbound
-    /// packets, no pending notification or interrupt, and no queue
-    /// cursor past the start. Snapshotting is only permitted while
-    /// the device is quiescent — see
-    /// `vm-kvm::snapshot()` and `docs/fork-entropy-design.md`.
+    /// Deliver the pending `TRANSPORT_RESET` event onto the event
+    /// queue if one is queued and the queue is ready. Returns `true`
+    /// if the event was delivered (and an interrupt should be
+    /// asserted). A missing event queue or no posted buffer leaves the
+    /// request pending for the next cycle.
+    fn flush_transport_reset(&mut self, mem: &impl GuestRam) -> Result<bool, QueueError> {
+        if !self.pending_transport_reset {
+            return Ok(false);
+        }
+        let Some(mut evt) = self.evt.take() else {
+            return Ok(false);
+        };
+        let outcome = (|| -> Result<bool, QueueError> {
+            match evt.pop_avail(mem)? {
+                Some(chain) => {
+                    let payload = VIRTIO_VSOCK_EVENT_TRANSPORT_RESET.to_le_bytes();
+                    let written = chain.write_writable(mem, &payload)?;
+                    evt.push_used(mem, chain.head, written as u32)?;
+                    self.pending_transport_reset = false;
+                    Ok(true)
+                }
+                None => Ok(false),
+            }
+        })();
+        self.evt = Some(evt);
+        outcome
+    }
+
+    /// Drop every live connection from the host-side table, clear
+    /// buffered host→guest and guest→host payloads, and queue a
+    /// `TRANSPORT_RESET` event. Keeps the listener set so the
+    /// reconnecting guest-agent hits the same port after resume.
+    ///
+    /// Used by the vm-kvm snapshot path: a snapshot with live vsock
+    /// connections cannot be restored faithfully (the host-side state
+    /// cannot sensibly be replayed into N forks), so we close them
+    /// before serializing and tell the restored guest with the same
+    /// event the virtio spec provides for transport reset.
+    pub fn drop_live_connections(&mut self) {
+        self.table.clear_connections();
+        self.outbound.clear();
+        self.inbound.clear();
+        self.pending_transport_reset = true;
+    }
+
+    /// `true` when this device has no in-flight state that would make
+    /// a snapshot unsafe: no pending inbound/outbound packets, no
+    /// pending notification or interrupt. Live connections are no
+    /// longer a blocker — the snapshot path calls
+    /// [`drop_live_connections`](Self::drop_live_connections) and
+    /// relies on `VIRTIO_VSOCK_EVENT_TRANSPORT_RESET` to tell the
+    /// restored guest what happened. See
+    /// `docs/vsock-snapshot-design.md`.
     pub fn is_quiescent(&self) -> bool {
-        self.transport.is_quiescent()
-            && self.table.is_empty()
-            && self.outbound.is_empty()
-            && self.inbound.is_empty()
-            && self
-                .rx
-                .as_ref()
-                .is_none_or(|q| q.next_avail_idx() == 0 && q.next_used_idx() == 0)
-            && self
-                .tx
-                .as_ref()
-                .is_none_or(|q| q.next_avail_idx() == 0 && q.next_used_idx() == 0)
+        self.transport.is_quiescent() && self.outbound.is_empty() && self.inbound.is_empty()
     }
 
     /// Serializable snapshot of the device. Panics when the device
     /// is not quiescent — the host-side caller must enforce the
-    /// check before serializing; a non-quiescent snapshot would
-    /// silently drop in-flight state. A hard `assert!` (not
-    /// `debug_assert!`) is used deliberately so release builds
-    /// also catch a caller that skips the gate.
+    /// check before serializing (and typically call
+    /// [`drop_live_connections`](Self::drop_live_connections) first
+    /// to close any in-flight sockets). A hard `assert!` (not
+    /// `debug_assert!`) is used deliberately so release builds also
+    /// catch a caller that skips the gate.
     pub fn snapshot(&self) -> VsockDeviceSnapshot {
         assert!(
             self.is_quiescent(),
@@ -322,37 +407,96 @@ impl VsockDevice {
             table_config: *self.table.config(),
             listening: self.table.listening_ports(),
             transport: self.transport.snapshot(),
+            rx_cursors: self.rx.as_ref().map(QueueCursors::from_queue),
+            tx_cursors: self.tx.as_ref().map(QueueCursors::from_queue),
+            evt_cursors: self.evt.as_ref().map(QueueCursors::from_queue),
+            pending_transport_reset: self.pending_transport_reset,
         }
     }
 
     /// Reconstruct a device from a snapshot. The device returned has
-    /// no live connections, no pending packets, and its queues are
-    /// rebuilt lazily from the transport's queue configs when the
-    /// driver kicks them. Listener ports from the snapshot are
-    /// restored so a reconnecting guest-agent can hit the same port
-    /// post-fork.
+    /// no live connections, no pending payloads, and its queues are
+    /// rebuilt from the captured cursors + the transport's queue
+    /// configs. Listener ports from the snapshot are restored so a
+    /// reconnecting guest-agent can hit the same port post-fork. Any
+    /// `pending_transport_reset` flag the snapshot carried is
+    /// preserved so the restored device delivers the event on its
+    /// next `process`.
     pub fn from_snapshot(snap: VsockDeviceSnapshot) -> Result<Self, &'static str> {
         let mut device = Self::new(snap.guest_cid, snap.table_config);
         device.transport.restore_from_snapshot(snap.transport)?;
         for port in snap.listening {
             device.table.listen(port);
         }
+        device.pending_transport_reset = snap.pending_transport_reset;
+        if let Some(c) = snap.rx_cursors {
+            if let Some(cfg) = device.transport.queue(RX_QUEUE) {
+                device.rx = crate::SplitQueue::with_cursors(cfg, c.next_avail, c.next_used);
+            }
+        }
+        if let Some(c) = snap.tx_cursors {
+            if let Some(cfg) = device.transport.queue(TX_QUEUE) {
+                device.tx = crate::SplitQueue::with_cursors(cfg, c.next_avail, c.next_used);
+            }
+        }
+        if let Some(c) = snap.evt_cursors {
+            if let Some(cfg) = device.transport.queue(EVT_QUEUE) {
+                device.evt = crate::SplitQueue::with_cursors(cfg, c.next_avail, c.next_used);
+            }
+        }
         Ok(device)
     }
 }
 
-/// Serializable snapshot of a [`VsockDevice`]. Captures only state
-/// that is both device-side (not in guest memory) and non-derivable
-/// from an empty-connection restore. Intentionally omits the
-/// outbound/inbound deques, the connection table's live
-/// connections, and the queue cursors — the snapshot path requires
-/// a quiescent device so those are all empty/zero.
+/// Serializable snapshot of a [`VsockDevice`]. Captures the
+/// listener set, the transport's MMIO registers, and the per-queue
+/// consumer cursors. Live connections and the outbound/inbound
+/// deques are intentionally dropped at snapshot time via
+/// [`VsockDevice::drop_live_connections`]; the restored device
+/// raises `VIRTIO_VSOCK_EVENT_TRANSPORT_RESET` so the guest kernel
+/// closes the matching sockets.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct VsockDeviceSnapshot {
     guest_cid: u64,
     table_config: crate::TableConfig,
     listening: Vec<u32>,
     transport: crate::mmio::MmioTransportSnapshot,
+    /// rx / tx / event queue cursors. `None` on queues the driver
+    /// never marked ready. `#[serde(default)]` so snapshots written
+    /// before slice 2 still deserialize (no queue cursor state ↔
+    /// slice-1 quiescent snapshot ↔ fresh cursors on restore).
+    #[serde(default)]
+    rx_cursors: Option<QueueCursors>,
+    #[serde(default)]
+    tx_cursors: Option<QueueCursors>,
+    #[serde(default)]
+    evt_cursors: Option<QueueCursors>,
+    /// Whether the snapshot was taken with a pending transport-reset
+    /// event (true for every slice-2 snapshot of a VM that had live
+    /// connections). Also `#[serde(default)]` for forward-compat.
+    #[serde(default)]
+    pending_transport_reset: bool,
+}
+
+/// Per-queue consumer cursor pair captured at snapshot time and
+/// restored on `from_snapshot` so the device's view of the rings
+/// matches the guest driver's. The guest driver's cursors live in
+/// guest memory, which is restored verbatim with the memory image;
+/// if the device cursors drifted the device would double-consume or
+/// starve.
+#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
+pub struct QueueCursors {
+    next_avail: u16,
+    next_used: u16,
+}
+
+impl QueueCursors {
+    fn from_queue(q: &crate::SplitQueue) -> Self {
+        Self {
+            next_avail: q.next_avail_idx(),
+            next_used: q.next_used_idx(),
+        }
+    }
 }
 
 impl VsockDeviceSnapshot {
@@ -745,6 +889,92 @@ mod tests {
         let mut d = dev();
         d.listen(1024);
         assert!(d.is_quiescent());
+    }
+
+    // ---- Event queue (TRANSPORT_RESET) ----------------------------------
+
+    const EVT_DESC: u64 = 0x3000;
+    const EVT_AVAIL: u64 = 0x3200;
+    const EVT_USED: u64 = 0x3300;
+    const EVT_BUF: u64 = 0x8000;
+
+    /// Variant of `bring_up` that also programs the event queue
+    /// (needed for TRANSPORT_RESET delivery tests).
+    fn bring_up_with_evt(dev: &mut VsockDevice) {
+        bring_up(dev);
+        // Select & program evt (queue 2). Status is already DRIVER_OK,
+        // so the device will pick the queue up on the next sync.
+        dev.mmio_write(mmio_off::QUEUE_SEL, 4, EVT_QUEUE as u64);
+        dev.mmio_write(mmio_off::QUEUE_NUM, 4, u64::from(QSIZE));
+        dev.mmio_write(mmio_off::QUEUE_DESC_LOW, 4, EVT_DESC);
+        dev.mmio_write(mmio_off::QUEUE_DRIVER_LOW, 4, EVT_AVAIL);
+        dev.mmio_write(mmio_off::QUEUE_DEVICE_LOW, 4, EVT_USED);
+        dev.mmio_write(mmio_off::QUEUE_READY, 4, 1);
+    }
+
+    /// Post a writable 4-byte buffer onto the event queue.
+    fn post_evt_buffer(ram: &FakeRam, idx: u16) {
+        let addr = EVT_BUF + u64::from(idx) * 16;
+        write_desc(ram, EVT_DESC, u64::from(idx), addr, 4, /* WRITE */ 2);
+        publish_avail(ram, EVT_AVAIL, u64::from(idx % QSIZE as u16), idx, idx + 1);
+    }
+
+    #[test]
+    fn queue_transport_reset_delivers_four_le_zero_into_event_queue() {
+        let ram = FakeRam::new(0x10000);
+        let mut d = dev();
+        bring_up_with_evt(&mut d);
+        post_evt_buffer(&ram, 0);
+
+        d.queue_transport_reset();
+        assert!(d.transport_reset_pending(), "pending before process");
+
+        let irq = d.process(&ram).unwrap();
+        assert!(irq, "an event-queue completion should assert IRQ");
+        assert!(
+            !d.transport_reset_pending(),
+            "pending cleared after delivery"
+        );
+        assert_eq!(used_idx(&ram, EVT_USED), 1);
+        // Device wrote the 4-byte VIRTIO_VSOCK_EVENT_TRANSPORT_RESET
+        // (id = 0) into the descriptor buffer.
+        assert_eq!(ram.peek(EVT_BUF, 4), vec![0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn queue_transport_reset_stays_pending_without_an_event_buffer() {
+        let ram = FakeRam::new(0x10000);
+        let mut d = dev();
+        bring_up_with_evt(&mut d);
+        // No evt buffer posted — the request has to stay pending.
+        d.queue_transport_reset();
+        let irq = d.process(&ram).unwrap();
+        assert!(!irq, "no buffer, no completion");
+        assert!(d.transport_reset_pending(), "stays pending until buffer");
+        assert_eq!(used_idx(&ram, EVT_USED), 0);
+    }
+
+    #[test]
+    fn drop_live_connections_clears_table_and_queues_reset() {
+        let ram = FakeRam::new(0x10000);
+        let mut d = dev();
+        bring_up(&mut d);
+        d.listen(1024);
+        // Drive an inbound Request → Response establishes a connection.
+        post_rx_buffer(&ram, 0, 128);
+        post_tx(&ram, 0, &guest_pkt(VsockOp::Request, 5000, 1024, 0), &[]);
+        // Drive the Request/Response exchange; a second rx buffer lets
+        // the Response drain, so no outbound packet is left behind.
+        d.process(&ram).unwrap();
+        post_rx_buffer(&ram, 1, 128);
+        d.process(&ram).unwrap();
+        assert!(
+            d.established_connection().is_some(),
+            "expected an established connection after the Request/Response"
+        );
+        d.drop_live_connections();
+        assert!(d.established_connection().is_none());
+        assert!(d.transport_reset_pending());
     }
 
     #[test]
