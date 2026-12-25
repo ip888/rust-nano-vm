@@ -1,5 +1,13 @@
 # Monetisation strategy
 
+> **Note (2026-12-25):** the ICP and offering tables below reflect
+> the Java-only pivot of 2026-09-21. The project has since moved
+> to a **hybrid direction** (AI-agent sandbox API as primary, Java
+> as secondary on the same engine) — see `CLAUDE.md § Product
+> direction` and `docs/STAGES.md § Stage 10`. Treat the Java ICP
+> material here as reference until this doc is rewritten in its
+> own PR.
+
 A plan for turning `rust-nano-vm` into revenue. The product is
 ready-enough technically: the engine, SDKs, Testcontainers
 driver, Helm chart and Kubernetes operator all exist; `v0.0.3`
