@@ -197,6 +197,96 @@ impl TapDevice {
         })
     }
 
+    /// Attach to an already-existing persistent TAP interface.
+    ///
+    /// Opens `/dev/net/tun` and issues `TUNSETIFF` with
+    /// `IFF_TAP | IFF_NO_PI` **without** `IFF_TUN_EXCL`, so the
+    /// kernel binds this new fd to the existing interface rather
+    /// than refusing with `EBUSY`. This is the path used by
+    /// `vm_core::host_netsetup::NetworkSandbox` plumbing: the
+    /// sandbox creates a persistent TAP via `ip tuntap add` and
+    /// loads the nft ruleset *before* the VM runtime is built;
+    /// `attach` then hands the virtio-net device a usable fd.
+    ///
+    /// # Errors
+    ///
+    /// Same shape as [`Self::open`]: invalid name, `/dev/net/tun`
+    /// missing, missing `CAP_NET_ADMIN`, or no such interface
+    /// (`ENODEV`). Any ioctl error after a successful open closes
+    /// the fd via `Drop` on the local `File`.
+    pub fn attach(name: &str) -> Result<Self> {
+        if name.is_empty() || name.len() >= IFNAMSIZ {
+            return Err(VirtioNetError::InvalidIfName {
+                name: name.to_string(),
+                reason: "must be 1..15 bytes",
+            });
+        }
+        if name.as_bytes().contains(&0) {
+            return Err(VirtioNetError::InvalidIfName {
+                name: name.to_string(),
+                reason: "contains interior NUL",
+            });
+        }
+        let cname = CString::new(name).map_err(|_| VirtioNetError::InvalidIfName {
+            name: name.to_string(),
+            reason: "contains interior NUL",
+        })?;
+
+        // Zero-init ifreq, then IFF_TAP | IFF_NO_PI ONLY — no
+        // IFF_TUN_EXCL: we want to bind to an existing interface.
+        let mut ifr: Ifreq = unsafe { mem::zeroed() };
+        ifr.ifr_flags = IFF_TAP | IFF_NO_PI;
+        for (i, &b) in cname.as_bytes().iter().enumerate() {
+            ifr.ifr_name[i] = b as libc::c_char;
+        }
+
+        let path = CString::new("/dev/net/tun").expect("no NUL");
+        let flags = libc::O_RDWR | libc::O_NONBLOCK | libc::O_CLOEXEC;
+        // SAFETY: `path` outlives the call; standard POSIX flags.
+        let fd = unsafe { libc::open(path.as_ptr(), flags) };
+        if fd < 0 {
+            return Err(VirtioNetError::Io(std::io::Error::last_os_error()));
+        }
+        // SAFETY: fresh owned fd; wrap in File so early return closes.
+        let file = unsafe { File::from_raw_fd(fd) };
+
+        // SAFETY: TUNSETIFF expects *mut ifreq; our layout matches.
+        let rc = unsafe { libc::ioctl(file.as_raw_fd(), TUNSETIFF, &mut ifr as *mut _) };
+        if rc < 0 {
+            let err = std::io::Error::last_os_error();
+            return Err(VirtioNetError::Io(err));
+        }
+        Ok(Self {
+            file: Mutex::new(file),
+            name: name.to_string(),
+        })
+    }
+
+    /// Wrap an already-opened TUN/TAP file descriptor.
+    ///
+    /// Used when the fd is opened by another part of the plumbing
+    /// (e.g. passed across a `clone(2)` boundary). The fd must
+    /// already have had `TUNSETIFF` issued on it — this constructor
+    /// does no ioctl itself, so it needs no capabilities.
+    ///
+    /// Takes `OwnedFd` so the wrapper owns the lifetime: on `Drop`
+    /// the fd is closed. The returned `TapDevice` is interchangeable
+    /// with one produced by [`Self::open`] or [`Self::attach`].
+    pub fn from_owned_fd(name: String, fd: std::os::fd::OwnedFd) -> Self {
+        use std::os::fd::FromRawFd;
+        use std::os::fd::IntoRawFd;
+        let raw = fd.into_raw_fd();
+        // SAFETY: `raw` comes from `OwnedFd`'s own `IntoRawFd` and
+        // is therefore a valid, owned fd we have exclusive access
+        // to; constructing `File` transfers ownership so Drop closes
+        // it exactly once.
+        let file = unsafe { File::from_raw_fd(raw) };
+        Self {
+            file: Mutex::new(file),
+            name,
+        }
+    }
+
     /// The interface name Linux created (matches the argument to
     /// [`Self::open`]). Handy for logs and for `ip link set …`
     /// commands the host-side setup runs later.

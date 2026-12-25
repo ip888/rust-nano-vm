@@ -390,6 +390,49 @@ impl NetworkSandbox {
     }
 }
 
+/// Scan the host for orphaned `nvt-*` TAP interfaces left over from
+/// a previous nanovm run (e.g. after SIGKILL skipped Drop).
+///
+/// Reads `/proc/net/dev` — a per-netns kernel interface, so the
+/// scan sees only the current netns's interfaces (unlike
+/// `/sys/class/net`, whose sysfs mount is shared with the init
+/// netns on most setups and would return the wrong answer under
+/// `unshare -n`). No stdout capture through [`HostCommandRunner`]
+/// is needed. The matching nftables table for each `nvt-<id>` is
+/// `nanovm_<id>`; tables whose interface is already gone would be
+/// missed here, but our contract says the two always exist
+/// together, and the strict prefix check in
+/// [`reap_orphans_from_lists`] prevents any mis-identification
+/// from deleting unrelated state.
+///
+/// Returns `(tap_ifaces, nft_tables)`, ready to pass to
+/// [`reap_orphans_from_lists`]. Interfaces created by the current
+/// (still-live) process are included — the caller is responsible
+/// for calling this **before** creating its own sandboxes, as the
+/// documentation on [`reap_orphans_from_lists`] says.
+#[cfg(target_os = "linux")]
+pub fn scan_orphan_candidates() -> std::io::Result<(Vec<String>, Vec<String>)> {
+    let content = std::fs::read_to_string("/proc/net/dev")?;
+    let mut ifaces = Vec::new();
+    let mut tables = Vec::new();
+    for line in content.lines() {
+        // `/proc/net/dev` format: two header lines, then one row per
+        // interface in the form `   <name>: <stats...>`. Parse by
+        // the colon separator.
+        let Some((head, _)) = line.split_once(':') else {
+            continue;
+        };
+        let name = head.trim();
+        if !name.starts_with(IFACE_PREFIX) {
+            continue;
+        }
+        let id = &name[IFACE_PREFIX.len()..];
+        tables.push(format!("{TABLE_PREFIX}{id}"));
+        ifaces.push(name.to_string());
+    }
+    Ok((ifaces, tables))
+}
+
 impl Drop for NetworkSandbox {
     fn drop(&mut self) {
         if !self.torn_down {
