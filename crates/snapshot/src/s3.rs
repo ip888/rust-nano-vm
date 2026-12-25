@@ -580,6 +580,43 @@ impl SnapshotStore for S3SnapshotStore {
             format!("s3://{}/{}", self.bucket, self.prefix)
         }
     }
+
+    fn size_bytes(&self, snap_id: SnapshotIdNum) -> Result<u64, StoreError> {
+        self.runtime.block_on(async {
+            // Resolve the committed prefix via the commit marker — the
+            // same path get()/delete() use — so a snapshot that is
+            // uploaded but not yet committed reads as NotFound. That
+            // matches FsSnapshotStore::size_bytes (which only counts
+            // committed snap dirs) and keeps the admission cap from
+            // pre-charging an in-flight publish.
+            let committed = self.committed_snapshot(snap_id).await?;
+            let mut total: u64 = 0;
+            let mut continuation: Option<String> = None;
+            loop {
+                let mut req = self
+                    .client
+                    .list_objects_v2()
+                    .bucket(&self.bucket)
+                    .prefix(committed.prefix.clone());
+                if let Some(token) = continuation {
+                    req = req.continuation_token(token);
+                }
+                let resp = req
+                    .send()
+                    .await
+                    .map_err(|e| sdk_to_store_err("list snapshot artifacts for size", e))?;
+                for object in resp.contents() {
+                    let size = object.size().unwrap_or(0).max(0) as u64;
+                    total = total.saturating_add(size);
+                }
+                continuation = resp.next_continuation_token().map(|s| s.to_string());
+                if continuation.is_none() {
+                    break;
+                }
+            }
+            Ok(total)
+        })
+    }
 }
 
 /// Translate an SDK error into a [`StoreError`]. Today we
