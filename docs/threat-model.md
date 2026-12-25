@@ -431,29 +431,29 @@ block; "Low" is hygiene.
   needs a real-KVM host to validate the `ioctl` allow-set before
   it ships.
 - **G2 — The VMM UID is the operator's service UID, not a per-VM
-  UID.** _Partial — per-VM UID lands with #350, rootfs isolation
-  still open._ The jailer does not drop privilege to a per-VM UID
-  or chroot the worker, so every VMM on the host shares one Unix
-  identity. Compromise of one VMM's user-space lets the attacker
-  read every other VMM's snapshot files and sockets. Mitigation
-  plan: run each `nanovm-vmm-child` under a dynamic UID
-  (DynamicUser= under systemd, or a user-namespace shim in the
-  jailer) and `chroot` or `pivot_root` into a per-VM rootfs. The
-  seccomp filter currently blocks `chroot`/`pivot_root` for the
-  VMM, so the jailer will have to do this before the filter is
-  installed.
+  UID.** _Addressed in code (#350 + #361); operator work still
+  needed to deploy it._ The jailer did not drop privilege to a
+  per-VM UID or chroot the worker, so every VMM on the host
+  shared one Unix identity. Mitigation plan: run each
+  `nanovm-vmm-child` under a dynamic UID (DynamicUser= under
+  systemd, or a user-namespace shim in the jailer) and `chroot`
+  or `pivot_root` into a per-VM rootfs. The seccomp filter
+  currently blocks `chroot`/`pivot_root` for the VMM, so the
+  jailer has to do this before the filter is installed.
 
-  _Status as of PR #350:_ `nanovm-jailer` now accepts
-  `--run-as-uid` / `--run-as-gid` and drops to those before
-  `execve`. When the jailer runs as root, Rust's stdlib also
-  calls `setgroups(0, NULL)` so the worker loses the operator's
-  supplementary groups (`library/std/src/sys/pal/unix/process/
-  process_unix.rs` in 1.100.1). A known consequence is that the
-  worker also loses membership in the `kvm` group — operators
-  must pass the kvm group via `--run-as-gid` on a typical
-  `root:kvm 660 /dev/kvm`. `chroot` / `pivot_root` into a per-VM
-  rootfs still needs design (where the rootfs lives, how it is
-  built, how it interacts with the snapshot restore path).
+  _Status as of PRs #350 + #361:_ `nanovm-jailer` accepts
+  `--run-as-uid` / `--run-as-gid` / `--chroot-dir` and performs
+  `chroot(2)` then `setgid`/`setuid` before `execve`. When the
+  jailer runs as root, Rust's stdlib also calls
+  `setgroups(0, NULL)` so the worker loses the operator's
+  supplementary groups. A known consequence is that the worker
+  loses membership in the `kvm` group — operators must pass the
+  kvm group via `--run-as-gid` on a typical `root:kvm 660
+  /dev/kvm`. The chroot is `chroot(2)`, not `pivot_root(2)`;
+  combined with the UID drop (which strips `CAP_SYS_CHROOT`
+  from the worker) this closes the "worker reads sibling
+  snapshots by path" half of G2. Full mount-namespace isolation
+  (`CLONE_NEWNS` + `pivot_root`) is a separate follow-up.
 - **G3 — Seccomp is off by default.** _Still open — pending
   real-KVM validation._ Every operator must remember to set
   `NANOVM_SECCOMP=1`. Mitigation plan: flip the default to `on`
@@ -479,14 +479,66 @@ block; "Low" is hygiene.
   and the `post_fork_reseed` hook now actually runs on forks of
   such snapshots. The common "boot → snapshot before the agent
   connects → fork" path is covered end-to-end.
-  **Remaining gap:** live-connection snapshots (serializing the
-  `ConnectionTable`, packet deques and queue cursors mid-flight)
-  are still refused with a clear message. A VMGenID virtio-mmio
-  device is also a planned follow-up as defence in depth, so the
-  kernel-CRNG half of G4 has a zero-RTT path independent of the
-  agent. See `docs/fork-entropy-design.md` for the full design.
-  Section 6.4 remains the tenant contract until live-connection
-  snapshots land.
+  **Fail-closed seal:** `VmConfig::require_fork_entropy_seal`
+  defaults to `true`, so a `restore()` whose `ReseedEntropy` +
+  `NotifyFork` RPCs do not complete tears the VM down and
+  surfaces a `VmError::Backend("post-fork entropy seal failed…")`,
+  so no caller can interact with — exec into, read from — a
+  fork whose seal did not land. Note this does not shrink the
+  pre-seal window itself: the vCPU is spawned before the reseed
+  runs, so the guest kernel and any init that races the agent's
+  vsock connect can still observe pre-snapshot bytes until the
+  RPCs land. Narrowing that window is the job of the planned
+  VMGenID virtio-mmio device (zero-RTT kernel-CRNG reseed) and
+  of the `java-fork-hook` for userspace PRNGs. The opt-out
+  (`false`) is for lab harnesses only and is logged loudly.
+
+  **What is proven and what is unproven.** The fail-closed half
+  of the seal is exercised by `crates/vm-kvm/tests/g4_fork_entropy_seal_boot.rs`
+  (`restore_fails_closed_when_post_fork_reseed_cannot_land`).
+  The happy-path half — that two forks of the same snapshot see
+  different `/dev/urandom` bytes — is **unproven on main
+  today**: slice-1 of Option A still refuses `snapshot()` on a
+  VM with a live vsock connection (`virtio_vsock::VsockDevice::is_quiescent`
+  returns false when the agent is connected), so the acceptance
+  check cannot run end-to-end. The matching cargo test case is
+  `#[ignore]`-gated with that reason and also panics on the
+  slice-1 refusal, so neither a default run nor an explicit
+  `--ignored` run can read as a passing proof.
+
+  **Blast radius for cloud use.** The quiescence requirement
+  previously blocked the warm-sandbox fork flow (snapshot a VM
+  whose agent is connected and serving exec RPCs, then fork off
+  that snapshot): the agent connects on boot and kept the vsock
+  table non-empty, so no post-boot `POST /v1/vms/:id/snapshot`
+  on such a VM succeeded. **Option A slice 2** now takes the
+  Firecracker-style path (see `docs/vsock-snapshot-design.md`):
+  at snapshot time the host closes live vsock connections, keeps
+  listeners, and queues `VIRTIO_VSOCK_EVENT_TRANSPORT_RESET`
+  into the event queue (queue 2); on restore the host delivers
+  that event before the vCPU runs, the guest agent sees its
+  session end, re-enters the reconnect loop added by PR #385 and
+  re-establishes the control connection in the fork. The
+  quiescence check is correspondingly narrowed — it still rejects
+  pending host→guest packets or interrupts, but no longer
+  requires the connection table to be empty. Snapshotting a warm
+  sandbox with a connected agent therefore succeeds end-to-end
+  on main, up to proof on real KVM (see below).
+  **Remaining gap:** a VMGenID virtio-mmio device is still a
+  planned follow-up as defence in depth, so the kernel-CRNG half
+  of G4 has a zero-RTT path independent of the agent, and the
+  Java fork hook covers in-process generators that do not
+  re-read the OS CRNG per draw. See `docs/fork-entropy-design.md`
+  for the full design. Section 6.4 remains the tenant contract
+  until both land and are verified on real KVM.
+
+  **What slice 2 still needs real KVM to prove.** The design
+  and the unit tests cover the host-side state machine, but the
+  end-to-end proof — that `two_forks_see_different_urandom_bytes`
+  passes on a warm snapshot, and that the agent reconnects after
+  the TRANSPORT_RESET event — must run on Ihor's laptop (no
+  `/dev/kvm` in the sandbox container or CI). That hand-off is
+  tracked in the thread "Verify real KVM on the laptop".
 - **G15 — Auth-off mode grants anonymous callers `Admin`.**
   _Status: **RESOLVED** by [PR #351](https://github.com/ip888/rust-nano-vm/pull/351) (merged 2026-12-23)._
   When `NANOVM_API_TOKENS` is empty (common for local dev, and the
@@ -642,6 +694,9 @@ block; "Low" is hygiene.
   argument-level filtering, G2's rootfs isolation, and G3's
   default-on flip are still open and need a real-KVM host to
   validate.
+- 2026-12-24: PR #361 adds `--chroot-dir` to the jailer; together
+  with #350 this covers G2 in code. Operators still have to
+  build the per-VM rootfs and allocate UIDs.
 - 2026-12-23: G6 (constant-time token compare), G15 (fail-closed on
   empty `NANOVM_API_TOKENS`) and G16 (`Developer` floor on the mutating
   route set) **resolved** by [PR #351](https://github.com/ip888/rust-nano-vm/pull/351)

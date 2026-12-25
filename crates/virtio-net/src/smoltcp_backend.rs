@@ -223,6 +223,11 @@ pub struct SmoltcpBackend {
     /// [`write_frame`]: NetworkBackend::write_frame
     /// [`with_config_and_rx_waker`]: SmoltcpBackend::with_config_and_rx_waker
     rx_waker: RxWaker,
+    /// Optional per-sandbox usage counters. When set,
+    /// `read_frame` adds host→guest frame bytes to `rx_bytes` and
+    /// `write_frame` adds guest→host frame bytes to `tx_bytes`.
+    /// The control plane's billing loop reads from the same `Arc`.
+    counters: Mutex<Option<std::sync::Arc<vm_core::NetworkUsageCounters>>>,
 }
 
 // Manual Debug because `Arc<dyn Fn>` is not Debug.
@@ -564,7 +569,27 @@ impl SmoltcpBackend {
                 epoch: HostInstant::now(),
             }),
             rx_waker: noop_rx_waker(),
+            counters: Mutex::new(None),
         }
+    }
+
+    /// Install per-sandbox usage counters. From this point on,
+    /// `read_frame` adds host→guest frame bytes to `rx_bytes` and
+    /// `write_frame` adds guest→host frame bytes to `tx_bytes` on
+    /// the given `Arc<NetworkUsageCounters>`. Passing a counter that
+    /// is already shared with the control plane makes the sandbox's
+    /// byte usage visible to billing in constant time.
+    pub fn set_counters(&self, counters: std::sync::Arc<vm_core::NetworkUsageCounters>) {
+        *self.counters.lock().expect("counters mutex poisoned") = Some(counters);
+    }
+
+    /// Returns a clone of the installed counters, or `None` if none
+    /// has been installed yet.
+    pub fn counters(&self) -> Option<std::sync::Arc<vm_core::NetworkUsageCounters>> {
+        self.counters
+            .lock()
+            .expect("counters mutex poisoned")
+            .clone()
     }
 
     /// Same as [`with_config`](SmoltcpBackend::with_config) but also
@@ -861,6 +886,10 @@ impl NetworkBackend for SmoltcpBackend {
                 }
                 let n = frame.len().min(buf.len());
                 buf[..n].copy_from_slice(&frame[..n]);
+                drop(state);
+                if let Some(c) = self.counters() {
+                    c.add_rx(n as u64);
+                }
                 Ok(n)
             }
         }
@@ -891,6 +920,9 @@ impl NetworkBackend for SmoltcpBackend {
             state.device.guest_to_stack.push_back(frame.to_vec());
             state.poll_and_echo();
         } // mutex guard dropped here
+        if let Some(c) = self.counters() {
+            c.add_tx(frame.len() as u64);
+        }
         self.notify_rx_available();
         Ok(())
     }
@@ -1647,5 +1679,40 @@ mod tests {
             PAYLOAD,
             "echoed payload must match (got {received:?})",
         );
+    }
+
+    #[test]
+    fn counters_track_frame_bytes_in_both_directions() {
+        use std::sync::Arc;
+        let backend = SmoltcpBackend::new();
+        let counters = Arc::new(vm_core::NetworkUsageCounters::default());
+        backend.set_counters(counters.clone());
+
+        // A synthetic outbound frame pushed through the phy so
+        // `read_frame` returns something without needing a real
+        // smoltcp TCP exchange. The counter gets the actual byte
+        // count copied to the guest.
+        backend.inject_outbound_frame_for_test(vec![0xaa; 64]);
+        let mut rx_buf = [0u8; 128];
+        let n = backend.read_frame(&mut rx_buf).unwrap();
+        assert_eq!(n, 64);
+        assert_eq!(counters.rx_bytes(), 64);
+
+        // write_frame counts the whole handed-in frame as tx.
+        let frame = [0xbb; 48];
+        backend.write_frame(&frame).unwrap();
+        assert_eq!(counters.tx_bytes(), 48);
+    }
+
+    #[test]
+    fn counters_absent_is_no_op() {
+        // No counters installed — read_frame / write_frame must not
+        // panic or hold a lock.
+        let backend = SmoltcpBackend::new();
+        backend.inject_outbound_frame_for_test(vec![0xcc; 32]);
+        let mut rx_buf = [0u8; 64];
+        assert_eq!(backend.read_frame(&mut rx_buf).unwrap(), 32);
+        backend.write_frame(&[0xdd; 16]).unwrap();
+        assert!(backend.counters().is_none());
     }
 }

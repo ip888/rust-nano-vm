@@ -136,6 +136,10 @@ pub struct AppState {
     /// Read once at startup from `NANOVM_DEFAULT_*` env vars. Empty by
     /// default so existing tests + mock deploys keep working.
     vm_defaults: crate::api::VmConfigDefaults,
+    /// Per-org hard caps (concurrent VMs). Read from env at startup
+    /// via [`crate::org_limits::OrgLimits::from_env`]; default is
+    /// unlimited so existing deployments keep working byte-for-byte.
+    org_limits: crate::org_limits::OrgLimits,
 }
 
 impl std::fmt::Debug for AppState {
@@ -186,6 +190,7 @@ impl AppState {
             #[cfg(feature = "billing")]
             billing: None,
             vm_defaults: crate::api::VmConfigDefaults::default(),
+            org_limits: crate::org_limits::OrgLimits::from_env(),
         }
     }
 
@@ -195,6 +200,13 @@ impl AppState {
     /// on a KVM image with bundled kernel + rootfs.
     pub fn with_vm_defaults(mut self, defaults: crate::api::VmConfigDefaults) -> Self {
         self.vm_defaults = defaults;
+        self
+    }
+
+    /// Install per-org hard caps (concurrent VMs). Default is
+    /// unlimited; use this in tests to avoid env juggling.
+    pub fn with_org_limits(mut self, limits: crate::org_limits::OrgLimits) -> Self {
+        self.org_limits = limits;
         self
     }
 
@@ -577,6 +589,7 @@ pub fn router() -> Router<AppState> {
     Router::new()
         .route("/healthz", get(healthz))
         .route("/readyz", get(readyz))
+        .route("/status", get(status))
         .route("/openapi.json", get(openapi))
         // /metrics is on the outer router (no auth). Operators that don't
         // want it publicly reachable should bind to 127.0.0.1 or restrict
@@ -708,6 +721,21 @@ async fn healthz() -> &'static str {
     "ok"
 }
 
+/// `GET /status` — unauthenticated public-status surface. Returns a
+/// stable, non-fingerprinting JSON shape a public status page or
+/// uptime monitor can consume without a bearer. No crate version,
+/// no backend label — those live under `/v1/health` behind auth.
+/// Covers production-readiness.md §5.5 at the API layer; the
+/// static page that renders this lives in web/ and is not part of
+/// the control plane.
+async fn status(State(state): State<AppState>) -> Json<serde_json::Value> {
+    Json(serde_json::json!({
+        "ok": true,
+        "uptime_secs": state.start_instant.elapsed().as_secs(),
+        "started_at": state.started_at,
+    }))
+}
+
 /// `GET /readyz` — readiness. Unauthenticated like `/healthz`. Returns
 /// 503 with the failing paths when a configured persistent directory
 /// stops being writable; 200 when none are configured (or all pass).
@@ -761,6 +789,7 @@ async fn create_vm(
     body: Result<Json<CreateVmRequest>, JsonRejection>,
 ) -> Result<(StatusCode, Json<VmHandleDto>), ApiError> {
     require_role(role, Role::Developer)?;
+    let _vm_slot = state.org_limits.enforce_vm_cap(&state.ownership, &org)?;
     let Json(req) = body?;
     // Server-side defaults (from `NANOVM_DEFAULT_*`) fill any field the
     // request left unset. For `kernel`/`rootfs` a set field wins over
@@ -773,6 +802,7 @@ async fn create_vm(
     state.vm_defaults.apply_to(&mut cfg);
     let handle = state.hypervisor.create_vm(&cfg)?;
     state.ownership.record_vm(handle.id, org.clone());
+    _vm_slot.consume();
     state.record_endpoints(&handle);
     if let Some(recovery) = state.recovery_store() {
         if let Err(error) = recovery.record_cold_vm(handle.id, cfg, handle.state, &org) {
@@ -1110,6 +1140,9 @@ async fn snapshot_vm(
     let Path(id) = id?;
     let vm_id = VmId(id);
     state.ownership.require_vm_access(vm_id, &org)?;
+    let _snap_slot = state
+        .org_limits
+        .enforce_snapshot_cap(&state.ownership, &org)?;
     // Body is optional. Empty (legacy callers) → default request.
     // Otherwise must parse as SnapshotRequest JSON, mirroring the
     // BadJson envelope shape used by the rest of the API.
@@ -1161,6 +1194,7 @@ async fn snapshot_vm(
             });
         }
     }
+    _snap_slot.consume();
     Ok((StatusCode::CREATED, Json(dto)))
 }
 
@@ -1174,10 +1208,12 @@ async fn restore_snapshot(
     let Path(id) = id?;
     let snap_id = SnapshotId(id);
     state.ownership.require_snapshot_access(snap_id, &org)?;
+    let _vm_slot = state.org_limits.enforce_vm_cap(&state.ownership, &org)?;
     let operation = state.snapshot_operation(snap_id);
     let _guard = operation.lock_owned().await;
     let handle = state.hypervisor.restore(snap_id)?;
     state.ownership.record_vm(handle.id, org.clone());
+    _vm_slot.consume();
     state.record_endpoints(&handle);
     if let Some(recovery) = state.recovery_store() {
         if let Err(error) = recovery.record_snapshot_vm(handle.id, snap_id, handle.state, &org) {
@@ -1259,18 +1295,26 @@ async fn fork_snapshot(
             retry_after_secs,
         });
     }
+    // Concurrent-VM cap runs AFTER dunning and the fork-quota so a
+    // past-due org at the cap gets the more informative 402, and a
+    // runaway bearer gets 429 from the per-token bucket (cheaper
+    // than the ownership-map count) before any cap lookup.
+    let _vm_slot = state.org_limits.enforce_vm_cap(&state.ownership, &org)?;
     let started = Instant::now();
     // Try the warm pool first — sub-millisecond pop when populated.
     // Disabled / empty pool falls straight through to the cold path,
     // which preserves prior behaviour for callers that never opted in.
+    let mut from_warm_pool = false;
     let handle = if let Some(h) = state.warm_pool.take(snap_id) {
         state.metrics.record_warm_hit();
+        from_warm_pool = true;
         h
     } else {
         state.metrics.record_warm_miss();
         state.hypervisor.restore(snap_id)?
     };
     state.ownership.record_vm(handle.id, org.clone());
+    _vm_slot.consume();
     state.record_endpoints(&handle);
     if let Some(recovery) = state.recovery_store() {
         if let Err(error) = recovery.record_snapshot_vm(handle.id, snap_id, handle.state, &org) {
@@ -1295,6 +1339,9 @@ async fn fork_snapshot(
         .map(token_fingerprint)
         .unwrap_or_else(|| "anonymous".to_owned());
     state.metrics.record_fork(&fp, org.as_str(), fork_ms);
+    if !from_warm_pool {
+        state.metrics.record_cold_fork_latency(fork_ms);
+    }
     if let Some(token) = bearer {
         let mut usage = state
             .fork_usage
