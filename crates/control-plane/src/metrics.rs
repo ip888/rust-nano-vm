@@ -20,6 +20,11 @@
 //!   `+Inf`, suitable for `histogram_quantile(0.95, …)`. Companion
 //!   to the sum/count pair; the three together are the full
 //!   histogram the Prometheus text format defines.
+//! - `nanovm_cold_fork_latency_ms_bucket{le="…"}` / `_sum` / `_count`
+//!   — the subset of the previous histogram restricted to cold-path
+//!   forks (those that fell through the warm pool to a real snapshot
+//!   restore). Lets Stage 9A alert on cold-start p95 ≤ 50 ms without
+//!   warm pops biasing the quantile toward zero.
 //! - `nanovm_fork_attempts_total{status="2xx"|"4xx"|"5xx"}` — every
 //!   `/fork` request classified by HTTP status class, so the
 //!   fork-success SLO can divide exactly rather than inferring the
@@ -104,6 +109,13 @@ pub struct Metrics {
     /// Prometheus-standard decade-and-change ladder that works both
     /// for sub-millisecond warm-pool pops and tens-of-ms cold restores.
     fork_latency_ms_bucket: [AtomicU64; FORK_LATENCY_BUCKETS_MS.len()],
+    /// Cold-path histogram: observations from forks that missed the
+    /// warm pool and paid the full snapshot restore. Separate ladder
+    /// so operators can SLO the cold-start claim without warm-pool
+    /// hits biasing the quantile.
+    cold_fork_latency_ms_sum: AtomicU64,
+    cold_fork_latency_ms_count: AtomicU64,
+    cold_fork_latency_ms_bucket: [AtomicU64; FORK_LATENCY_BUCKETS_MS.len()],
     /// Classified fork-attempt counter. Labels are HTTP status classes
     /// ("2xx", "4xx", "5xx"); cardinality is bounded by the filter in
     /// `record_fork_attempt`.
@@ -126,6 +138,19 @@ pub struct Metrics {
     /// Useful for the "how many customers am I actually gating?"
     /// dashboard tile.
     dunning_blocked_total: Mutex<HashMap<(String, String), u64>>,
+    /// Guest-originated TX bytes (host-side measurement), keyed by
+    /// org id. The sandbox's virtio-net backend feeds a
+    /// [`vm_core::NetworkUsageCounters`]; the lifecycle hook drains
+    /// the per-sandbox delta and adds it here before the sandbox is
+    /// reaped. Series: `nanovm_network_tx_bytes_total_by_org`.
+    network_tx_bytes_total_by_org: Mutex<HashMap<String, u64>>,
+    /// Guest-delivered RX bytes, keyed by org id. Same lifecycle as
+    /// TX. Series: `nanovm_network_rx_bytes_total_by_org`.
+    network_rx_bytes_total_by_org: Mutex<HashMap<String, u64>>,
+    /// Egress-gate refusals (connect attempts the policy denied),
+    /// keyed by org id. Same lifecycle as TX/RX. Series:
+    /// `nanovm_network_blocked_connections_total_by_org`.
+    network_blocked_connections_total_by_org: Mutex<HashMap<String, u64>>,
 }
 
 impl Default for Metrics {
@@ -139,11 +164,17 @@ impl Default for Metrics {
             fork_latency_ms_sum: AtomicU64::new(0),
             fork_latency_ms_count: AtomicU64::new(0),
             fork_latency_ms_bucket: std::array::from_fn(|_| AtomicU64::new(0)),
+            cold_fork_latency_ms_sum: AtomicU64::new(0),
+            cold_fork_latency_ms_count: AtomicU64::new(0),
+            cold_fork_latency_ms_bucket: std::array::from_fn(|_| AtomicU64::new(0)),
             fork_attempts_total: Mutex::default(),
             warm_pool_hits: AtomicU64::new(0),
             warm_pool_misses: AtomicU64::new(0),
             stripe_events_total: Mutex::default(),
             dunning_blocked_total: Mutex::default(),
+            network_tx_bytes_total_by_org: Mutex::default(),
+            network_rx_bytes_total_by_org: Mutex::default(),
+            network_blocked_connections_total_by_org: Mutex::default(),
         }
     }
 }
@@ -189,6 +220,24 @@ impl Metrics {
         self.fork_latency_ms_sum
             .fetch_add(latency_ms, Ordering::Relaxed);
         self.record_fork_attempt("2xx");
+    }
+
+    /// Record a cold-path fork's wall-time into the cold histogram.
+    /// Called in addition to `record_fork` on the fork request's
+    /// cold-restore branch (warm-pool miss). Write order mirrors
+    /// `record_fork`: finite buckets first, then count, then sum, so
+    /// a scrape racing with the write never sees the `+Inf` bucket
+    /// ahead of a finite bucket that should hold the observation.
+    pub fn record_cold_fork_latency(&self, latency_ms: u64) {
+        for (i, &le) in FORK_LATENCY_BUCKETS_MS.iter().enumerate() {
+            if latency_ms <= le {
+                self.cold_fork_latency_ms_bucket[i].fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        self.cold_fork_latency_ms_count
+            .fetch_add(1, Ordering::Relaxed);
+        self.cold_fork_latency_ms_sum
+            .fetch_add(latency_ms, Ordering::Relaxed);
     }
 
     /// Record a fork attempt by HTTP status class ("2xx" / "4xx" /
@@ -280,6 +329,91 @@ impl Metrics {
         if let Ok(mut map) = self.stripe_events_total.lock() {
             *map.entry(event_type.to_owned()).or_insert(0) += 1;
         }
+    }
+
+    /// Fold one sandbox's network usage delta into the per-org
+    /// rollup. Called by the VM lifecycle hook at sandbox teardown
+    /// (or periodically for long-running sandboxes) with the
+    /// *delta* since the last fold — not the absolute counter. This
+    /// keeps the Prometheus counter monotonic across a sandbox
+    /// restart, where a fresh `NetworkUsageCounters` starts at 0.
+    ///
+    /// All three deltas may be 0 — a sandbox that opened no outbound
+    /// connections still gets its tx/rx totals folded (which may also
+    /// be 0 if no frames crossed the virtio-net device).
+    pub fn record_network_usage(
+        &self,
+        org: &str,
+        tx_delta: u64,
+        rx_delta: u64,
+        blocked_delta: u64,
+    ) {
+        if tx_delta > 0 {
+            if let Ok(mut map) = self.network_tx_bytes_total_by_org.lock() {
+                *map.entry(org.to_owned()).or_insert(0) += tx_delta;
+            }
+        }
+        if rx_delta > 0 {
+            if let Ok(mut map) = self.network_rx_bytes_total_by_org.lock() {
+                *map.entry(org.to_owned()).or_insert(0) += rx_delta;
+            }
+        }
+        if blocked_delta > 0 {
+            if let Ok(mut map) = self.network_blocked_connections_total_by_org.lock() {
+                *map.entry(org.to_owned()).or_insert(0) += blocked_delta;
+            }
+        }
+    }
+
+    /// Fold a sandbox's final network counters into per-org totals
+    /// **at teardown only**.
+    ///
+    /// This reads the absolute counter values and adds them as deltas.
+    /// That is correct **only** when the counters are about to be
+    /// dropped (sandbox tearing down) — at that point "absolute" and
+    /// "delta since last fold" are the same because there will be no
+    /// next fold.
+    ///
+    /// Do **not** call this on a periodic tick against a live sandbox:
+    /// each call would re-add the cumulative totals and the billing
+    /// numbers would grow quadratically. For periodic reads of a live
+    /// sandbox, track the last-seen values per sandbox and pass only
+    /// the differences to [`record_network_usage`].
+    pub fn fold_network_counters_at_teardown(
+        &self,
+        org: &str,
+        counters: &vm_core::NetworkUsageCounters,
+    ) {
+        self.record_network_usage(
+            org,
+            counters.tx_bytes(),
+            counters.rx_bytes(),
+            counters.blocked_by_policy(),
+        );
+    }
+
+    /// Read-only accessors (test-only — the scrape output is the
+    /// production read path).
+    #[cfg(test)]
+    pub(crate) fn network_tx_bytes(&self, org: &str) -> u64 {
+        self.network_tx_bytes_total_by_org
+            .lock()
+            .map(|m| m.get(org).copied().unwrap_or(0))
+            .unwrap_or(0)
+    }
+    #[cfg(test)]
+    pub(crate) fn network_rx_bytes(&self, org: &str) -> u64 {
+        self.network_rx_bytes_total_by_org
+            .lock()
+            .map(|m| m.get(org).copied().unwrap_or(0))
+            .unwrap_or(0)
+    }
+    #[cfg(test)]
+    pub(crate) fn network_blocked(&self, org: &str) -> u64 {
+        self.network_blocked_connections_total_by_org
+            .lock()
+            .map(|m| m.get(org).copied().unwrap_or(0))
+            .unwrap_or(0)
     }
 
     /// Render the Prometheus text exposition for these metrics.
@@ -380,6 +514,29 @@ impl Metrics {
         let _ = writeln!(out, "nanovm_fork_latency_ms_count {count}");
 
         out.push_str(
+            "# HELP nanovm_cold_fork_latency_ms Fork wall-time for cold-path forks only (warm-pool misses).\n",
+        );
+        out.push_str("# TYPE nanovm_cold_fork_latency_ms histogram\n");
+        for (i, &le) in FORK_LATENCY_BUCKETS_MS.iter().enumerate() {
+            let _ = writeln!(
+                out,
+                "nanovm_cold_fork_latency_ms_bucket{{le=\"{le}\"}} {}",
+                self.cold_fork_latency_ms_bucket[i].load(Ordering::Relaxed)
+            );
+        }
+        let cold_count = self.cold_fork_latency_ms_count.load(Ordering::Relaxed);
+        let _ = writeln!(
+            out,
+            "nanovm_cold_fork_latency_ms_bucket{{le=\"+Inf\"}} {cold_count}"
+        );
+        let _ = writeln!(
+            out,
+            "nanovm_cold_fork_latency_ms_sum {}",
+            self.cold_fork_latency_ms_sum.load(Ordering::Relaxed)
+        );
+        let _ = writeln!(out, "nanovm_cold_fork_latency_ms_count {cold_count}");
+
+        out.push_str(
             "# HELP nanovm_fork_attempts_total Fork attempts classified by HTTP status class.\n",
         );
         out.push_str("# TYPE nanovm_fork_attempts_total counter\n");
@@ -437,6 +594,48 @@ impl Metrics {
                 let _ = writeln!(
                     out,
                     "nanovm_dunning_blocked_total{{org=\"{org}\",status=\"{status}\"}} {n}"
+                );
+            }
+        }
+
+        out.push_str(
+            "# HELP nanovm_network_tx_bytes_total_by_org Guest-originated bytes sent (host-side measurement).\n",
+        );
+        out.push_str("# TYPE nanovm_network_tx_bytes_total_by_org counter\n");
+        if let Ok(map) = self.network_tx_bytes_total_by_org.lock() {
+            for (org, n) in sorted_pairs(&map) {
+                let org = escape_label(org.as_str());
+                let _ = writeln!(
+                    out,
+                    "nanovm_network_tx_bytes_total_by_org{{org=\"{org}\"}} {n}"
+                );
+            }
+        }
+
+        out.push_str(
+            "# HELP nanovm_network_rx_bytes_total_by_org Guest-delivered bytes (host-side measurement).\n",
+        );
+        out.push_str("# TYPE nanovm_network_rx_bytes_total_by_org counter\n");
+        if let Ok(map) = self.network_rx_bytes_total_by_org.lock() {
+            for (org, n) in sorted_pairs(&map) {
+                let org = escape_label(org.as_str());
+                let _ = writeln!(
+                    out,
+                    "nanovm_network_rx_bytes_total_by_org{{org=\"{org}\"}} {n}"
+                );
+            }
+        }
+
+        out.push_str(
+            "# HELP nanovm_network_blocked_connections_total_by_org Outbound connection attempts refused by egress policy.\n",
+        );
+        out.push_str("# TYPE nanovm_network_blocked_connections_total_by_org counter\n");
+        if let Ok(map) = self.network_blocked_connections_total_by_org.lock() {
+            for (org, n) in sorted_pairs(&map) {
+                let org = escape_label(org.as_str());
+                let _ = writeln!(
+                    out,
+                    "nanovm_network_blocked_connections_total_by_org{{org=\"{org}\"}} {n}"
                 );
             }
         }
@@ -616,6 +815,32 @@ mod tests {
     }
 
     #[test]
+    fn cold_histogram_is_separate_from_warm() {
+        // The cold histogram captures only the cold-path subset, so
+        // its _count stays below the all-path histogram when warm
+        // hits are mixed in.
+        let m = Metrics::new();
+        m.record_fork("tok-a-12", "acme", 1); // warm (no cold record)
+        m.record_fork("tok-a-12", "acme", 60); // cold (both)
+        m.record_cold_fork_latency(60);
+        m.record_fork("tok-a-12", "acme", 70); // cold (both)
+        m.record_cold_fork_latency(70);
+        let text = m.render_text();
+        // All-path histogram sees 3 observations.
+        assert!(text.contains("nanovm_fork_latency_ms_count 3"));
+        // Cold-path histogram sees only the 2 cold observations.
+        assert!(text.contains("nanovm_cold_fork_latency_ms_count 2"));
+        // Cold sum = 60 + 70 = 130.
+        assert!(text.contains("nanovm_cold_fork_latency_ms_sum 130"));
+        // le=50 bucket has none of them (both > 50 ms).
+        assert!(text.contains("nanovm_cold_fork_latency_ms_bucket{le=\"50\"} 0"));
+        // le=100 catches both cold observations.
+        assert!(text.contains("nanovm_cold_fork_latency_ms_bucket{le=\"100\"} 2"));
+        // +Inf matches _count.
+        assert!(text.contains("nanovm_cold_fork_latency_ms_bucket{le=\"+Inf\"} 2"));
+    }
+
+    #[test]
     fn fork_attempts_counted_per_status_class() {
         let m = Metrics::new();
         m.record_fork("tok-a-12", "acme", 5); // 2xx
@@ -653,5 +878,53 @@ mod tests {
         let aaa = text.find("tok-aaa-12").unwrap();
         let zzz = text.find("tok-zzz-12").unwrap();
         assert!(aaa < zzz, "labels must be alphabetically sorted");
+    }
+
+    #[test]
+    fn record_network_usage_accumulates_per_org() {
+        let m = Metrics::new();
+        m.record_network_usage("acme", 100, 50, 1);
+        m.record_network_usage("acme", 200, 75, 2);
+        m.record_network_usage("globex", 10, 5, 0);
+        assert_eq!(m.network_tx_bytes("acme"), 300);
+        assert_eq!(m.network_rx_bytes("acme"), 125);
+        assert_eq!(m.network_blocked("acme"), 3);
+        assert_eq!(m.network_tx_bytes("globex"), 10);
+        assert_eq!(m.network_blocked("globex"), 0);
+    }
+
+    #[test]
+    fn fold_network_counters_at_teardown_reads_tx_rx_and_blocks() {
+        let m = Metrics::new();
+        let c = vm_core::NetworkUsageCounters::default();
+        c.add_tx(42);
+        c.add_rx(7);
+        c.record_blocked();
+        c.record_blocked();
+        m.fold_network_counters_at_teardown("acme", &c);
+        assert_eq!(m.network_tx_bytes("acme"), 42);
+        assert_eq!(m.network_rx_bytes("acme"), 7);
+        assert_eq!(m.network_blocked("acme"), 2);
+    }
+
+    #[test]
+    fn network_counters_appear_in_prometheus_scrape() {
+        let m = Metrics::new();
+        m.record_network_usage("acme", 1_000_000, 2_500_000, 3);
+        let text = m.render_text();
+        assert!(text.contains("# TYPE nanovm_network_tx_bytes_total_by_org counter"));
+        assert!(text.contains("nanovm_network_tx_bytes_total_by_org{org=\"acme\"} 1000000"));
+        assert!(text.contains("nanovm_network_rx_bytes_total_by_org{org=\"acme\"} 2500000"));
+        assert!(text.contains("nanovm_network_blocked_connections_total_by_org{org=\"acme\"} 3"));
+    }
+
+    #[test]
+    fn zero_delta_does_not_create_series_for_the_org() {
+        let m = Metrics::new();
+        // All deltas zero — nothing should be inserted, so the
+        // scrape does not emit a line for that org.
+        m.record_network_usage("acme", 0, 0, 0);
+        let text = m.render_text();
+        assert!(!text.contains("nanovm_network_tx_bytes_total_by_org{org=\"acme\"}"));
     }
 }

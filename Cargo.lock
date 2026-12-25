@@ -3877,6 +3877,7 @@ dependencies = [
  "smoltcp",
  "thiserror",
  "virtio-queue",
+ "vm-core",
 ]
 
 [[package]]
@@ -3900,6 +3901,7 @@ name = "vm-core"
 version = "0.0.3"
 dependencies = [
  "serde",
+ "serde_json",
  "thiserror",
 ]
 

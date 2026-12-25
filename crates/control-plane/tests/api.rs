@@ -72,6 +72,19 @@ async fn healthz_returns_ok() {
 }
 
 #[tokio::test]
+async fn status_returns_public_shape_without_auth() {
+    let (status, body) = send(app(), Method::GET, "/status", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["ok"], Value::Bool(true));
+    assert!(body["uptime_secs"].is_u64());
+    assert!(body["started_at"].is_string());
+    // Deliberately does NOT leak backend label or crate version
+    // (those live behind auth on /v1/health).
+    assert!(body.get("backend").is_none());
+    assert!(body.get("version").is_none());
+}
+
+#[tokio::test]
 async fn readyz_ok_without_readiness_and_with_writable_dir() {
     let (status, _) = send(app(), Method::GET, "/readyz", None).await;
     assert_eq!(status, StatusCode::OK);
@@ -2278,6 +2291,177 @@ async fn multi_tenant_snapshot_inherits_creator_org() {
     .await;
     assert_eq!(s, StatusCode::FORBIDDEN);
     assert_eq!(b["error"]["code"], "cross_org");
+}
+
+#[tokio::test]
+async fn multi_tenant_list_keys_is_scoped_to_caller_org() {
+    // Acme mints two runtime tokens, globex mints one. Each org's
+    // `GET /v1/keys` must return only its own tokens. The caller's
+    // bearer presented is the Admin env token, so `issue_key` passes
+    // the role check.
+    let tokens = ApiTokens::with_orgs([
+        ("acme-admin", OrgId::new("acme")),
+        ("globex-admin", OrgId::new("globex")),
+    ]);
+    let app = app_with_tokens(tokens);
+
+    for _ in 0..2 {
+        let (s, _) = send_with(
+            app.clone(),
+            Method::POST,
+            "/v1/keys",
+            Some(json!({})),
+            Some("acme-admin"),
+        )
+        .await;
+        assert_eq!(s, StatusCode::CREATED);
+    }
+    let (s, _) = send_with(
+        app.clone(),
+        Method::POST,
+        "/v1/keys",
+        Some(json!({})),
+        Some("globex-admin"),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED);
+
+    let (sa, body_a) = send_with(
+        app.clone(),
+        Method::GET,
+        "/v1/keys",
+        None,
+        Some("acme-admin"),
+    )
+    .await;
+    assert_eq!(sa, StatusCode::OK);
+    assert_eq!(
+        body_a["keys"].as_array().unwrap().len(),
+        2,
+        "acme sees own 2"
+    );
+
+    let (sg, body_g) = send_with(app, Method::GET, "/v1/keys", None, Some("globex-admin")).await;
+    assert_eq!(sg, StatusCode::OK);
+    assert_eq!(
+        body_g["keys"].as_array().unwrap().len(),
+        1,
+        "globex sees own 1"
+    );
+}
+
+#[tokio::test]
+async fn multi_tenant_revoke_cross_org_key_is_404() {
+    // Acme mints a runtime token; globex captures its id (somehow —
+    // e.g. by reading a shared log) and tries to revoke. The handler
+    // must return 404 `unknown_key`, matching an id that doesn't
+    // exist, so globex cannot even confirm the id's existence.
+    let tokens = ApiTokens::with_orgs([
+        ("acme-admin", OrgId::new("acme")),
+        ("globex-admin", OrgId::new("globex")),
+    ]);
+    let app = app_with_tokens(tokens);
+
+    let (_, mint) = send_with(
+        app.clone(),
+        Method::POST,
+        "/v1/keys",
+        Some(json!({})),
+        Some("acme-admin"),
+    )
+    .await;
+    let acme_key_id = mint["id"].as_str().unwrap().to_owned();
+
+    // Globex-admin tries to revoke acme's key id.
+    let (s, body) = send_with(
+        app.clone(),
+        Method::DELETE,
+        &format!("/v1/keys/{acme_key_id}"),
+        None,
+        Some("globex-admin"),
+    )
+    .await;
+    assert_eq!(s, StatusCode::NOT_FOUND, "got body {body:?}");
+    assert_eq!(body["error"]["code"], "unknown_key");
+
+    // Acme's token still works after the attempted revoke.
+    let (s_list, body_list) =
+        send_with(app, Method::GET, "/v1/keys", None, Some("acme-admin")).await;
+    assert_eq!(s_list, StatusCode::OK);
+    assert_eq!(body_list["keys"].as_array().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn multi_tenant_cross_org_exec_is_forbidden() {
+    // Acme creates and starts a VM; globex tries to exec in it.
+    // Cross-org access to /v1/vms/:id/exec must be refused before
+    // the hypervisor is touched.
+    let app = app_with_two_orgs();
+
+    let (_, h) = send_with(
+        app.clone(),
+        Method::POST,
+        "/v1/vms",
+        Some(json!({})),
+        Some("acme-token"),
+    )
+    .await;
+    let vm_id = h["id"].as_u64().unwrap();
+    send_with(
+        app.clone(),
+        Method::POST,
+        &format!("/v1/vms/{vm_id}/start"),
+        None,
+        Some("acme-token"),
+    )
+    .await;
+
+    let (s, body) = send_with(
+        app,
+        Method::POST,
+        &format!("/v1/vms/{vm_id}/exec"),
+        Some(json!({ "program": "echo", "args": ["pwn"] })),
+        Some("globex-token"),
+    )
+    .await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "got body {body:?}");
+    assert_eq!(body["error"]["code"], "cross_org");
+}
+
+#[tokio::test]
+async fn multi_tenant_cross_org_write_file_is_forbidden() {
+    // Same shape for the write_file endpoint: a tenant with a VM id
+    // from another org cannot push bytes into that VM's filesystem.
+    let app = app_with_two_orgs();
+
+    let (_, h) = send_with(
+        app.clone(),
+        Method::POST,
+        "/v1/vms",
+        Some(json!({})),
+        Some("acme-token"),
+    )
+    .await;
+    let vm_id = h["id"].as_u64().unwrap();
+    send_with(
+        app.clone(),
+        Method::POST,
+        &format!("/v1/vms/{vm_id}/start"),
+        None,
+        Some("acme-token"),
+    )
+    .await;
+
+    let (s, body) = send_with(
+        app,
+        Method::POST,
+        &format!("/v1/vms/{vm_id}/files"),
+        Some(json!({ "path": "/tmp/pwn", "content": "owned" })),
+        Some("globex-token"),
+    )
+    .await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "got body {body:?}");
+    assert_eq!(body["error"]["code"], "cross_org");
 }
 
 #[tokio::test]
