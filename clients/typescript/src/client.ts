@@ -142,9 +142,39 @@ export class NanoVM {
     return this.#request({ method: "GET", path: "v1/health", signal });
   }
 
+  /**
+   * Hit the unauthenticated `/healthz` liveness probe.
+   *
+   * The control plane serves `/healthz` *outside* the bearer-auth layer
+   * (`crates/control-plane/src/routes.rs`) so load balancers can probe it
+   * without a token. The SDK matches that contract: it does NOT send the
+   * stored `Authorization` header here, which would otherwise expose the
+   * bearer to any proxy / access-log pipeline that only ever sees probe
+   * traffic.
+   */
   async healthz(signal?: AbortSignal): Promise<boolean> {
-    const r = await this.#rawFetch({ method: "GET", path: "healthz", signal });
-    return r.ok;
+    const url = buildUrl(this.#baseUrl, "healthz");
+    const timeoutController =
+      this.#defaultTimeoutMs > 0 ? new AbortController() : null;
+    const timer =
+      timeoutController !== null
+        ? setTimeout(() => timeoutController.abort(), this.#defaultTimeoutMs)
+        : null;
+    const headers: Record<string, string> = { ...this.#defaultHeaders };
+    delete headers["Authorization"];
+    const mergedSignal = timeoutController
+      ? mergeSignals(signal, timeoutController.signal)
+      : signal;
+    try {
+      const r = await this.#fetch(url, {
+        method: "GET",
+        headers,
+        signal: mergedSignal,
+      });
+      return r.ok;
+    } finally {
+      if (timer !== null) clearTimeout(timer);
+    }
   }
 
   usage(signal?: AbortSignal): Promise<UsageResponse> {
@@ -203,12 +233,15 @@ export class NanoVM {
     }
   }
 
-  startVm(id: number, signal?: AbortSignal): Promise<VmHandle> {
-    return this.#request({ method: "POST", path: `v1/vms/${id}/start`, signal });
+  /** Start a VM. The control plane returns 204 No Content; call
+   * {@link getVm} afterwards if you need the refreshed endpoints. */
+  async startVm(id: number, signal?: AbortSignal): Promise<void> {
+    await this.#request({ method: "POST", path: `v1/vms/${id}/start`, signal });
   }
 
-  stopVm(id: number, signal?: AbortSignal): Promise<VmHandle> {
-    return this.#request({ method: "POST", path: `v1/vms/${id}/stop`, signal });
+  /** Stop a VM. The control plane returns 204 No Content. */
+  async stopVm(id: number, signal?: AbortSignal): Promise<void> {
+    await this.#request({ method: "POST", path: `v1/vms/${id}/stop`, signal });
   }
 
   async destroyVm(id: number, signal?: AbortSignal): Promise<void> {

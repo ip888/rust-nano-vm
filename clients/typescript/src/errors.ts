@@ -14,6 +14,23 @@ export class NanoVMError extends Error {
   }
 }
 
+/**
+ * Raised when `POST /v1/vms/:id/exec/stream` signals a failure.
+ *
+ * The control plane emits `event: error` on backend failure or when the
+ * backend stream ends without a terminal `exit` frame (see
+ * `crates/control-plane/src/exec_stream.rs`). The SDK propagates that as
+ * this exception so callers do not treat the closed connection as a clean
+ * successful completion.
+ */
+export class StreamError extends NanoVMError {
+  readonly detail: string;
+  constructor(detail: string) {
+    super(`exec stream error: ${detail}`);
+    this.detail = detail;
+  }
+}
+
 export interface ApiErrorInit {
   statusCode: number;
   code: string;

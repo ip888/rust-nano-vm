@@ -9,6 +9,7 @@
  * SSE heartbeat comment lines (`:keep-alive`).
  */
 
+import { StreamError } from "./errors.js";
 import type { ExitFrame, StderrFrame, StdoutFrame, StreamFrame } from "./models.js";
 
 const DECODER = new TextDecoder("utf-8");
@@ -68,6 +69,9 @@ function decodeFrame(event: string, data: string): StreamFrame | null {
       signal: payload.signal ?? null,
       duration_ms: payload.duration_ms ?? 0,
     } satisfies ExitFrame;
+  }
+  if (event === "error") {
+    throw new StreamError(data || "unknown exec stream error");
   }
   return null;
 }

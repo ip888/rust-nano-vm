@@ -7,6 +7,7 @@ import {
   NotImplementedByServer,
   PaymentRequired,
   RateLimited,
+  StreamError,
 } from "../src/index.js";
 import type { StreamFrame } from "../src/index.js";
 
@@ -237,6 +238,44 @@ describe("NanoVM client", () => {
     const nv = new NanoVM({ baseUrl: "http://example", apiToken: "t", fetch: fn });
     const iter = nv.execStream(1, { program: "bash" });
     await expect(iter.next()).rejects.toBeInstanceOf(NotFoundError);
+  });
+
+  it("execStream raises StreamError on event: error", async () => {
+    const payload =
+      "event: error\n" +
+      "data: backend ended exec stream without an exit frame\n" +
+      "\n";
+    const { fn } = fakeFetch(
+      () =>
+        new Response(payload, {
+          status: 200,
+          headers: { "Content-Type": "text/event-stream" },
+        }),
+    );
+    const nv = new NanoVM({ baseUrl: "http://example", apiToken: "t", fetch: fn });
+    const iter = nv.execStream(1, { program: "bash" });
+    await expect(iter.next()).rejects.toBeInstanceOf(StreamError);
+  });
+
+  it("startVm / stopVm handle 204 No Content", async () => {
+    const { calls, fn } = fakeFetch(() => new Response(null, { status: 204 }));
+    const nv = new NanoVM({ baseUrl: "http://example", apiToken: "t", fetch: fn });
+    await expect(nv.startVm(1)).resolves.toBeUndefined();
+    await expect(nv.stopVm(1)).resolves.toBeUndefined();
+    await expect(nv.destroyVm(1)).resolves.toBeUndefined();
+    expect(calls).toHaveLength(3);
+  });
+
+  it("healthz does not send Authorization", async () => {
+    const { calls, fn } = fakeFetch(() => new Response(null, { status: 200 }));
+    const nv = new NanoVM({ baseUrl: "http://example", apiToken: "nv_secret", fetch: fn });
+    await nv.healthz();
+    expect(calls[0]!.url).toBe("http://example/healthz");
+    expect(calls[0]!.headers["authorization"]).toBeUndefined();
+    // Sanity check: the bearer is still sent on authenticated calls.
+    calls.length = 0;
+    await nv.usage().catch(() => undefined);
+    expect(calls[0]!.headers["authorization"]).toBe("Bearer nv_secret");
   });
 
   it("joins query params via listVms", async () => {

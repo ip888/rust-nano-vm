@@ -9,5 +9,6 @@ export {
   NotImplementedByServer,
   PaymentRequired,
   RateLimited,
+  StreamError,
 } from "./errors.js";
 export * from "./models.js";
