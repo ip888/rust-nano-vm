@@ -1,0 +1,138 @@
+# Sandbox templates
+
+A **template** is a named, immutable pointer to a bootable image set
+— `(kernel, rootfs, cmdline, defaults)` plus optional labels and an
+optional warm base snapshot id — with public-or-org tenancy.
+Customers launch sandboxes by name (`POST /v1/vms {"template":
+"python-3.12-slim"}`) instead of handing over `kernel` / `rootfs`
+paths themselves.
+
+## Enabling the registry
+
+The control plane loads the registry at startup from a JSON file:
+
+```sh
+export NANOVM_TEMPLATES_PATH=/etc/nanovm/templates.json
+# Optional: require every entry to carry declared SHA-256 hashes
+# and verify them on load.
+export NANOVM_TEMPLATE_IMAGE_VERIFY=1
+```
+
+A missing or empty `NANOVM_TEMPLATES_PATH` disables the feature:
+`GET /v1/templates` returns an empty list and
+`CreateVmRequest.template` resolves to `404` for every name. The
+legacy `kernel` / `rootfs` fields on `CreateVmRequest` keep working
+either way.
+
+If the registry file is present but malformed (bad JSON, unknown
+`version`, duplicate names, invalid visibility, declared hash
+mismatch under `NANOVM_TEMPLATE_IMAGE_VERIFY=1`), the server **refuses
+to start**. The error is logged with the offending template name.
+
+## File format
+
+```jsonc
+{
+  "version": 1,
+  "templates": [
+    {
+      "name": "python-3.12-slim",
+      "description": "Python 3.12 + uv + pip. 512 MiB.",
+      "visibility": "public",
+      "kernel": "/var/lib/nanovm/img/vmlinux",
+      "kernel_sha256": "882fa4…cef",
+      "rootfs": "/var/lib/nanovm/img/python-3.12-slim.ext4",
+      "rootfs_sha256": "7a1c…",
+      "cmdline": "console=ttyS0 reboot=k panic=1 pci=off",
+      "default_vcpus": 1,
+      "default_memory_mib": 512,
+      "labels": { "runtime": "python", "major": "3.12" }
+    }
+  ]
+}
+```
+
+Field reference:
+
+| Field | Required | Notes |
+| --- | --- | --- |
+| `name` | yes | `[a-z0-9][a-z0-9-]{0,62}`. Immutable; a new version is a new name (`python-3-12`, `python-3-13`). |
+| `description` | no | One-line string surfaced on `GET /v1/templates`. |
+| `visibility` | yes | `"public"` or `"org"`. |
+| `owner_org` | if `visibility == "org"` | Org id this template is scoped to. Forbidden when `visibility == "public"`. |
+| `kernel` | yes | Absolute on-host path to the kernel image. |
+| `kernel_sha256` | no (yes when `NANOVM_TEMPLATE_IMAGE_VERIFY=1`) | Lowercase hex SHA-256 of the kernel file. Verified on load. |
+| `rootfs` | yes | Absolute on-host path to the rootfs image. |
+| `rootfs_sha256` | no (yes under strict mode) | Lowercase hex SHA-256 of the rootfs file. |
+| `cmdline` | no | Kernel command line. Empty is allowed but unusual. |
+| `default_vcpus` | no | Surfaced by `GET /v1/templates`. Advisory in phase 1 — the request's `vcpus` wins. |
+| `default_memory_mib` | no | Same policy as `default_vcpus`. |
+| `base_snapshot_id` | no | Reserved for warm templates (phase 2): forks from this snapshot instead of cold-booting. |
+| `labels` | no | Free-form `{string → string}` map surfaced to callers. |
+
+## Tenancy
+
+- `visibility: "public"` templates are readable and launchable by any
+  authenticated caller.
+- `visibility: "org"` templates are readable and launchable only by
+  callers whose org id equals `owner_org`.
+- A template the caller cannot see surfaces as **404**, never 403, on
+  `GET /v1/templates/:name` and on `POST /v1/vms {"template": "…"}`.
+  A caller cannot tell "exists but forbidden" from "does not exist" —
+  this is why org templates are safe to name.
+
+`GET /v1/templates` returns `public ∪ caller-org`.
+
+## Resolution order on `POST /v1/vms`
+
+```
+1. request.kernel / request.rootfs    (set → wins; "explicit override")
+2. request.template                   (resolve → fill kernel / rootfs / cmdline)
+3. NANOVM_DEFAULT_KERNEL_PATH / …     (fall-through for anything still unset)
+```
+
+A power user who normally runs `template: "python-3.12-slim"` can
+still point at a staging rootfs for a one-off boot:
+
+```jsonc
+{ "template": "python-3.12-slim", "rootfs": "/mnt/staging/custom.ext4" }
+```
+
+The explicit `rootfs` wins; `kernel` and `cmdline` still come from the
+template.
+
+## Sample
+
+`deploy/templates/templates.sample.json` ships one entry,
+`alpine-base`, pointing at the Firecracker "hello" kernel + rootfs
+that `tools/kvm-images/fetch.sh` lays down. Copy the file somewhere,
+point `NANOVM_TEMPLATES_PATH` at it, restart the control plane, and
+`POST /v1/vms {"template":"alpine-base"}` boots.
+
+## Adding your own template
+
+1. Build or fetch a kernel + rootfs pair. The in-tree shape is a
+   Docker multi-stage build whose filesystem is exported, packed with
+   `mksquashfs` or `genext2fs`, and signed with SHA-256 — see
+   `tools/java-rootfs/` for a worked example, or
+   `tools/kvm-images/fetch.sh` for a minimal download + pin.
+2. Copy the two files to the on-host path the control plane runs
+   under (typically `/var/lib/nanovm/img/`).
+3. Compute their SHA-256:
+
+   ```sh
+   sha256sum /var/lib/nanovm/img/python-3.12-slim.ext4
+   ```
+
+4. Add an entry to `templates.json` with the name, visibility, paths,
+   cmdline, and hashes. Keep the file sorted by name for readability.
+5. Restart the control plane. The startup log line
+   `loaded sandbox template registry count=<N>` confirms the number
+   of entries picked up.
+
+## Reloading
+
+Phase 1 has no live-reload endpoint; a `SIGHUP`-driven reload is on
+the roadmap. For now, restart the control plane. On Kubernetes the
+Helm chart's existing rolling update is sufficient — callers hit the
+old pod until the new one is ready.
