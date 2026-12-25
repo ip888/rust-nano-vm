@@ -1440,6 +1440,30 @@ impl KvmHypervisor {
                     ))
                 }
             }
+            vm_core::NetBackendChoice::Tap => {
+                // The Tap datapath is wired at the policy + host-side
+                // (vm-core::NetworkSandbox creates the TAP and loads
+                // the per-sandbox nft ruleset before this runtime is
+                // built) but the virtio-net device still does not
+                // accept the TAP fd. Until that handoff ships and the
+                // acceptance checks in
+                // `docs/network-policy-kvm-validation.md` pass on
+                // real KVM, fall back to Mock with a loud warning so
+                // the guest never gets a routed path that has not
+                // been validated — guest networking stays OFF by
+                // default until laptop sign-off.
+                eprintln!(
+                    "vm-kvm: NetBackendChoice::Tap requested but the virtio-net TAP fd \
+                     handoff has not yet been validated on real KVM; falling back to \
+                     Mock. Guest networking is intentionally OFF until the laptop \
+                     acceptance checks in docs/network-policy-kvm-validation.md pass."
+                );
+                Some(virtio_net_dev::NetBackend::with_mock_backend(
+                    DEFAULT_MAC,
+                    boot_plan.guest_mem.clone(),
+                    Arc::clone(&vm_fd),
+                ))
+            }
         };
 
         // Smoltcp fast-path: build the net backend here (not above)
