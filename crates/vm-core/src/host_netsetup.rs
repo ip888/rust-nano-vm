@@ -451,11 +451,81 @@ pub const IFACE_PREFIX: &str = "nvt-";
 /// [`crate::nftables_ruleset::SandboxTableName::table`].
 pub const TABLE_PREFIX: &str = "nanovm_";
 
+/// Generate a fresh sandbox id. **Server-side only.**
+///
+/// The id goes into the per-sandbox TAP name (`nvt-<id>`) and nft
+/// table (`nanovm_<id>`), so it must match the generator's
+/// alphabet (`[A-Za-z0-9_]`) and keep the iface name under
+/// IFNAMSIZ-1 = 15 bytes (i.e. id ≤ 11 bytes).
+///
+/// The control plane **must never accept this from a customer**:
+/// a customer-chosen id could collide with another tenant's live
+/// sandbox and let them attach to each other's TAP fds. Keep it
+/// internal.
+///
+/// Format: 11 lowercase hex chars (4 from a wall-clock nanosecond
+/// sample + 7 from a process-local atomic counter). The
+/// nanosecond prefix cushions against counter resets across
+/// restarts; the orphan-cleanup + live-set check on startup
+/// handles actual collisions in the kernel namespace.
+pub fn new_sandbox_id() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    format!("{:04x}{:07x}", (nanos & 0xFFFF) as u16, n & 0xFFF_FFFF)
+}
+
+/// Variant of [`reap_orphans_from_lists`] that **skips** any name
+/// whose id is in `live_sandbox_ids`. Used by the control plane's
+/// crash-recovery path, where some of the TAPs/tables found by
+/// [`scan_orphan_candidates`] belong to VMs the control plane has
+/// re-adopted from its journal and that are still running. Deleting
+/// those would silently kill a live tenant's networking.
+///
+/// A name is in use when stripping its prefix leaves an id that
+/// appears in `live_sandbox_ids`. The prefix check and the live-set
+/// check are both strict: a mis-supplied list cannot cause an
+/// unrelated deletion.
+///
+/// Returns the count of successfully removed items.
+pub fn reap_orphans_from_lists_excluding_live(
+    runner: &dyn HostCommandRunner,
+    tap_ifaces: &[String],
+    nft_tables: &[String],
+    live_sandbox_ids: &[String],
+) -> usize {
+    let is_live = |name: &str, prefix: &str| {
+        name.strip_prefix(prefix)
+            .map(|id| live_sandbox_ids.iter().any(|live| live == id))
+            .unwrap_or(false)
+    };
+    let filtered_ifaces: Vec<String> = tap_ifaces
+        .iter()
+        .filter(|n| !is_live(n, IFACE_PREFIX))
+        .cloned()
+        .collect();
+    let filtered_tables: Vec<String> = nft_tables
+        .iter()
+        .filter(|n| !is_live(n, TABLE_PREFIX))
+        .cloned()
+        .collect();
+    reap_orphans_from_lists(runner, &filtered_ifaces, &filtered_tables)
+}
+
 /// Delete the given TAP interfaces (by name) and nft tables (by
 /// full name), as long as every name starts with our prefix. Any
 /// name outside the prefix is **ignored** rather than aborted, so
 /// a mis-supplied list cannot be used to delete arbitrary host
 /// state.
+///
+/// For the crash-recovery path, prefer
+/// [`reap_orphans_from_lists_excluding_live`], which also skips
+/// names belonging to VMs the control plane has re-adopted.
 ///
 /// Returns the count of successfully removed items.
 pub fn reap_orphans_from_lists(
@@ -726,6 +796,59 @@ mod tests {
         r.fail_when_arg_is("link del");
         let n = reap_orphans_from_lists(&r.clone(), &["nvt-aaa".into()], &["nanovm_bbb".into()]);
         assert_eq!(n, 1);
+    }
+
+    #[test]
+    fn reap_excluding_live_skips_in_use_sandbox_networks() {
+        let r = Recorder::new();
+        let ifaces = vec!["nvt-aaa".to_string(), "nvt-bbb".to_string()];
+        let tables = vec!["nanovm_aaa".to_string(), "nanovm_bbb".to_string()];
+        let live = vec!["aaa".to_string()]; // aaa is a running VM
+        let n = reap_orphans_from_lists_excluding_live(&r.clone(), &ifaces, &tables, &live);
+        // Only bbb's iface + table were removed: 2.
+        assert_eq!(n, 2);
+        let log = r.log();
+        // The live sandbox's iface and table never show up in the
+        // runner call log.
+        for call in &log {
+            for arg in &call.argv {
+                assert_ne!(arg, "nvt-aaa", "live VM iface must never be deleted");
+                assert_ne!(arg, "nanovm_aaa", "live VM table must never be deleted");
+            }
+        }
+    }
+
+    #[test]
+    fn reap_excluding_live_with_empty_live_set_is_equivalent_to_plain_reap() {
+        let r = Recorder::new();
+        let ifaces = vec!["nvt-xxx".to_string()];
+        let tables = vec!["nanovm_xxx".to_string()];
+        let n = reap_orphans_from_lists_excluding_live(&r.clone(), &ifaces, &tables, &[]);
+        assert_eq!(n, 2);
+    }
+
+    #[test]
+    fn new_sandbox_id_is_11_bytes_of_alphabet_and_unique() {
+        let a = new_sandbox_id();
+        let b = new_sandbox_id();
+        assert_eq!(a.len(), 11);
+        assert_eq!(b.len(), 11);
+        assert_ne!(a, b);
+        for c in a.chars().chain(b.chars()) {
+            assert!(
+                c.is_ascii_hexdigit() && !c.is_ascii_uppercase(),
+                "id char `{c}` outside lowercase hex alphabet"
+            );
+        }
+        // Must fit the IFNAMSIZ-1 TAP name cap and the table-name
+        // generator regex.
+        let iface = format!("nvt-{a}");
+        assert!(iface.len() < 16);
+        let table = crate::nftables_ruleset::SandboxTableName::new(&a);
+        assert!(
+            table.is_some(),
+            "generated id must satisfy table-name regex"
+        );
     }
 
     #[test]

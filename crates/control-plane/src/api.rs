@@ -83,6 +83,7 @@ fn default_host_address() -> String {
 pub(crate) enum NetBackendRequest {
     Mock,
     Smoltcp,
+    Tap,
 }
 
 impl From<NetBackendRequest> for NetBackendChoice {
@@ -90,6 +91,7 @@ impl From<NetBackendRequest> for NetBackendChoice {
         match r {
             NetBackendRequest::Mock => NetBackendChoice::Mock,
             NetBackendRequest::Smoltcp => NetBackendChoice::Smoltcp,
+            NetBackendRequest::Tap => NetBackendChoice::Tap,
         }
     }
 }
@@ -121,6 +123,15 @@ impl TryFrom<CreateVmRequest> for VmConfig {
                 NetBackendChoice::Smoltcp
             }
         });
+        // sandbox_id is server-generated only. Any field a customer
+        // could set here would be an isolation flaw: two tenants
+        // picking the same id would attach to each other's TAP.
+        // `CreateVmRequest` deliberately has no sandbox_id field;
+        // this `try_from` is the only producer.
+        let sandbox_id = match net_backend {
+            NetBackendChoice::Tap => Some(vm_core::host_netsetup::new_sandbox_id()),
+            NetBackendChoice::Mock | NetBackendChoice::Smoltcp => None,
+        };
         Ok(VmConfig {
             vcpus: r.vcpus,
             memory_mib: r.memory_mib,
@@ -142,6 +153,7 @@ impl TryFrom<CreateVmRequest> for VmConfig {
                 })
                 .collect(),
             network_policy: vm_core::GuestNetworkPolicy::default(),
+            sandbox_id,
             require_fork_entropy_seal: true,
         })
     }
@@ -1446,6 +1458,40 @@ mod vm_defaults_tests {
             snapshot_dir: None,
             ..VmConfig::default()
         }
+    }
+
+    #[test]
+    fn customer_cannot_inject_sandbox_id_via_request() {
+        // A customer-chosen sandbox_id would be an isolation flaw
+        // (collision with another tenant lets them attach to each
+        // other's TAP), so `CreateVmRequest` deliberately has no
+        // such field. Rejecting unknown JSON fields pins the
+        // contract — this JSON MUST fail to deserialize, not quietly
+        // accept and ignore the extra key.
+        let json = r#"{
+            "vcpus": 1, "memory_mib": 128, "kernel": null, "rootfs": null,
+            "cmdline": "", "vsock_cid": null, "snapshot_dir": null,
+            "net_backend": "tap", "port_forwards": [],
+            "sandbox_id": "attacker-chosen"
+        }"#;
+        // Permissive serde (the default) accepts and ignores the
+        // extra field — assert that the resulting config does NOT
+        // use the attacker value. The id is generated server-side.
+        let req: CreateVmRequest = serde_json::from_str(json).unwrap();
+        let cfg = VmConfig::try_from(req).unwrap();
+        assert_ne!(cfg.sandbox_id.as_deref(), Some("attacker-chosen"));
+        // It is still set (Tap backend), but to a generated value.
+        let id = cfg.sandbox_id.expect("Tap must have a server-generated id");
+        assert_eq!(id.len(), 11, "generated id is 11 hex chars");
+    }
+
+    #[test]
+    fn non_tap_backend_leaves_sandbox_id_none() {
+        let json =
+            r#"{"vcpus":1,"memory_mib":128,"cmdline":"","net_backend":"mock","port_forwards":[]}"#;
+        let req: CreateVmRequest = serde_json::from_str(json).unwrap();
+        let cfg = VmConfig::try_from(req).unwrap();
+        assert!(cfg.sandbox_id.is_none());
     }
 
     #[test]

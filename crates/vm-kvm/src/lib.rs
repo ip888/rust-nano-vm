@@ -1448,30 +1448,53 @@ impl KvmHypervisor {
                 // requested, the tc qdisc installed) BEFORE this
                 // runtime is built. The control plane holds the
                 // sandbox handle; here we only attach a fd to the
-                // existing interface.
+                // existing interface, by name.
                 //
-                // The expected iface name is `nvt-<sandbox_id>` —
-                // but `VmConfig` does not currently carry the
-                // sandbox id. Until that plumbing lands (one line
-                // in `CreateVmRequest` + `VmConfig`), a `Tap`
-                // selection cannot know which interface to attach
-                // to and falls back to Mock with a loud warning.
-                // Guest networking stays OFF by default until the
-                // laptop acceptance checks in
-                // `docs/network-policy-kvm-validation.md` pass.
-                eprintln!(
-                    "vm-kvm: NetBackendChoice::Tap requested but VmConfig has no \
-                     sandbox_id field to resolve the TAP interface name yet; \
-                     falling back to Mock. The TAP attach primitive \
-                     (`virtio_net::TapDevice::attach`) is in place — once a \
-                     sandbox_id is plumbed through, this arm will call \
-                     `with_tap_backend`. See docs/network-policy-kvm-validation.md."
-                );
-                Some(virtio_net_dev::NetBackend::with_mock_backend(
-                    DEFAULT_MAC,
-                    boot_plan.guest_mem.clone(),
-                    Arc::clone(&vm_fd),
-                ))
+                // Guest networking stays OFF by default: if
+                // `sandbox_id` is `None` (misconfigured caller) or
+                // the TAP attach fails for any reason, we fall
+                // back to `Mock` with a loud warning rather than
+                // boot a guest with a routed path that has not
+                // been validated. See
+                // `docs/network-policy-kvm-validation.md`.
+                let attached = cfg.sandbox_id.as_deref().and_then(|id| {
+                    let iface = format!("nvt-{id}");
+                    match virtio_net::TapDevice::attach(&iface) {
+                        Ok(tap) => Some(tap),
+                        Err(e) => {
+                            eprintln!(
+                                "vm-kvm: NetBackendChoice::Tap: TapDevice::attach(`{iface}`) \
+                                 failed ({e}); falling back to Mock. The host-side \
+                                 NetworkSandbox for this id must exist before the VM \
+                                 runtime is built."
+                            );
+                            None
+                        }
+                    }
+                });
+                match attached {
+                    Some(tap) => Some(virtio_net_dev::NetBackend::with_tap_backend(
+                        DEFAULT_MAC,
+                        tap,
+                        boot_plan.guest_mem.clone(),
+                        Arc::clone(&vm_fd),
+                    )),
+                    None => {
+                        if cfg.sandbox_id.is_none() {
+                            eprintln!(
+                                "vm-kvm: NetBackendChoice::Tap selected but \
+                                 VmConfig.sandbox_id is None; falling back to Mock. \
+                                 The control plane must generate a sandbox_id for \
+                                 every Tap VM — a customer-chosen id is never valid."
+                            );
+                        }
+                        Some(virtio_net_dev::NetBackend::with_mock_backend(
+                            DEFAULT_MAC,
+                            boot_plan.guest_mem.clone(),
+                            Arc::clone(&vm_fd),
+                        ))
+                    }
+                }
             }
         };
 
