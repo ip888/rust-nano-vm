@@ -67,22 +67,32 @@ environment, and can be revoked from the same panel at any time.
 1. Sign in at <https://www.npmjs.com/> and enable 2FA.
 2. If using a scope, create it at **Add Organization / Account → New
    organization** (free for public packages).
-3. Open **Account settings → Packages → Add trusted publisher** (or
-   the scope-level equivalent) and fill in:
+3. npm's Trusted Publisher settings live **on the package**, not on
+   the account. Create the package first:
+   - **Option A:** `npm publish` once from a local machine (any
+     version is fine; the workflow will take over from the next tag).
+   - **Option B:** `npm init` + `npm publish` with an empty
+     placeholder so the name is reserved.
+4. Open the package page → **Settings → Publishing access → Add
+   trusted publisher** and fill in:
    - Provider: GitHub Actions
    - Owner: `ip888`
    - Repository: `rust-nano-vm`
-   - Workflow: `sdk-typescript-release.yml`
+   - Workflow filename: `sdk-typescript-release.yml`
    - Environment: `npm`
+5. Flip **Publishing access** to _Require two-factor authentication
+   or publish from an automation token_ and remove any legacy
+   automation token.
 
 ### GitHub repository (one-time)
 
 1. On GitHub, open **Settings → Environments** and create:
    - `pypi`
    - `npm`
-2. Add **required reviewers** to each environment (recommended: the
-   owner only) so a publish can't be triggered unilaterally by a
-   workflow dispatch.
+2. Add **required reviewers** to each environment (the owner is
+   enough). **Do this before the first release** — without reviewers,
+   a push with release-tag permissions can publish without owner
+   sign-off.
 3. Add repository-level variables so the release workflow's
    `environment.url` renders correctly:
    - `PYPI_PROJECT_NAME` — the chosen PyPI distribution name.

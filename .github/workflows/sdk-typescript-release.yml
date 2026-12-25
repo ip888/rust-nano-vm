@@ -25,15 +25,9 @@ on:
 permissions: {}
 
 jobs:
-  publish:
-    name: Publish to npm
+  build:
+    name: Build + test tarball
     runs-on: ubuntu-24.04
-    environment:
-      name: npm
-      url: https://www.npmjs.com/package/${{ vars.NPM_PACKAGE_NAME }}
-    permissions:
-      # Required for npm OIDC + the `--provenance` flag.
-      id-token: write
     defaults:
       run:
         working-directory: clients/typescript
@@ -45,6 +39,17 @@ jobs:
           cache: npm
           cache-dependency-path: clients/typescript/package-lock.json
           registry-url: "https://registry.npmjs.org"
+      - name: Verify the release tag points at a main-branch commit
+        if: startsWith(github.ref, 'refs/tags/sdk-typescript-v')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          git fetch --no-tags --depth=200 origin main
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+            echo "::error::tag ${GITHUB_REF##*/} does not point at a commit on origin/main"
+            exit 1
+          fi
       - name: Verify tag matches package.json version
         if: startsWith(github.ref, 'refs/tags/sdk-typescript-v')
         run: |
@@ -63,8 +68,38 @@ jobs:
           npm run typecheck
           npm test
           npm run build
-      # Publish with provenance — npm records the GitHub build that
-      # produced the tarball alongside the package, which is what makes
-      # trusted publishing meaningful for consumers.
+      - name: Pack tarball
+        run: npm pack --pack-destination=../artifact
+      - name: Upload tarball
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: nanovm-typescript-tarball
+          path: clients/artifact/*.tgz
+
+  publish:
+    name: Publish to npm
+    # The publish job holds `id-token: write`; the build job above does
+    # not. Splitting them keeps dev-dependency install scripts and test
+    # scripts out of the OIDC-token blast radius: a compromised dep in
+    # `npm ci` can't mint a provenance token because the step that runs
+    # `npm publish --provenance` runs in a cleaner environment with
+    # nothing but the signed tarball and the official publish action.
+    needs: build
+    runs-on: ubuntu-24.04
+    environment:
+      name: npm
+      url: https://www.npmjs.com/package/${{ vars.NPM_PACKAGE_NAME }}
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "20"
+          registry-url: "https://registry.npmjs.org"
+      - name: Download tarball
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: nanovm-typescript-tarball
+          path: artifact
       - name: Publish
-        run: npm publish --provenance --access public
+        run: npm publish --provenance --access public artifact/*.tgz

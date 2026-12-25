@@ -496,13 +496,17 @@ class Template:
 
     @classmethod
     def _from_dict(cls, d: Mapping[str, Any]) -> "Template":
+        # The server always sends name/description/visibility/kernel/rootfs/cmdline
+        # (no skip_serializing_if on `TemplateView` for those fields in
+        # crates/control-plane/src/routes.rs). Fail loudly on missing
+        # required fields rather than silently coercing to "".
         return cls(
             name=str(d["name"]),
-            description=str(d.get("description", "")),
-            visibility=d.get("visibility", "public"),  # type: ignore[arg-type]
-            kernel=str(d.get("kernel", "")),
-            rootfs=str(d.get("rootfs", "")),
-            cmdline=str(d.get("cmdline", "")),
+            description=str(d["description"]),
+            visibility=d["visibility"],  # type: ignore[arg-type]
+            kernel=str(d["kernel"]),
+            rootfs=str(d["rootfs"]),
+            cmdline=str(d["cmdline"]),
             default_vcpus=_opt(d, "default_vcpus"),
             default_memory_mib=_opt(d, "default_memory_mib"),
             base_snapshot_id=_opt(d, "base_snapshot_id"),
