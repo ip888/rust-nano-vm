@@ -29,7 +29,7 @@ from nanovm import (
     StderrFrame,
     StdoutFrame,
 )
-from nanovm.errors import NotImplementedByServer, PaymentRequired
+from nanovm.errors import NotImplementedByServer, PaymentRequired, StreamError
 
 Handler = Callable[[httpx.Request], httpx.Response]
 
@@ -273,6 +273,36 @@ def test_exec_stream_error_envelope_is_raised() -> None:
     with NanoVM("http://example", api_token="t", transport=_mock(handler)) as nv:
         with pytest.raises(NotFoundError):
             list(nv.exec_stream(1, "bash"))
+
+
+def test_exec_stream_error_event_raises_stream_error() -> None:
+    body = (
+        "event: error\n"
+        "data: backend ended exec stream without an exit frame\n"
+        "\n"
+    )
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            content=body.encode(),
+            headers={"content-type": "text/event-stream"},
+        )
+
+    with NanoVM("http://example", api_token="t", transport=_mock(handler)) as nv:
+        with pytest.raises(StreamError) as excinfo:
+            list(nv.exec_stream(1, "bash"))
+    assert "backend ended" in excinfo.value.detail
+
+
+def test_start_stop_vm_handle_204_no_content() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(204)
+
+    with NanoVM("http://example", api_token="t", transport=_mock(handler)) as nv:
+        assert nv.start_vm(1) is None
+        assert nv.stop_vm(1) is None
+        assert nv.destroy_vm(1) is None
 
 
 @pytest.mark.asyncio

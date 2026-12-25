@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import base64
 import json
-from contextlib import contextmanager
 from typing import Any, AsyncIterator, Iterable, Iterator, List, Optional, Sequence, Tuple, Union
 
 import httpx
@@ -17,6 +16,7 @@ from .errors import (
     NotImplementedByServer,
     PaymentRequired,
     RateLimited,
+    StreamError,
 )
 from .models import (
     CreateVmRequest,
@@ -121,6 +121,14 @@ def _parse_sse_blocks(lines: Iterable[str]) -> Iterator[Tuple[str, str]]:
 
 
 def _decode_frame(event: str, data: str) -> Optional[StreamFrame]:
+    """Decode one SSE block into a stream frame.
+
+    Raises :class:`StreamError` if the server emitted an ``error`` event —
+    the contract is documented in ``crates/control-plane/src/exec_stream.rs``:
+    the server emits ``event: error`` on backend failure or when the backend
+    stream ends without a terminal ``exit`` frame, and clients must not
+    treat that as a clean completion.
+    """
     if event == "stdout":
         return StdoutFrame(data=base64.b64decode(data)) if data else StdoutFrame(data=b"")
     if event == "stderr":
@@ -132,6 +140,8 @@ def _decode_frame(event: str, data: str) -> Optional[StreamFrame]:
             signal=payload.get("signal"),
             duration_ms=int(payload.get("duration_ms", 0)),
         )
+    if event == "error":
+        raise StreamError(data or "unknown exec stream error")
     return None
 
 
@@ -249,11 +259,14 @@ class NanoVM(_BaseClient):
                 return
             after = page.next
 
-    def start_vm(self, vm_id: int) -> VmHandle:
-        return VmHandle._from_dict(self._request("POST", f"/v1/vms/{vm_id}/start"))
+    def start_vm(self, vm_id: int) -> None:
+        """Start a VM. The control plane returns 204 No Content on success;
+        call :meth:`get_vm` afterwards if you need the updated endpoints."""
+        self._request("POST", f"/v1/vms/{vm_id}/start")
 
-    def stop_vm(self, vm_id: int) -> VmHandle:
-        return VmHandle._from_dict(self._request("POST", f"/v1/vms/{vm_id}/stop"))
+    def stop_vm(self, vm_id: int) -> None:
+        """Stop a VM. Returns 204 No Content on success."""
+        self._request("POST", f"/v1/vms/{vm_id}/stop")
 
     def destroy_vm(self, vm_id: int) -> None:
         self._request("DELETE", f"/v1/vms/{vm_id}")
@@ -486,11 +499,11 @@ class AsyncNanoVM(_BaseClient):
                 return
             after = page.next
 
-    async def start_vm(self, vm_id: int) -> VmHandle:
-        return VmHandle._from_dict(await self._request("POST", f"/v1/vms/{vm_id}/start"))
+    async def start_vm(self, vm_id: int) -> None:
+        await self._request("POST", f"/v1/vms/{vm_id}/start")
 
-    async def stop_vm(self, vm_id: int) -> VmHandle:
-        return VmHandle._from_dict(await self._request("POST", f"/v1/vms/{vm_id}/stop"))
+    async def stop_vm(self, vm_id: int) -> None:
+        await self._request("POST", f"/v1/vms/{vm_id}/stop")
 
     async def destroy_vm(self, vm_id: int) -> None:
         await self._request("DELETE", f"/v1/vms/{vm_id}")
@@ -630,6 +643,3 @@ class AsyncNanoVM(_BaseClient):
         )
 
 
-@contextmanager
-def _unused() -> Iterator[None]:  # pragma: no cover - kept for __all__ stability
-    yield

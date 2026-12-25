@@ -39,6 +39,7 @@ from .errors import (
     NotImplementedByServer,
     PaymentRequired,
     RateLimited,
+    StreamError,
 )
 from .models import (
     CreateVmRequest,
@@ -82,6 +83,7 @@ __all__ = [
     "NotImplementedByServer",
     "PaymentRequired",
     "RateLimited",
+    "StreamError",
     "CreateVmRequest",
     "ExecResponse",
     "ExecuteFileRead",

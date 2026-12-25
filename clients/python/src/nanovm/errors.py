@@ -15,6 +15,19 @@ class NanoVMError(Exception):
     """Base class for every SDK-raised error."""
 
 
+class StreamError(NanoVMError):
+    """The ``/v1/vms/:id/exec/stream`` SSE endpoint signalled a failure.
+
+    Raised when the control plane emits an ``event: error`` frame (backend
+    failure, or the backend stream ended without a terminal ``exit`` event).
+    :attr:`detail` carries the server-supplied message.
+    """
+
+    def __init__(self, detail: str) -> None:
+        super().__init__(f"exec stream error: {detail}")
+        self.detail = detail
+
+
 class ApiError(NanoVMError):
     """The control plane returned a non-2xx response with an error envelope."""
 
