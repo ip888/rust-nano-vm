@@ -10,9 +10,18 @@ The SDK follows the published `docs/openapi.json` spec: VM lifecycle, exec
 
 ## Install
 
-```bash
-pip install nanovm
-```
+> ⚠️ **No PyPI release yet.** The `nanovm` name on PyPI already belongs
+> to an unrelated company at [nanovm.dev](https://nanovm.dev) — running
+> `pip install nanovm` would fetch *their* code, not this one. Pick a
+> package name (see `clients/RELEASING.md`) and set up Trusted Publishing
+> before the first release. Until then, install from source:
+>
+> ```bash
+> pip install "git+https://github.com/ip888/Rust-nano-vm.git#subdirectory=clients/python"
+> # or, for local development:
+> git clone https://github.com/ip888/Rust-nano-vm.git
+> pip install -e Rust-nano-vm/clients/python
+> ```
 
 Requires Python 3.9+. The only runtime dependency is
 [`httpx`](https://www.python-httpx.org/).

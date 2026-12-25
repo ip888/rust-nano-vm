@@ -12,9 +12,21 @@ API-key management, usage and health.
 
 ## Install
 
-```bash
-npm install @nanovm/sdk
-```
+> ⚠️ **No npm release yet.** The `@nanovm` npm scope already belongs
+> to an unrelated company at [nanovm.dev](https://nanovm.dev) — running
+> `npm install @nanovm/sdk` would fetch *their* code, not this one.
+> Pick a package name (see `clients/RELEASING.md`) and set up Trusted
+> Publishing before the first release. Until then, install from source:
+>
+> ```bash
+> git clone https://github.com/ip888/Rust-nano-vm.git
+> cd Rust-nano-vm/clients/typescript
+> npm install
+> npm run build
+> # link into a consumer project:
+> npm link
+> cd /path/to/your/project && npm link @nanovm/sdk
+> ```
 
 Works on Node 18+ and modern browsers. There is no runtime dependency — the
 SDK uses the platform `fetch`.

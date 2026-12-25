@@ -16,29 +16,128 @@ sandbox). As of 2026-12-25 they hold:
 - npm scope: [`@nanovm`](https://www.npmjs.com/settings/nanovm-dev/packages)
   (publishes `@nanovm/desktop`; maintainers `nanovm-dev`, `vumuhhez`).
 
-So the names in the current source (`nanovm` on PyPI, `@nanovm/sdk` on
-npm) cannot be used. Pick an available pair **before** the first
-release:
+Nothing on this branch publishes anything, and the READMEs no longer
+print install commands that would fetch the other company's package by
+mistake. Pick a route before cutting the first release.
 
-| Platform | Available (checked 2026-12-25) | Status |
-| :------- | :----------------------------- | :----- |
-| PyPI     | `nano-vm`, `nanovm-sdk`, `nanovm-client` | all 404 — free |
-| npm      | `nanovm-sdk`, `@nano-vm/sdk`, `@nanovmapp/sdk` | all 404 — free |
+> **This is not a trademark search.** Clearance for the trademark,
+> and for any ongoing use of the "NanoVM" brand (domain, marketing,
+> product name), is a separate legal question outside the scope of
+> this document.
 
-If the brand collision needs legal resolution beyond package names
-(domain, logo, marketing), that is out of scope for this doc.
+### Option A — stay on the NanoVM brand, pick a new package name
 
-Once a name is chosen, update:
+A short package suffix is enough to disambiguate the two projects on
+the registries. PyPI has an admin-side PEP-541 similar-names check, so
+"`nano-vm` vs `nanovm`" is risky — a suffix is safer.
+
+| Platform | Candidates (checked 2026-12-25, all registry-free) |
+| :------- | :------------------------------------------------- |
+| PyPI     | `nanovm-sdk`, `nanovm-client`                      |
+| npm      | `nanovm-sdk`, `@nano-vm/sdk`, `@nanovmapp/sdk`     |
+
+**Avoid `nano-vm` on PyPI.** The `/simple/` index returns 404, but
+PyPI admins routinely reject names that differ from an existing
+distribution only by separators (PEP 541), and even if a release
+sneaks through it can be claimed back by the pre-existing owner. Go
+with `nanovm-sdk` on both platforms instead.
+
+### Option B — rename the project
+
+If NanoVM is going to clash with [nanovm.dev](https://nanovm.dev) in
+customer searches, marketing copy, or trademark use, a fresh name is
+worth considering. Five candidates below are registry- and
+GitHub-free; this is **not a trademark check** — nothing has been
+registered, and whichever name wins needs a USPTO / INPI search and
+`.com` / `.app` purchase done separately.
+
+| Rank | Name       | Vibe                       | PyPI | npm | npm scope `@name` | GitHub user | Known product in field? |
+| :--: | :--------- | :------------------------- | :--: | :-: | :---------------: | :---------: | :---------------------- |
+| 1    | `isovm`    | "iso + vm" — isolation VM  | free | free | free             | free        | none found              |
+| 2    | `picovault`| tiny secure vault          | free | free | free             | free        | none found              |
+| 3    | `briefvm`  | brief, concise             | free | free | free             | free        | none found              |
+| 4    | `wispbox`  | small flame, ephemeral     | free | free | free             | free        | none found              |
+| 5    | `anvilvm`  | forging / crafting         | free | free | free             | free        | none found              |
+
+Short brand sanity notes:
+
+- **isovm** — closest to "what the product does"; reads as "iso" (ISO
+  file / isolation) plus "vm". Easy to remember, hard to misspell. May
+  be confused with VMware's older "iso" tooling.
+- **picovault** — strongest security connotation; two syllables
+  heavier than the others; `picovault.com` resolution not checked.
+- **briefvm** — on-brand with "sub-second cold-start"; the word
+  "brief" in enterprise context tilts legal/document rather than tech.
+- **wispbox** — most abstract; works across both the sandbox API and
+  the Java product line because it names nothing specific.
+- **anvilvm** — carries the "forge" family metaphor, pairs with "fork"
+  nicely; "Anvil" is already a Python web IDE (anvil.works), so
+  trademark risk is higher.
+
+Domain availability (`.com`, `.app`, `.dev`, `.io`) was **not** checked
+— the sandbox's outbound proxy blocks arbitrary hosts. Spot-check with
+`whois` or <https://instantdomainsearch.com/> before committing.
+
+### Rename blast radius
+
+If Option B is chosen, roughly what the rename touches — order from
+closest to the SDK out to widest cost:
+
+1. **Client packages** (owned by this branch):
+   - `clients/python/pyproject.toml` → `project.name`
+   - `clients/python/src/nanovm/` → rename the module directory
+   - `clients/python/src/nanovm/__init__.py` → `__version__` only
+   - `clients/python/README.md` → title + install
+   - `clients/typescript/package.json` → `name`
+   - `clients/typescript/README.md` → title + install
+   - `clients/RELEASING.md` → this file
+2. **Rust workspace + binaries**: the crate workspace is named
+   `rust-nano-vm` internally, the CLI is `nanovm`
+   (`crates/cli/`), bench bins are `nanovm-boot-bench` /
+   `nanovm-fork-bench` / `nanovm-parallel-fork-bench` /
+   `nanovm-jvm-bench` / `nanovm-java-demo`, and the control-plane
+   image is `nanovm-control-plane`. Rename is `cargo rename` plus
+   grep across workflows.
+3. **Env vars**: `NANOVM_SERVER` (the CLI contract), `NANOVM_SIGNUP_TOKEN`,
+   `NANOVM_SECCOMP`, `NANOVM_DEFAULT_*`, `NANOVM_CORS_ALLOW_CREDENTIALS`,
+   `NANOVM_TEMPLATES_PATH`, `NANOVM_SANDBOX_SNAPSHOT_ID`,
+   `NANOVM_TEMPLATE_IMAGE_VERIFY`. These are a public contract —
+   renaming means a deprecation window where both old and new names
+   are accepted.
+4. **Container images**: `ghcr.io/ip888/nanovm-{control-plane,kvm,operator}`
+   are already published with cosign signatures + SBOMs at `v0.0.3`
+   and `v0.0.4-rc1`; renaming starts a new image series and the old
+   ones stay for existing deployments.
+5. **Public URLs**: `nanovm.app` (production landing, Fly `nanovm-web`
+   app) and `nanovm-web.fly.dev` (301-redirects to `nanovm.app`). A
+   full rebrand means a new domain, Cloudflare DNS, Fly cert
+   provisioning (DNS-only grey cloud per `CLAUDE.md`), and
+   `https://docs.<new-name>` instead of `docs.nanovm.app`.
+6. **Repository**: the GitHub repo is `ip888/rust-nano-vm` and the
+   OIDC cert SAN URI is canonical-lowercase `ip888/rust-nano-vm`, so a
+   repo rename cascades into cosign `--certificate-identity-regexp`.
+
+Rough cost estimate for a one-day rename right now vs. after the
+first paid customer lands: the current tree is small enough that a
+`sed` sweep + two days of CI watching covers 1–3. 4 is a stage. 5 is
+an owner call. Doing 1–3 now is cheap; waiting until after launch
+makes 3 and 4 harder because customers already depend on the names.
+
+### Once a name is chosen
+
+Update the one authoritative place per language:
 
 - `clients/python/pyproject.toml` → `project.name`
-- `clients/python/src/nanovm/__init__.py` → module docstring and
-  `__version__` reference text
-- `clients/python/README.md` → install command
 - `clients/typescript/package.json` → `name`
-- `clients/typescript/README.md` → install command
 
-The Python module path on disk (`src/nanovm/`) can stay — it is the
-distribution name that collides, not the import name.
+And, if the whole brand is moving, run the Option-B blast-radius list
+above as separate PRs.
+
+The Python module path on disk (`src/nanovm/`) is a different question
+from the PyPI distribution name — the distribution name is what shows
+up in `pip install`. You can keep the import name as `nanovm` even if
+the PyPI name becomes `nanovm-sdk`, and `import nanovm` will still
+work. A full rebrand should rename both.
 
 ## Trusted publishing — one-time setup
 
