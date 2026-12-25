@@ -70,3 +70,12 @@ Two reasons:
 Long-term the right move is a nanovm-specific Alpine rootfs published
 under `ghcr.io/ip888/nanovm-images/` — same shape as this script, just
 pointing at our own registry. That's a follow-up PR.
+
+## Using these images with the template registry
+
+The two files land at `/var/lib/nanovm/img/{vmlinux,rootfs.ext4}` on
+the KVM image. `deploy/templates/templates.sample.json` references
+them as the `alpine-base` template, so once
+`NANOVM_TEMPLATES_PATH=/etc/nanovm/templates.json` is set on the
+control plane, `POST /v1/vms {"template":"alpine-base"}` boots
+against these bytes. See [`docs/templates.md`](../../docs/templates.md).
