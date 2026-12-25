@@ -3620,8 +3620,10 @@ mod tests {
 
     #[test]
     fn rewrite_config_for_fork_restore_regenerates_sandbox_id() {
-        let mut cfg = vm_core::VmConfig::default();
-        cfg.sandbox_id = Some("inherited_from_snapshot".into());
+        let mut cfg = vm_core::VmConfig {
+            sandbox_id: Some("inherited_from_snapshot".into()),
+            ..vm_core::VmConfig::default()
+        };
         let before = cfg.sandbox_id.clone();
         rewrite_config_for_fork_restore(&mut cfg);
         let after = cfg.sandbox_id.clone();
@@ -3630,9 +3632,10 @@ mod tests {
             before, after,
             "fork must get a fresh id, not the snapshot's id"
         );
-        // Two forks of the same snapshot must themselves differ.
-        let mut cfg2 = vm_core::VmConfig::default();
-        cfg2.sandbox_id = before.clone();
+        let mut cfg2 = vm_core::VmConfig {
+            sandbox_id: before.clone(),
+            ..vm_core::VmConfig::default()
+        };
         rewrite_config_for_fork_restore(&mut cfg2);
         assert_ne!(
             after, cfg2.sandbox_id,
@@ -3642,10 +3645,10 @@ mod tests {
 
     #[test]
     fn rewrite_config_for_fork_restore_leaves_none_as_none() {
-        // Non-Tap backend never carries a sandbox_id — keep that
-        // invariant (the restore path for Mock VMs stays unchanged).
-        let mut cfg = vm_core::VmConfig::default();
-        cfg.sandbox_id = None;
+        let mut cfg = vm_core::VmConfig {
+            sandbox_id: None,
+            ..vm_core::VmConfig::default()
+        };
         rewrite_config_for_fork_restore(&mut cfg);
         assert!(cfg.sandbox_id.is_none());
     }
@@ -3654,15 +3657,17 @@ mod tests {
     fn rewrite_config_for_fork_restore_resets_network_policy_to_default() {
         use std::net::Ipv4Addr;
         use vm_core::{AllowedDestination, GuestNetworkPolicy};
-        let mut cfg = vm_core::VmConfig::default();
-        cfg.network_policy = GuestNetworkPolicy {
-            allow_destinations: vec![AllowedDestination::Ipv4Cidr {
-                addr: Ipv4Addr::new(1, 2, 3, 4),
-                prefix: 32,
-                ports: vec![],
-            }],
-            blocked_ports: vec![25],
-            ..GuestNetworkPolicy::default()
+        let mut cfg = vm_core::VmConfig {
+            network_policy: GuestNetworkPolicy {
+                allow_destinations: vec![AllowedDestination::Ipv4Cidr {
+                    addr: Ipv4Addr::new(1, 2, 3, 4),
+                    prefix: 32,
+                    ports: vec![],
+                }],
+                blocked_ports: vec![25],
+                ..GuestNetworkPolicy::default()
+            },
+            ..vm_core::VmConfig::default()
         };
         rewrite_config_for_fork_restore(&mut cfg);
         let d = GuestNetworkPolicy::default();
@@ -3673,12 +3678,14 @@ mod tests {
     #[test]
     fn rewrite_config_for_fork_restore_zeroes_host_ports() {
         use vm_core::PortForward;
-        let mut cfg = vm_core::VmConfig::default();
-        cfg.port_forwards = vec![PortForward {
-            guest_port: 80,
-            host_address: "127.0.0.1".to_owned(),
-            host_port: 42000,
-        }];
+        let mut cfg = vm_core::VmConfig {
+            port_forwards: vec![PortForward {
+                guest_port: 80,
+                host_address: "127.0.0.1".to_owned(),
+                host_port: 42000,
+            }],
+            ..vm_core::VmConfig::default()
+        };
         rewrite_config_for_fork_restore(&mut cfg);
         assert_eq!(cfg.port_forwards[0].host_port, 0);
     }

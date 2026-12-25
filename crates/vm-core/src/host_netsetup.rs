@@ -477,7 +477,7 @@ pub const TABLE_PREFIX: &str = "nanovm_";
 /// Fallback: if `/dev/urandom` cannot be read (should not happen
 /// on Linux hosts we target), combine a wall-clock nanosecond
 /// sample with a process-local atomic counter. The orphan-cleanup
-/// + live-set check on startup is the second line of defence
+/// plus live-set check on startup is the second line of defence
 /// against any collision that still slips through.
 pub fn new_sandbox_id() -> String {
     use std::io::Read;
