@@ -240,8 +240,22 @@ impl TemplateRegistry {
     pub fn verify_images(&self, opts: LoadOptions) -> Result<(), TemplateError> {
         let policy = opts.hash_policy.unwrap_or(HashPolicy::Strict);
         for t in self.by_name.values() {
-            check_one_hash(t, "kernel", &t.kernel, t.kernel_sha256.as_deref(), opts, policy)?;
-            check_one_hash(t, "rootfs", &t.rootfs, t.rootfs_sha256.as_deref(), opts, policy)?;
+            check_one_hash(
+                t,
+                "kernel",
+                &t.kernel,
+                t.kernel_sha256.as_deref(),
+                opts,
+                policy,
+            )?;
+            check_one_hash(
+                t,
+                "rootfs",
+                &t.rootfs,
+                t.rootfs_sha256.as_deref(),
+                opts,
+                policy,
+            )?;
         }
         Ok(())
     }
@@ -349,8 +363,9 @@ fn check_one_hash(
     };
     let file = match std::fs::File::open(path) {
         Ok(f) => f,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound
-            && matches!(policy, HashPolicy::BestEffort) =>
+        Err(e)
+            if e.kind() == std::io::ErrorKind::NotFound
+                && matches!(policy, HashPolicy::BestEffort) =>
         {
             return Ok(());
         }
@@ -481,9 +496,17 @@ mod tests {
         assert!(reg.get_for("org", None).is_none());
 
         // Listing.
-        let for_a: Vec<_> = reg.list_for(Some("orgA")).iter().map(|t| t.name.clone()).collect();
+        let for_a: Vec<_> = reg
+            .list_for(Some("orgA"))
+            .iter()
+            .map(|t| t.name.clone())
+            .collect();
         assert_eq!(for_a, vec!["org", "pub"]);
-        let for_b: Vec<_> = reg.list_for(Some("orgB")).iter().map(|t| t.name.clone()).collect();
+        let for_b: Vec<_> = reg
+            .list_for(Some("orgB"))
+            .iter()
+            .map(|t| t.name.clone())
+            .collect();
         assert_eq!(for_b, vec!["pub"]);
         let for_anon: Vec<_> = reg.list_for(None).iter().map(|t| t.name.clone()).collect();
         assert_eq!(for_anon, vec!["pub"]);
@@ -499,8 +522,10 @@ mod tests {
         };
         let bytes = serde_json::to_vec(&file).unwrap();
         let round = TemplateRegistry::from_json_bytes(&bytes).unwrap();
-        assert_eq!(round.lookup("python-3-12").unwrap().rootfs,
-                   PathBuf::from("/img/py.ext4"));
+        assert_eq!(
+            round.lookup("python-3-12").unwrap().rootfs,
+            PathBuf::from("/img/py.ext4")
+        );
     }
 
     #[test]
@@ -517,8 +542,14 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let k = dir.path().join("vmlinux");
         let r = dir.path().join("rootfs.ext4");
-        std::fs::File::create(&k).unwrap().write_all(b"kernel-bytes").unwrap();
-        std::fs::File::create(&r).unwrap().write_all(b"rootfs-bytes").unwrap();
+        std::fs::File::create(&k)
+            .unwrap()
+            .write_all(b"kernel-bytes")
+            .unwrap();
+        std::fs::File::create(&r)
+            .unwrap()
+            .write_all(b"rootfs-bytes")
+            .unwrap();
 
         let real_k = sha256_hex(&b"kernel-bytes"[..]).unwrap();
         let real_r = sha256_hex(&b"rootfs-bytes"[..]).unwrap();
@@ -544,7 +575,13 @@ mod tests {
         };
         let reg = TemplateRegistry::from_templates(vec![bad]).unwrap();
         let err = reg.verify_images(LoadOptions::default()).unwrap_err();
-        assert!(matches!(err, TemplateError::HashMismatch { which: "rootfs", .. }));
+        assert!(matches!(
+            err,
+            TemplateError::HashMismatch {
+                which: "rootfs",
+                ..
+            }
+        ));
     }
 
     #[test]
@@ -576,14 +613,23 @@ mod tests {
             require_hashes: true,
         };
         let err = reg.verify_images(strict).unwrap_err();
-        assert!(matches!(err, TemplateError::HashRequired { which: "kernel", .. }));
+        assert!(matches!(
+            err,
+            TemplateError::HashRequired {
+                which: "kernel",
+                ..
+            }
+        ));
     }
 
     #[test]
     fn hex_is_case_insensitive_on_declared() {
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("f");
-        std::fs::File::create(&p).unwrap().write_all(b"abc").unwrap();
+        std::fs::File::create(&p)
+            .unwrap()
+            .write_all(b"abc")
+            .unwrap();
         let hex_upper = sha256_hex(&b"abc"[..]).unwrap().to_ascii_uppercase();
         let t = Template {
             kernel: p.clone(),
