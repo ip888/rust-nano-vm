@@ -54,7 +54,7 @@ use std::mem;
 #[cfg(feature = "kvm")]
 use std::path::{Path, PathBuf};
 #[cfg(feature = "kvm")]
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 #[cfg(feature = "kvm")]
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 #[cfg(feature = "kvm")]
@@ -960,6 +960,13 @@ struct VcpuControl {
     pause: AtomicBool,
     slot: Mutex<PauseSlot>,
     cvar: Condvar,
+    /// Diagnostics for the fail-closed restore path. `vm_entries`
+    /// counts KVM_RUN entries; `last_exit_kind` is a small integer
+    /// recording the most recent VcpuExit variant (see the match
+    /// arms in `run_vcpu_loop`). Both are updated lock-free so a
+    /// stalled vCPU does not stop the host reading them.
+    vm_entries: AtomicU64,
+    last_exit_kind: AtomicU32,
 }
 
 /// The pause hand-off slot guarded by [`VcpuControl::slot`].
@@ -1955,8 +1962,17 @@ impl KvmHypervisor {
             }
             _ => (None, None, None),
         };
+        // Port forwards on the restore path are deferred: we bind
+        // and spawn proxy threads only AFTER `post_fork_reseed`
+        // succeeds, so no outside TCP can reach a tenant service
+        // (TLS terminator, auth sidecar, HTTP app) in the fork
+        // before its `/dev/urandom` has been re-seeded. The caller
+        // (`restore`) installs the real proxies after the seal
+        // succeeds; on refusal the runtime is torn down with its
+        // empty proxy list. (Reapply of PR #392 follow-up that
+        // was dropped by the squash.)
         #[cfg(feature = "virtio-net-smoltcp")]
-        let port_proxies = Self::build_port_proxies(cfg, &net_smoltcp)?;
+        let port_proxies: Vec<PortProxy> = Vec::new();
         let vsock = vsock_state
             .map(|snap| {
                 let device = virtio_vsock::VsockDevice::from_snapshot(snap)
@@ -2263,7 +2279,13 @@ impl Hypervisor for KvmHypervisor {
                 // connection and queue a VIRTIO_VSOCK_EVENT_TRANSPORT_RESET
                 // for the restored guest. Listeners stay. See
                 // docs/vsock-snapshot-design.md.
-                device.drop_live_connections();
+                //
+                // Check quiescence BEFORE mutating the live device so a
+                // refused snapshot leaves the source VM untouched: if
+                // the transport has a pending host→guest notify/interrupt
+                // or the in-flight packet deques are non-empty, we return
+                // Err without evicting any connection. (Reapply of
+                // PR #392 follow-up that was dropped by the squash.)
                 if !device.is_quiescent() {
                     drop(device);
                     self.resume_vcpu(thread);
@@ -2273,6 +2295,7 @@ impl Hypervisor for KvmHypervisor {
                          device to settle first",
                     ));
                 }
+                device.drop_live_connections();
                 Some(device.snapshot())
             } else {
                 None
@@ -2390,21 +2413,50 @@ impl Hypervisor for KvmHypervisor {
         config.cmdline = meta.kernel_cmdline.clone();
         rewrite_config_for_fork_restore(&mut config);
         let vsock_state = Self::read_vsock_snapshot(&dir)?;
-        let (runtime, vcpu) =
+        let (mut runtime, vcpu) =
             self.restore_runtime(&manifest, &dir, &config, network, vsock_state)?;
         // If the snapshot carried a pending vsock transport-reset
         // event, deliver it into the guest's event queue NOW — before
         // the vCPU runs any guest code — so the virtio_transport
         // driver sees it the first time the guest polls. See
         // docs/vsock-snapshot-design.md.
+        // Diagnostics collected across the restore wait for the
+        // fail-closed error below. The booleans reflect the branch
+        // actually taken; `vsock_reset_irq_raised` only carries real
+        // signal when `vsock_reset_was_pending` is true.
+        let mut vsock_reset_was_pending = false;
+        let mut vsock_reset_process_ok = false;
+        let mut vsock_reset_irq_raised = false;
+        let mut vsock_reset_irq_ok = true;
         if let Some(backend) = runtime.vsock.as_ref() {
             let mem = GuestRamMem(&runtime.boot_plan.guest_mem);
             let mut device = backend.lock_device();
             if device.transport_reset_pending() {
-                if let Err(e) = device.process(&mem) {
-                    eprintln!(
+                vsock_reset_was_pending = true;
+                match device.process(&mem) {
+                    Ok(raised) => {
+                        vsock_reset_process_ok = true;
+                        vsock_reset_irq_raised = raised;
+                        drop(device);
+                        if raised {
+                            // The event-queue completion is only
+                            // visible to the guest driver once the
+                            // KVM IRQ line pulses; without this the
+                            // restored agent would not see the end
+                            // of its session until some later kick.
+                            // (Reapply of PR #392 follow-up that was
+                            // dropped by the squash.)
+                            if let Err(e) = backend.pulse_irq() {
+                                vsock_reset_irq_ok = false;
+                                eprintln!(
+                                    "vm-kvm: WARNING pulse IRQ for TRANSPORT_RESET on restore failed: {e}"
+                                );
+                            }
+                        }
+                    }
+                    Err(e) => eprintln!(
                         "vm-kvm: WARNING vsock process to deliver TRANSPORT_RESET on restore failed: {e}"
-                    );
+                    ),
                 }
             }
         }
@@ -2433,17 +2485,54 @@ impl Hypervisor for KvmHypervisor {
                     // thread (and any post-mortem) has something to
                     // look at: the VM is never inserted into
                     // `inner.vms`, so `serial_output(id)` cannot read
-                    // it out after the fact.
+                    // it out after the fact. Also include a bare-bones
+                    // vCPU-progress report (entries, last exit kind)
+                    // and the TRANSPORT_RESET delivery trail so we can
+                    // tell apart "vCPU never ran" from "vCPU ran but
+                    // the reset event / its IRQ did not land".
                     let serial_tail = Self::drain_serial_tail(&runtime, 16 * 1024);
+                    let vm_entries = thread.control.vm_entries.load(Ordering::Relaxed);
+                    let last_exit_kind = thread.control.last_exit_kind.load(Ordering::Relaxed);
+                    let established = runtime
+                        .vsock
+                        .as_ref()
+                        .map(|b| b.established_connection().is_some())
+                        .unwrap_or(false);
                     Self::shutdown_runtime(thread, runtime, self.kick_signal);
                     return Err(VmError::Backend(format!(
                         "vm-kvm: post-fork entropy seal failed, restore aborted: {e}\n\
-                         --- guest serial (last {} bytes) ---\n{}--- end guest serial ---",
-                        serial_tail.len(),
-                        String::from_utf8_lossy(&serial_tail),
+                         --- diag ---\n\
+                         vcpu_entries={vm_entries} last_exit_kind={last_exit_kind} \
+                         (1=IoOut 2=IoIn 3=MmioRd 4=MmioWr 5=Hlt 6=Shutdown 7=Intr \
+                         8=FailEntry 9=InternalErr 10=OtherOk 11=EINTR 12=OtherErr)\n\
+                         vsock_reset_was_pending={vsock_reset_was_pending} \
+                         vsock_reset_process_ok={vsock_reset_process_ok} \
+                         vsock_reset_irq_raised={vsock_reset_irq_raised} \
+                         vsock_reset_irq_ok={vsock_reset_irq_ok} \
+                         established_connection_at_fail={established}\n\
+                         --- guest serial (last {serial_len} bytes) ---\n{serial}--- end guest serial ---",
+                        serial_len = serial_tail.len(),
+                        serial = String::from_utf8_lossy(&serial_tail),
                     )));
                 }
                 eprintln!("vm-kvm: WARNING post-fork reseed failed (opted out of seal): {e}");
+            }
+        }
+        // Reseed has succeeded (or has been explicitly opted out of).
+        // Only now do we bind the port-forward listeners: a tenant
+        // service in the fork becomes externally reachable strictly
+        // after its `/dev/urandom` has been re-seeded, closing the
+        // window where a TLS or token service could answer with
+        // keys derived from a stale CRNG. (Reapply of PR #392
+        // follow-up that was dropped by the squash.)
+        #[cfg(feature = "virtio-net-smoltcp")]
+        {
+            match Self::build_port_proxies(&config, &runtime.net_smoltcp) {
+                Ok(proxies) => runtime.port_proxies = proxies,
+                Err(e) => {
+                    Self::shutdown_runtime(thread, runtime, self.kick_signal);
+                    return Err(e);
+                }
             }
         }
         let endpoints = Self::runtime_endpoints(&runtime);
@@ -3182,7 +3271,24 @@ fn run_vcpu_loop(
             }
             continue;
         }
-        match vcpu.run() {
+        control.vm_entries.fetch_add(1, Ordering::Relaxed);
+        let run_result = vcpu.run();
+        let exit_kind: u32 = match &run_result {
+            Ok(VcpuExit::IoOut(..)) => 1,
+            Ok(VcpuExit::IoIn(..)) => 2,
+            Ok(VcpuExit::MmioRead(..)) => 3,
+            Ok(VcpuExit::MmioWrite(..)) => 4,
+            Ok(VcpuExit::Hlt) => 5,
+            Ok(VcpuExit::Shutdown) => 6,
+            Ok(VcpuExit::Intr) => 7,
+            Ok(VcpuExit::FailEntry(..)) => 8,
+            Ok(VcpuExit::InternalError) => 9,
+            Ok(_) => 10,
+            Err(e) if e.errno() == EINTR => 11,
+            Err(_) => 12,
+        };
+        control.last_exit_kind.store(exit_kind, Ordering::Relaxed);
+        match run_result {
             Ok(VcpuExit::IoOut(port, data)) => handle_io_out(port, data, &serial_output)?,
             Ok(VcpuExit::IoIn(port, data)) => handle_io_in(port, data),
             Ok(VcpuExit::MmioRead(addr, data)) => {
