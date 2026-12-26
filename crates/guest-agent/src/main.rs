@@ -99,6 +99,16 @@ const VMADDR_CID_HOST: u32 = 2;
 const DEFAULT_VSOCK_PORT: u32 = 1024;
 
 fn main() {
+    // Route panics to /dev/kmsg so a crash of PID 1 shows up on the
+    // host serial console instead of only as the kernel's
+    // "Attempted to kill init!" line with no cause. Without this, a
+    // `panic!` (including the one `eprintln!` raises when stderr is
+    // not wired to a tty, which is the common minimal-initramfs
+    // case) kills init silently from the host's point of view.
+    std::panic::set_hook(Box::new(|info| {
+        kmsg_log(&format!("nanovm-agent: PANIC: {info}\n"));
+    }));
+
     // Tick mode: a busy-spin loop that periodically logs a monotonically
     // increasing counter. Used by the snapshot/restore test as a guest that
     // (a) stays runnable (never HLT-idles, so the VM doesn't stop) and
@@ -270,7 +280,7 @@ fn run_line_delimited_session(input: impl BufRead, mut out: impl Write) {
             Ok(l) if l.trim().is_empty() => continue,
             Ok(l) => l,
             Err(e) => {
-                eprintln!("nanovm-agent: stdin read error: {e}");
+                kmsg_log(&format!("nanovm-agent: stdin read error: {e}\n"));
                 break;
             }
         };
@@ -303,7 +313,15 @@ fn run_length_prefixed_session(mut input: impl Read, mut out: impl Write) {
             Ok(Some(frame)) => frame,
             Ok(None) => break,
             Err(e) => {
-                eprintln!("nanovm-agent: framed read error: {e}");
+                // `eprintln!` would PANIC here when stderr is not
+                // wired to a tty (common in a minimal initramfs
+                // where PID 1 is the agent), killing init. Route
+                // through `/dev/kmsg` instead. The commonest cause
+                // of this path is the host tearing the socket down
+                // via `VIRTIO_VSOCK_EVENT_TRANSPORT_RESET` — in
+                // which case `run_vsock_session`'s outer loop
+                // reconnects immediately after we break.
+                kmsg_log(&format!("nanovm-agent: framed read error: {e}\n"));
                 break;
             }
         };
@@ -335,7 +353,9 @@ fn run_length_prefixed_session(mut input: impl Read, mut out: impl Write) {
             let resp: Response = match serde_json::from_slice(frame) {
                 Ok(resp) => resp,
                 Err(e) => {
-                    eprintln!("nanovm-agent: internal framed decode error: {e}");
+                    kmsg_log(&format!(
+                        "nanovm-agent: internal framed decode error: {e}\n"
+                    ));
                     return;
                 }
             };
@@ -942,7 +962,7 @@ fn write_response(out: &mut impl Write, resp: &Response) -> Result<(), ()> {
     let json = match serde_json::to_string(resp) {
         Ok(s) => s,
         Err(e) => {
-            eprintln!("nanovm-agent: serialize error: {e}");
+            kmsg_log(&format!("nanovm-agent: serialize error: {e}\n"));
             return Err(());
         }
     };
@@ -977,7 +997,7 @@ fn write_frame(out: &mut impl Write, resp: &Response) -> Result<(), ()> {
     let json = match serde_json::to_vec(resp) {
         Ok(buf) => buf,
         Err(e) => {
-            eprintln!("nanovm-agent: serialize error: {e}");
+            kmsg_log(&format!("nanovm-agent: serialize error: {e}\n"));
             return Err(());
         }
     };
