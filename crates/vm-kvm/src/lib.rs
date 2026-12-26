@@ -2432,7 +2432,11 @@ impl Hypervisor for KvmHypervisor {
         let mut vsock_reset_was_pending = false;
         let mut vsock_reset_process_ok = false;
         let mut vsock_reset_irq_raised = false;
-        let mut vsock_reset_irq_ok = true;
+        // Starts false; only set true on the branch that actually
+        // pulsed the IRQ successfully. Reading this back for diag
+        // only makes sense when `vsock_reset_irq_raised` is also
+        // true — otherwise no pulse was attempted.
+        let mut vsock_reset_irq_ok = false;
         if let Some(backend) = runtime.vsock.as_ref() {
             let mem = GuestRamMem(&runtime.boot_plan.guest_mem);
             let mut device = backend.lock_device();
@@ -2451,11 +2455,11 @@ impl Hypervisor for KvmHypervisor {
                             // of its session until some later kick.
                             // (Reapply of PR #392 follow-up that was
                             // dropped by the squash.)
-                            if let Err(e) = backend.pulse_irq() {
-                                vsock_reset_irq_ok = false;
-                                eprintln!(
+                            match backend.pulse_irq() {
+                                Ok(()) => vsock_reset_irq_ok = true,
+                                Err(e) => eprintln!(
                                     "vm-kvm: WARNING pulse IRQ for TRANSPORT_RESET on restore failed: {e}"
-                                );
+                                ),
                             }
                         }
                     }

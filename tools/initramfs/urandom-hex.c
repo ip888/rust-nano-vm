@@ -28,8 +28,16 @@ int main(void) {
     while (got < (ssize_t)sizeof buf) {
         ssize_t n = read(fd, buf + got, sizeof buf - got);
         if (n < 0 && errno == EINTR) continue;
-        if (n <= 0) {
+        if (n < 0) {
             fprintf(stderr, "urandom-hex: read: %s\n", strerror(errno));
+            close(fd);
+            return 1;
+        }
+        if (n == 0) {
+            // /dev/urandom cannot EOF; if it does, something is
+            // seriously wrong — report distinctly rather than
+            // printing `strerror(0)` which is "Success".
+            fprintf(stderr, "urandom-hex: unexpected EOF on /dev/urandom\n");
             close(fd);
             return 1;
         }

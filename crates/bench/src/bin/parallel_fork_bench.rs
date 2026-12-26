@@ -590,6 +590,24 @@ fn main() -> Result<()> {
             "time-until-safe-to-use (restore + agent reconnect + post_fork_reseed)"
         },
     );
+    // With the seal on, every fork restores with the same vsock_cid
+    // as the source snapshot. Today's restore path does not yet
+    // allocate a fresh cid per fork, so running many forks in
+    // parallel can collide on vhost-vsock's cid uniqueness and
+    // produce either a restore error or cross-fork traffic mixing.
+    // The characteristic 1→N parallel measurement should therefore
+    // be taken with `--skip-reseed` until the cid-rewrite lands;
+    // the safe-to-use number is best taken with `--forks 1`.
+    if !args.skip_reseed && args.forks > 1 {
+        eprintln!(
+            "nanovm-parallel-fork-bench: NOTE — running {} forks with the \
+             fork-entropy seal on. All forks will share the source's \
+             vsock_cid; safe-to-use timing is only reliable at --forks 1 \
+             until per-fork cid allocation lands. For the mmap-only \
+             fork-many number, pass --skip-reseed.",
+            args.forks,
+        );
+    }
 
     let mut per_run: Vec<BatchStats> = Vec::with_capacity(args.runs);
     for run_idx in 0..args.runs {

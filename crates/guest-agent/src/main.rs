@@ -759,7 +759,34 @@ fn ensure_random_dev_nodes() {
         ("/dev/random\0", 1u32, 8u32),
         ("/dev/urandom\0", 1u32, 9u32),
     ] {
-        if std::path::Path::new(path.trim_end_matches('\0')).exists() {
+        let path_str = path.trim_end_matches('\0');
+        // If a path is already there, only accept the *correct* char
+        // device. Anything else — a regular file, a symlink, a char
+        // device with the wrong major/minor — would silently bypass
+        // the kernel CRNG when the reseed path later `open(2)`s this
+        // path. Leave such a file in place and let the reseed `open`
+        // + `write` either hit the right node (if we `continue`) or
+        // surface the error (if we re-mknod and fail with EEXIST).
+        if let Ok(meta) = std::fs::symlink_metadata(path_str) {
+            use std::os::unix::fs::FileTypeExt;
+            use std::os::unix::fs::MetadataExt;
+            let want = libc::makedev(major, minor);
+            let is_right_char = meta.file_type().is_char_device() && meta.rdev() == want;
+            if is_right_char {
+                continue;
+            }
+            // Wrong kind of file sitting at /dev/urandom — do NOT
+            // mknod over it (we can't) and do NOT silently accept it.
+            // Logging to /dev/kmsg is the strongest action we can
+            // take from here; the fail-closed seal catches the real
+            // failure when `reseed_entropy_at` opens this path and
+            // the kernel declines our ioctl on a non-CRNG fd.
+            kmsg_log(&format!(
+                "nanovm-agent: {} exists but is not char {}:{} — \
+                 refusing to replace; the reseed step will fail \
+                 closed if this path is not a CRNG device\n",
+                path_str, major, minor
+            ));
             continue;
         }
         let mode = libc::S_IFCHR | 0o666;
@@ -773,10 +800,7 @@ fn ensure_random_dev_nodes() {
         let ret = unsafe { libc::mknod(path.as_ptr() as *const _, mode, dev) };
         if ret != 0 {
             let err = std::io::Error::last_os_error();
-            kmsg_log(&format!(
-                "nanovm-agent: ensure {} skipped: {err}\n",
-                path.trim_end_matches('\0')
-            ));
+            kmsg_log(&format!("nanovm-agent: ensure {path_str} skipped: {err}\n"));
         }
     }
 }
