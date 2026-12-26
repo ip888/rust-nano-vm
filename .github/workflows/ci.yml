@@ -135,19 +135,19 @@ jobs:
 
   kvm-probe:
     # Runs on every PR to answer the empirical question "does the
-    # GitHub-hosted runner expose /dev/kvm?". If it does, run the
-    # G4 fork-entropy seal tests end-to-end on CI. If it does not,
-    # record the fact in the step log so the next session doesn't
-    # have to guess. This job is `continue-on-error: true` so a
-    # missing /dev/kvm never blocks a merge; only a *present*
-    # /dev/kvm that then fails the tests does.
+    # GitHub-hosted runner expose a working /dev/kvm?". The probe
+    # step itself is `continue-on-error: true` — a missing or
+    # unusable /dev/kvm is NOT a merge blocker, we just record it.
+    # The seal-test step is NOT marked continue-on-error, so a
+    # runner that does expose a working /dev/kvm must also pass
+    # the G4 fork-entropy seal tests, or the job fails.
     name: /dev/kvm probe (informational)
     runs-on: ubuntu-latest
-    continue-on-error: true
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - name: Probe /dev/kvm
         id: probe
+        continue-on-error: true
         run: |
           set +e
           echo "runner: $RUNNER_OS / $(lsb_release -ds 2>/dev/null || uname -a)"
@@ -158,13 +158,25 @@ jobs:
             echo "no /dev/kvm on this runner — G4 CI probe will stop here."
             exit 0
           fi
-          # Try to actually open the device read/write; the ls above
-          # can lie if the runner masks the node with 000 permissions.
-          python3 -c 'open("/dev/kvm","rb+").close()' 2>&1 | tee -a /tmp/kvm-ls.log
+          # `open()` alone only checks the inode's rwx bits — a stub
+          # char device would read as "openable". The real proof is
+          # the KVM_GET_API_VERSION ioctl (0xAE00, _IO(KVMIO, 0x00))
+          # which every real KVM subsystem answers. `-I` isolates
+          # python from the checked-out repo's working directory.
+          python3 -I -c '
+          import fcntl, os
+          KVM_GET_API_VERSION = 0xAE00
+          fd = os.open("/dev/kvm", os.O_RDWR)
+          try:
+              v = fcntl.ioctl(fd, KVM_GET_API_VERSION, 0)
+              print(f"KVM_GET_API_VERSION returned {v}")
+          finally:
+              os.close(fd)
+          ' 2>&1 | tee -a /tmp/kvm-ls.log
           orc=$?
           if [ "$orc" -ne 0 ]; then
             echo "KVM_AVAILABLE=false" >>"$GITHUB_OUTPUT"
-            echo "/dev/kvm exists but cannot be opened by this user."
+            echo "/dev/kvm exists but does not answer KVM_GET_API_VERSION."
             exit 0
           fi
           echo "KVM_AVAILABLE=true" >>"$GITHUB_OUTPUT"
@@ -181,9 +193,8 @@ jobs:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
-            target
           key: ${{ runner.os }}-cargo-kvm-probe-${{ hashFiles('**/Cargo.lock', 'rust-toolchain.toml') }}
-      - name: Run G4 seal tests (only if /dev/kvm opens)
+      - name: Run G4 seal tests (only if KVM_GET_API_VERSION answered)
         if: steps.probe.outputs.KVM_AVAILABLE == 'true'
         run: |
           cargo test --release -p vm-kvm --features kvm \
