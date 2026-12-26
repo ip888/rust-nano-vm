@@ -75,6 +75,14 @@ use vm_kvm::KvmHypervisor;
 #[cfg(feature = "kvm")]
 const AGENT_BANNER: &str = "nanovm-agent: ready";
 
+/// Substring the Rust guest-agent prints once its vsock session is up
+/// and it is ready to take requests from the host. We wait for this
+/// (not just the `ready` banner) before taking the warm snapshot when
+/// the seal is on, so the snapshot has a live vsock session that the
+/// forks can transport-reset + reseed over.
+#[cfg(feature = "kvm")]
+const AGENT_VSOCK_BANNER: &str = "vsock connected; serving requests";
+
 #[cfg(feature = "kvm")]
 #[derive(Parser, Debug)]
 #[command(
@@ -126,6 +134,15 @@ struct Args {
     /// Print per-fork latencies, not just the summary.
     #[arg(long)]
     verbose: bool,
+
+    /// Skip the fork-entropy seal (no vsock, no `post_fork_reseed`).
+    /// Per-fork latency becomes the pure `mmap(MAP_PRIVATE)` + vCPU
+    /// restart cost — useful for diagnosing where time goes, but NOT
+    /// the number to quote: in that mode the fork is NOT yet safe for
+    /// a tenant to use (shared CRNG state with every sibling). Default
+    /// is to include the seal.
+    #[arg(long)]
+    skip_reseed: bool,
 }
 
 /// Boot a golden VM, wait for the banner, and return its handle.
@@ -135,6 +152,14 @@ fn boot_golden(hv: &KvmHypervisor, cfg: &VmConfig, args: &Args) -> Result<vm_cor
     let golden = hv.create_vm(cfg).context("create golden VM")?;
     hv.start(golden.id).context("start golden VM")?;
 
+    // With the seal on we need a live vsock session in the snapshot;
+    // without it, just reaching userspace is enough.
+    let target_banner = if args.skip_reseed {
+        AGENT_BANNER
+    } else {
+        AGENT_VSOCK_BANNER
+    };
+
     let deadline = Instant::now() + Duration::from_secs(args.timeout_secs);
     let poll = Duration::from_millis(args.poll_interval_ms);
     loop {
@@ -143,14 +168,14 @@ fn boot_golden(hv: &KvmHypervisor, cfg: &VmConfig, args: &Args) -> Result<vm_cor
             .ok()
             .map(|b| String::from_utf8_lossy(&b).into_owned())
             .unwrap_or_default();
-        if serial.contains(AGENT_BANNER) {
+        if serial.contains(target_banner) {
             return Ok(golden);
         }
         if Instant::now() >= deadline {
             let _ = hv.stop(golden.id);
             let _ = hv.destroy(golden.id);
             return Err(anyhow!(
-                "golden VM did not reach `{AGENT_BANNER}` within {}s",
+                "golden VM did not reach `{target_banner}` within {}s",
                 args.timeout_secs
             ));
         }
@@ -538,14 +563,40 @@ fn main() -> Result<()> {
     // `Arc<KvmHypervisor>` so we can hand clones to spawned worker
     // threads without widening the trait.
     let hv = Arc::new(KvmHypervisor::new().context("open /dev/kvm")?);
+    // Default: measure time-until-safe-to-use — `restore()` blocks
+    // until the agent reconnects over vsock and `post_fork_reseed`
+    // finishes, which is the latency a tenant actually waits for.
+    // `--skip-reseed` opts out for mmap-only diagnosis.
+    let (vsock_cid, require_seal) = if args.skip_reseed {
+        (None, false)
+    } else {
+        (Some(3), true)
+    };
     let cfg = VmConfig {
         vcpus: 1,
         memory_mib: args.memory_mib,
         kernel: Some(args.kernel.clone()),
         initrd: Some(args.initrd.clone()),
+        vsock_cid,
         cmdline: "console=ttyS0,115200 panic=-1 rdinit=/init".into(),
+        require_fork_entropy_seal: require_seal,
         ..VmConfig::default()
     };
+    println!(
+        "nanovm-parallel-fork-bench: measurement = {}",
+        if args.skip_reseed {
+            "mmap+vCPU-restart only (NOT safe-to-use; use for diagnosis)"
+        } else {
+            "time-until-safe-to-use (restore + agent reconnect + post_fork_reseed)"
+        },
+    );
+    // Note on vsock_cid: every fork's VsockBackend is per-VM
+    // in-process (no vhost-vsock, no shared host AF_VSOCK socket),
+    // so forks sharing the source snapshot's cid is purely a
+    // guest-side addressing convention — no cross-fork leakage or
+    // kernel-level collision. See `source_vm_answers_after_snapshot`
+    // and `three_forks_are_isolated_and_sealed_in_parallel` for the
+    // proof-by-test.
 
     let mut per_run: Vec<BatchStats> = Vec::with_capacity(args.runs);
     for run_idx in 0..args.runs {

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Build a minimal initramfs (newc cpio) for the guest-boot tests.
 #
-# Three variants, selected by NANOVM_INIT (default: test):
+# Four variants, selected by NANOVM_INIT (default: test):
 #
 #   NANOVM_INIT=test      → /init is the tiny C fixture from init.c.
 #                           Output: cache/initramfs.cpio
@@ -23,6 +23,16 @@
 #                           — proves the Host→Guest TCP path via
 #                           TcpProxy + SmoltcpBackend + virtio-net
 #                           ring works end to end).
+#
+#   NANOVM_INIT=agent-fork-test
+#                         → same as `agent` plus a tiny static test
+#                           helper /urandom-hex (64 bytes from
+#                           /dev/urandom → 128 hex chars on stdout).
+#                           Output: cache/initramfs-agent-fork-test.cpio
+#                           (used by tests/g4_fork_entropy_seal_boot.rs::
+#                           two_forks_see_different_urandom_bytes —
+#                           proves warm-fork reseed gives each fork its
+#                           own CRNG state).
 #
 # All variants ship /dev + /dev/console (char 5:1) so the kernel
 # wires init's stdio to the serial console (console=ttyS0).
@@ -93,9 +103,33 @@ case "${VARIANT}" in
     INIT_BIN="${CACHE}/init-net-echo"
     gcc -static -no-pie -Os -s -Wall -Wextra -o "${INIT_BIN}" "${INIT_SRC}"
     ;;
+  agent-fork-test)
+    # Identical to `agent`, plus a tiny static test helper /urandom-hex.
+    # Used only by the warm-fork G4 acceptance test, which needs to read
+    # /dev/urandom from inside two forked guests and compare the bytes.
+    # The test uses the agent's exec RPC; the normal `agent` image is
+    # minimal (no shell), so we ship a single-purpose helper that reads
+    # 64 bytes and writes 128 hex chars to stdout. Keeping it in its own
+    # variant means the real `agent` image stays free of test-only code.
+    OUT="${CACHE}/initramfs-agent-fork-test.cpio"
+    if ! rustup target list --installed 2>/dev/null | grep -q "${MUSL_TARGET}"; then
+      echo "initramfs: missing Rust target ${MUSL_TARGET}" >&2
+      echo "initramfs:   rustup target add ${MUSL_TARGET}" >&2
+      exit 1
+    fi
+    echo "initramfs: variant=agent-fork-test — building guest-agent + /urandom-hex"
+    ( cd "${WORKSPACE}" \
+        && RUSTFLAGS="-C relocation-model=static" \
+           cargo build -p guest-agent --target "${MUSL_TARGET}" --release )
+    INIT_BIN="${WORKSPACE}/target/${MUSL_TARGET}/release/nanovm-agent"
+    URANDOM_HEX_SRC="${HERE}/urandom-hex.c"
+    URANDOM_HEX_BIN="${CACHE}/urandom-hex"
+    gcc -static -no-pie -Os -s -Wall -Wextra -o "${URANDOM_HEX_BIN}" "${URANDOM_HEX_SRC}"
+    INIT_SRC="${INIT_BIN}"
+    ;;
   *)
     echo "initramfs: unknown NANOVM_INIT='${VARIANT}'" >&2
-    echo "initramfs:   want one of: test, agent, net-echo" >&2
+    echo "initramfs:   want one of: test, agent, net-echo, agent-fork-test" >&2
     exit 1
     ;;
 esac
@@ -123,6 +157,12 @@ fi
 # (1:5) are required the moment the agent spawns a child: Rust's
 # `Command` opens /dev/null for any null stdio (e.g. `Stdio::null()`),
 # and a missing node makes the spawn fail with ENOENT.
+#
+# /dev/random (1:8) and /dev/urandom (1:9) are needed by the post-
+# fork reseed path: the agent opens them to mix in the host-supplied
+# seed and to call RNDRESEEDCRNG. Without them, ReseedEntropy fails
+# with ENOENT and the G4 seal aborts the restore — the correct
+# failure mode but it keeps the warm-fork path from passing.
 CPIO_LIST="${CACHE}/${VARIANT}.list"
 cat > "${CPIO_LIST}" <<EOF
 dir /dev 0755 0 0
@@ -130,8 +170,15 @@ nod /dev/console 0600 0 0 c 5 1
 nod /dev/kmsg 0644 0 0 c 1 11
 nod /dev/null 0666 0 0 c 1 3
 nod /dev/zero 0666 0 0 c 1 5
+nod /dev/random 0666 0 0 c 1 8
+nod /dev/urandom 0666 0 0 c 1 9
 file /init ${INIT_BIN} 0755 0 0
 EOF
+
+# Fork-test variant ships one extra helper beside /init.
+if [[ "${VARIANT}" == "agent-fork-test" ]]; then
+  echo "file /urandom-hex ${URANDOM_HEX_BIN} 0755 0 0" >> "${CPIO_LIST}"
+fi
 
 # ---- generate the cpio ----------------------------------------------
 echo "initramfs: generating ${OUT}"
@@ -146,4 +193,5 @@ case "${VARIANT}" in
   test)     echo "Run: cargo test -p vm-kvm --features kvm initramfs_boot -- --nocapture" ;;
   agent)    echo "Run: cargo test -p vm-kvm --features kvm agent_init_boot -- --nocapture" ;;
   net-echo) echo "Run: cargo test -p vm-kvm --features kvm,virtio-net-smoltcp virtio_net_smoltcp_data_path_boot -- --nocapture" ;;
+  agent-fork-test) echo "Run: cargo test -p vm-kvm --features kvm --release --test g4_fork_entropy_seal_boot -- two_forks_see_different_urandom_bytes --nocapture" ;;
 esac

@@ -99,6 +99,24 @@ const VMADDR_CID_HOST: u32 = 2;
 const DEFAULT_VSOCK_PORT: u32 = 1024;
 
 fn main() {
+    // Route panics to /dev/kmsg so a crash of PID 1 shows up on the
+    // host serial console instead of only as the kernel's
+    // "Attempted to kill init!" line with no cause. Without this, a
+    // `panic!` (including the one `eprintln!` raises when stderr is
+    // not wired to a tty, which is the common minimal-initramfs
+    // case) kills init silently from the host's point of view.
+    std::panic::set_hook(Box::new(|info| {
+        kmsg_log(&format!("nanovm-agent: PANIC: {info}\n"));
+    }));
+
+    // Defence in depth: the post-fork reseed path opens /dev/urandom
+    // and /dev/random. A minimal initramfs may ship without those
+    // nodes — build-initramfs.sh now creates them, but other rootfs
+    // builders (tenant images, demo scripts) can miss them. Create
+    // them best-effort at startup; a real open-failure on reseed
+    // still aborts the restore (fail-closed) as before.
+    ensure_random_dev_nodes();
+
     // Tick mode: a busy-spin loop that periodically logs a monotonically
     // increasing counter. Used by the snapshot/restore test as a guest that
     // (a) stays runnable (never HLT-idles, so the VM doesn't stop) and
@@ -270,7 +288,7 @@ fn run_line_delimited_session(input: impl BufRead, mut out: impl Write) {
             Ok(l) if l.trim().is_empty() => continue,
             Ok(l) => l,
             Err(e) => {
-                eprintln!("nanovm-agent: stdin read error: {e}");
+                kmsg_log(&format!("nanovm-agent: stdin read error: {e}\n"));
                 break;
             }
         };
@@ -303,7 +321,15 @@ fn run_length_prefixed_session(mut input: impl Read, mut out: impl Write) {
             Ok(Some(frame)) => frame,
             Ok(None) => break,
             Err(e) => {
-                eprintln!("nanovm-agent: framed read error: {e}");
+                // `eprintln!` would PANIC here when stderr is not
+                // wired to a tty (common in a minimal initramfs
+                // where PID 1 is the agent), killing init. Route
+                // through `/dev/kmsg` instead. The commonest cause
+                // of this path is the host tearing the socket down
+                // via `VIRTIO_VSOCK_EVENT_TRANSPORT_RESET` — in
+                // which case `run_vsock_session`'s outer loop
+                // reconnects immediately after we break.
+                kmsg_log(&format!("nanovm-agent: framed read error: {e}\n"));
                 break;
             }
         };
@@ -335,7 +361,9 @@ fn run_length_prefixed_session(mut input: impl Read, mut out: impl Write) {
             let resp: Response = match serde_json::from_slice(frame) {
                 Ok(resp) => resp,
                 Err(e) => {
-                    eprintln!("nanovm-agent: internal framed decode error: {e}");
+                    kmsg_log(&format!(
+                        "nanovm-agent: internal framed decode error: {e}\n"
+                    ));
                     return;
                 }
             };
@@ -718,6 +746,65 @@ fn handle_reseed_entropy(seed: Vec<u8>) -> Result<ResponseBody, RpcError> {
     reseed_entropy_at(&urandom_path(), seed)
 }
 
+/// Best-effort creation of `/dev/random` and `/dev/urandom` as
+/// character device nodes (major 1, minors 8 and 9). Called from
+/// `main` before any reseed can fire. Does nothing when the nodes
+/// already exist, when the agent lacks `CAP_MKNOD`, or when `mknod`
+/// otherwise fails: the post-fork reseed path will then surface the
+/// real reason on its own as an `Err` and the G4 seal aborts the
+/// restore, which is the correct fail-closed behaviour.
+fn ensure_random_dev_nodes() {
+    // (path, major, minor)
+    for (path, major, minor) in [
+        ("/dev/random\0", 1u32, 8u32),
+        ("/dev/urandom\0", 1u32, 9u32),
+    ] {
+        let path_str = path.trim_end_matches('\0');
+        // If a path is already there, only accept the *correct* char
+        // device. Anything else — a regular file, a symlink, a char
+        // device with the wrong major/minor — would silently bypass
+        // the kernel CRNG when the reseed path later `open(2)`s this
+        // path. Leave such a file in place and let the reseed `open`
+        // + `write` either hit the right node (if we `continue`) or
+        // surface the error (if we re-mknod and fail with EEXIST).
+        if let Ok(meta) = std::fs::symlink_metadata(path_str) {
+            use std::os::unix::fs::FileTypeExt;
+            use std::os::unix::fs::MetadataExt;
+            let want = libc::makedev(major, minor);
+            let is_right_char = meta.file_type().is_char_device() && meta.rdev() == want;
+            if is_right_char {
+                continue;
+            }
+            // Wrong kind of file sitting at /dev/urandom — do NOT
+            // mknod over it (we can't) and do NOT silently accept it.
+            // Logging to /dev/kmsg is the strongest action we can
+            // take from here; the fail-closed seal catches the real
+            // failure when `reseed_entropy_at` opens this path and
+            // the kernel declines our ioctl on a non-CRNG fd.
+            kmsg_log(&format!(
+                "nanovm-agent: {} exists but is not char {}:{} — \
+                 refusing to replace; the reseed step will fail \
+                 closed if this path is not a CRNG device\n",
+                path_str, major, minor
+            ));
+            continue;
+        }
+        let mode = libc::S_IFCHR | 0o666;
+        let dev = libc::makedev(major, minor);
+        // SAFETY: path is a NUL-terminated C string literal; `mode`
+        // and `dev` are POD. `mknod` returns 0 on success and sets
+        // errno otherwise; we discard the return because this is
+        // best-effort and the reseed path will fail loudly if the
+        // node truly cannot be opened.
+        #[allow(unsafe_code)]
+        let ret = unsafe { libc::mknod(path.as_ptr() as *const _, mode, dev) };
+        if ret != 0 {
+            let err = std::io::Error::last_os_error();
+            kmsg_log(&format!("nanovm-agent: ensure {path_str} skipped: {err}\n"));
+        }
+    }
+}
+
 /// Linux RNDRESEEDCRNG ioctl: `_IO('R', 7)`. Forces the kernel
 /// ChaCha20 CRNG to reseed from the input pool now, rather than at
 /// the next scheduled reseed interval (~5 minutes). A plain write
@@ -942,7 +1029,7 @@ fn write_response(out: &mut impl Write, resp: &Response) -> Result<(), ()> {
     let json = match serde_json::to_string(resp) {
         Ok(s) => s,
         Err(e) => {
-            eprintln!("nanovm-agent: serialize error: {e}");
+            kmsg_log(&format!("nanovm-agent: serialize error: {e}\n"));
             return Err(());
         }
     };
@@ -977,7 +1064,7 @@ fn write_frame(out: &mut impl Write, resp: &Response) -> Result<(), ()> {
     let json = match serde_json::to_vec(resp) {
         Ok(buf) => buf,
         Err(e) => {
-            eprintln!("nanovm-agent: serialize error: {e}");
+            kmsg_log(&format!("nanovm-agent: serialize error: {e}\n"));
             return Err(());
         }
     };

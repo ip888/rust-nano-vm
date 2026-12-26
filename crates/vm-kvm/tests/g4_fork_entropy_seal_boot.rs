@@ -81,6 +81,20 @@ fn fixtures() -> Option<(PathBuf, PathBuf)> {
     Some((kernel, initrd))
 }
 
+/// Fixtures for the happy-path test, which reads `/dev/urandom` from
+/// inside the forked guest through the agent's exec RPC. The default
+/// `agent` image has no shell, so we use the `agent-fork-test` variant
+/// that also ships `/urandom-hex`, a tiny static helper that prints
+/// 64 random bytes as hex.
+fn fork_test_fixtures() -> Option<(PathBuf, PathBuf)> {
+    let kernel = resolve("NANOVM_TEST_KERNEL", "tools/kernel/cache/bzImage")?;
+    let initrd = resolve(
+        "NANOVM_TEST_AGENT_FORK_TEST_INITRAMFS",
+        "tools/initramfs/cache/initramfs-agent-fork-test.cpio",
+    )?;
+    Some((kernel, initrd))
+}
+
 fn open_hv() -> Option<KvmHypervisor> {
     if !PathBuf::from("/dev/kvm").exists() {
         eprintln!("g4_fork_entropy_seal_boot: skipping — /dev/kvm is unavailable.");
@@ -234,10 +248,10 @@ fn restore_fails_closed_when_post_fork_reseed_cannot_land() {
 /// connection.
 #[test]
 fn two_forks_see_different_urandom_bytes() {
-    let Some((kernel, initrd)) = fixtures() else {
+    let Some((kernel, initrd)) = fork_test_fixtures() else {
         eprintln!(
             "g4 happy-path: skipping — run tools/kernel/build-tiny-kernel.sh and \
-             NANOVM_INIT=agent tools/initramfs/build-initramfs.sh first."
+             NANOVM_INIT=agent-fork-test tools/initramfs/build-initramfs.sh first."
         );
         return;
     };
@@ -311,31 +325,314 @@ fn two_forks_see_different_urandom_bytes() {
     eprintln!("g4 happy-path: two forks saw distinct /dev/urandom bytes");
 }
 
+/// A3: the source VM must stay serviceable after `snapshot()`.
+///
+/// `snapshot()` drops every live vsock connection and queues a
+/// `VIRTIO_VSOCK_EVENT_TRANSPORT_RESET` for the paused VM (see
+/// `docs/vsock-snapshot-design.md`), then resumes the source. The
+/// guest-agent is supposed to see the reset, reconnect on its own
+/// (PR #385), and keep serving exec requests from the host. Without
+/// that path, a caller who snapshots a running tenant VM would lose
+/// its agent session entirely and have to tear the source down.
+#[test]
+fn source_vm_answers_after_snapshot() {
+    let Some((kernel, initrd)) = fork_test_fixtures() else {
+        eprintln!(
+            "g4 A3: skipping — run tools/kernel/build-tiny-kernel.sh and \
+             NANOVM_INIT=agent-fork-test tools/initramfs/build-initramfs.sh first."
+        );
+        return;
+    };
+    let Some(hv) = open_hv() else {
+        return;
+    };
+
+    let cfg = VmConfig {
+        vcpus: 1,
+        memory_mib: SMALL_MEM_MIB,
+        kernel: Some(kernel),
+        initrd: Some(initrd),
+        vsock_cid: Some(3),
+        cmdline: "console=ttyS0,115200 panic=-1 rdinit=/init".into(),
+        require_fork_entropy_seal: true,
+        ..VmConfig::default()
+    };
+
+    let source = hv.create_vm(&cfg).expect("create_vm");
+    hv.start(source.id).expect("start");
+    let serial = wait_for_serial(
+        &hv,
+        source.id,
+        "vsock connected; serving requests",
+        Duration::from_secs(40),
+    );
+    assert!(
+        serial.contains("vsock connected"),
+        "guest-agent never opened its first vsock session.\n  serial:\n{serial}"
+    );
+    let serial_pre_snap_len = serial.len();
+
+    // Baseline: exec works before snapshot.
+    let before = read_urandom_hex(&hv, source.id);
+    assert_eq!(before.len(), 128, "pre-snapshot /urandom-hex output short");
+
+    // Take the snapshot. This drops the source's vsock connection and
+    // queues TRANSPORT_RESET for its (still running) guest.
+    //
+    // `snapshot()` now gates on `is_quiescent` BEFORE dropping live
+    // connections (re-applied PR #392 follow-up), which means the
+    // exec RPC's response must have fully drained from the vsock's
+    // rx ring before the snapshot will succeed. In practice
+    // `exec_in_guest` returns only when the host has read the whole
+    // response, so this window is short — but on a slow host it can
+    // still be non-zero. Retry a few times with a small backoff
+    // rather than fail the test.
+    let snap = {
+        let mut last_err: Option<String> = None;
+        let mut taken = None;
+        for _ in 0..20 {
+            match hv.snapshot(source.id) {
+                Ok(s) => {
+                    taken = Some(s);
+                    break;
+                }
+                Err(e) => {
+                    let msg = e.to_string();
+                    if msg.contains("settle") || msg.contains("quiescent") {
+                        last_err = Some(msg);
+                        std::thread::sleep(Duration::from_millis(50));
+                        continue;
+                    }
+                    panic!("g4 A3: unexpected snapshot error: {msg}");
+                }
+            }
+        }
+        taken.unwrap_or_else(|| {
+            panic!(
+                "g4 A3: snapshot never became quiescent after 20 retries; \
+                 last error: {}",
+                last_err.unwrap_or_else(|| "<none>".to_string())
+            )
+        })
+    };
+
+    // The agent must reconnect on its own. We wait for a *second*
+    // "vsock connected" banner by scanning past the slice of serial
+    // text that was already there when we took the snapshot.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let reconnected = loop {
+        let s = hv
+            .serial_output(source.id)
+            .map(|b| String::from_utf8_lossy(&b).into_owned())
+            .unwrap_or_default();
+        if s.len() > serial_pre_snap_len
+            && s[serial_pre_snap_len..].contains("vsock connected; serving requests")
+        {
+            break s;
+        }
+        if Instant::now() >= deadline {
+            panic!(
+                "g4 A3: source agent did not reconnect within 30s after snapshot.\n\
+                 pre-snapshot serial len = {serial_pre_snap_len}\n\
+                 current serial:\n{s}"
+            );
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    assert!(
+        reconnected[serial_pre_snap_len..].contains("vsock connected"),
+        "no reconnect banner after snapshot.\n  serial tail:\n{}",
+        &reconnected[serial_pre_snap_len..]
+    );
+
+    // And a fresh exec on the source VM must now succeed on the new
+    // vsock session, with no restart. We assert only shape here, not
+    // that the two reads differ: the source VM's CRNG is not reseeded
+    // at snapshot time (only forks are), and any by-value compare
+    // would be a brittle sanity check rather than a real invariant.
+    let after = read_urandom_hex(&hv, source.id);
+    assert_eq!(after.len(), 128, "post-snapshot /urandom-hex output short");
+    // `before` is unused past this point but we keep it to document
+    // what the test covers end-to-end.
+    let _ = before;
+
+    let _ = hv.stop(source.id);
+    let _ = hv.destroy(source.id);
+    let _ = hv.delete_snapshot(snap);
+    eprintln!("g4 A3: source VM kept serving exec after snapshot + reconnect");
+}
+
+/// Three forks of one snapshot must be alive at the same time, each
+/// with its own sealed CRNG, its own `/run/nanovm/fork_id`, and its
+/// own serviceable exec channel — and none of them must receive
+/// another fork's reply.
+///
+/// vm-kvm's virtio-vsock is **in-process per-VM**: no vhost-vsock, no
+/// shared host AF_VSOCK socket. The advertised guest cid is a
+/// convention inside each VM, so forks reusing the snapshot's cid is
+/// safe at the host side. This test is the empirical check.
+#[test]
+fn three_forks_are_isolated_and_sealed_in_parallel() {
+    let Some((kernel, initrd)) = fork_test_fixtures() else {
+        eprintln!(
+            "g4 three-fork: skipping — run tools/kernel/build-tiny-kernel.sh and \
+             NANOVM_INIT=agent-fork-test tools/initramfs/build-initramfs.sh first."
+        );
+        return;
+    };
+    let Some(hv) = open_hv() else {
+        return;
+    };
+
+    let cfg = VmConfig {
+        vcpus: 1,
+        memory_mib: SMALL_MEM_MIB,
+        kernel: Some(kernel),
+        initrd: Some(initrd),
+        vsock_cid: Some(3),
+        cmdline: "console=ttyS0,115200 panic=-1 rdinit=/init".into(),
+        require_fork_entropy_seal: true,
+        ..VmConfig::default()
+    };
+
+    let source = hv.create_vm(&cfg).expect("create_vm");
+    hv.start(source.id).expect("start");
+    let serial = wait_for_serial(
+        &hv,
+        source.id,
+        "vsock connected; serving requests",
+        Duration::from_secs(40),
+    );
+    assert!(
+        serial.contains("vsock connected"),
+        "guest-agent never opened its vsock session.\n  serial:\n{serial}"
+    );
+
+    let snap = hv.snapshot(source.id).expect("snapshot source");
+
+    // Three forks of the same snapshot. Each restore blocks on its
+    // own post_fork_reseed, so returning three VmHandles means all
+    // three seals landed — and both earlier siblings are still alive
+    // (nothing was torn down between restores).
+    let fork_a = hv.restore(snap).expect("restore fork A");
+    let fork_b = hv.restore(snap).expect("restore fork B");
+    let fork_c = hv.restore(snap).expect("restore fork C");
+
+    // Each fork must report its own /dev/urandom bytes.
+    let bytes_a = read_urandom_hex(&hv, fork_a.id);
+    let bytes_b = read_urandom_hex(&hv, fork_b.id);
+    let bytes_c = read_urandom_hex(&hv, fork_c.id);
+
+    // Each fork must have its own /run/nanovm/fork_id, written by
+    // the guest-agent after the seal landed. If two forks shared a
+    // vsock channel, they'd see each other's writes.
+    let fork_id_a = String::from_utf8(
+        hv.read_file(fork_a.id, "/run/nanovm/fork_id".into())
+            .expect("read fork_id A"),
+    )
+    .expect("fork_id A utf-8")
+    .trim()
+    .to_string();
+    let fork_id_b = String::from_utf8(
+        hv.read_file(fork_b.id, "/run/nanovm/fork_id".into())
+            .expect("read fork_id B"),
+    )
+    .expect("fork_id B utf-8")
+    .trim()
+    .to_string();
+    let fork_id_c = String::from_utf8(
+        hv.read_file(fork_c.id, "/run/nanovm/fork_id".into())
+            .expect("read fork_id C"),
+    )
+    .expect("fork_id C utf-8")
+    .trim()
+    .to_string();
+
+    // Second exec on each fork proves the vsock channel is still
+    // its own after the fork_id read — i.e., the earlier reads
+    // didn't park another fork's channel.
+    let bytes_a_again = read_urandom_hex(&hv, fork_a.id);
+    let bytes_b_again = read_urandom_hex(&hv, fork_b.id);
+    let bytes_c_again = read_urandom_hex(&hv, fork_c.id);
+
+    let _ = hv.stop(fork_a.id);
+    let _ = hv.destroy(fork_a.id);
+    let _ = hv.stop(fork_b.id);
+    let _ = hv.destroy(fork_b.id);
+    let _ = hv.stop(fork_c.id);
+    let _ = hv.destroy(fork_c.id);
+    let _ = hv.stop(source.id);
+    let _ = hv.destroy(source.id);
+    let _ = hv.delete_snapshot(snap);
+
+    // All three /dev/urandom reads must differ.
+    assert_ne!(
+        bytes_a, bytes_b,
+        "forks A and B observed identical /dev/urandom bytes"
+    );
+    assert_ne!(
+        bytes_b, bytes_c,
+        "forks B and C observed identical /dev/urandom bytes"
+    );
+    assert_ne!(
+        bytes_a, bytes_c,
+        "forks A and C observed identical /dev/urandom bytes"
+    );
+    // And the second reads must also all differ from each other.
+    assert_ne!(
+        bytes_a_again, bytes_b_again,
+        "forks A and B shared CRNG state on the second exec"
+    );
+    assert_ne!(
+        bytes_b_again, bytes_c_again,
+        "forks B and C shared CRNG state on the second exec"
+    );
+    assert_ne!(
+        bytes_a_again, bytes_c_again,
+        "forks A and C shared CRNG state on the second exec"
+    );
+    // Each fork id is unique: a non-empty string, and all three
+    // distinct. If two forks had swapped exec channels, their
+    // fork_ids would collide.
+    assert!(!fork_id_a.is_empty(), "fork_id A is empty");
+    assert!(!fork_id_b.is_empty(), "fork_id B is empty");
+    assert!(!fork_id_c.is_empty(), "fork_id C is empty");
+    assert_ne!(fork_id_a, fork_id_b, "fork_ids A and B collided");
+    assert_ne!(fork_id_b, fork_id_c, "fork_ids B and C collided");
+    assert_ne!(fork_id_a, fork_id_c, "fork_ids A and C collided");
+
+    eprintln!(
+        "g4 three-fork: three sealed forks alive together, fork_ids = \
+         [{fork_id_a}, {fork_id_b}, {fork_id_c}]"
+    );
+}
+
 /// Run `head -c 64 /dev/urandom | od -An -tx1 -w64 | tr -d ' '` in
 /// the guest via the agent and return the hex string. 64 bytes is
 /// plenty to make a collision between two forks astronomically
 /// improbable (2^-512); the short output keeps the response frame
 /// small.
 fn read_urandom_hex(hv: &KvmHypervisor, id: VmId) -> String {
+    // `/urandom-hex` is a tiny static helper shipped by the
+    // `agent-fork-test` initramfs variant. It reads 64 bytes from
+    // `/dev/urandom` and writes 128 lowercase hex chars to stdout
+    // (no newline), so the agent image doesn't need a shell.
     let exec = hv
         .exec_in_guest(
             id,
             GuestExecRequest {
-                program: "/bin/sh".into(),
-                args: vec![
-                    "-c".into(),
-                    "head -c 64 /dev/urandom | od -An -tx1 -w64 | tr -d ' \\n'".into(),
-                ],
+                program: "/urandom-hex".into(),
+                args: vec![],
                 cwd: None,
                 env: vec![],
                 timeout_ms: Some(10_000),
             },
         )
-        .expect("exec /dev/urandom reader");
+        .expect("exec /urandom-hex");
     assert_eq!(
         exec.exit_code,
         Some(0),
-        "urandom reader did not exit 0: exit_code={:?} stderr={}",
+        "urandom-hex did not exit 0: exit_code={:?} stderr={}",
         exec.exit_code,
         String::from_utf8_lossy(&exec.stderr),
     );
