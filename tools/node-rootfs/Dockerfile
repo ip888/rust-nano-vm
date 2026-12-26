@@ -41,8 +41,10 @@ COPY --from=agent-build \
     /src/target/x86_64-unknown-linux-musl/release/nanovm-agent \
     /usr/sbin/nanovm-agent
 
-COPY tools/node-rootfs/init.sh /sbin/init
-RUN chmod +x /sbin/init \
+COPY tools/node-rootfs/init.sh /sbin/nanovm-init
+RUN rm -f /sbin/init /init \
+ && mv /sbin/nanovm-init /sbin/init \
+ && chmod +x /sbin/init \
  && ln -sf /sbin/init /init
 
 # Smoke-test inputs. These also make the image usable as `docker run

@@ -5,8 +5,10 @@
 
 set -euo pipefail
 
-readonly HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-readonly ROOT="$(cd "${HERE}/../.." && pwd)"
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+readonly HERE
+ROOT="$(cd "${HERE}/../.." && pwd)"
+readonly ROOT
 readonly CACHE="${HERE}/cache"
 readonly IMAGE_TAG="${IMAGE_TAG:-nanovm-python-312-rootfs:dev}"
 readonly DOCKER_BIN="${DOCKER_BIN:-docker}"

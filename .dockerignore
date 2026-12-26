@@ -27,6 +27,15 @@ docs/
 tools/*
 !tools/kvm-images
 !tools/kvm-images/**
+# The three sandbox-rootfs builders each have their own Dockerfile
+# under `tools/<name>-rootfs/` that COPYs `init.sh` from the context,
+# so each needs to stay un-ignored for its build.
+!tools/node-rootfs
+!tools/node-rootfs/**
+!tools/python-rootfs
+!tools/python-rootfs/**
+!tools/chrome-rootfs
+!tools/chrome-rootfs/**
 
 # Repo policy + docs files. (cargo doesn't need README.md or LICENSE
 # to compile the workspace; they ride the source tarball instead.)

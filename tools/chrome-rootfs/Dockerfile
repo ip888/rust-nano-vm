@@ -7,15 +7,16 @@
 # under puppeteer / playwright / langchain's browser tools.
 
 # See tools/node-rootfs/Dockerfile for the pinning policy.
-ARG RUST_DEBIAN=rust:1.82-slim-bookworm
+ARG RUST_ALPINE=rust:1.82-alpine
 ARG DEBIAN=debian:12-slim
 
 # ---- stage 1: build the guest-agent (static musl, non-PIE) ----------
-FROM ${RUST_DEBIAN} AS agent-build
-RUN apt-get update \
- && apt-get install -y --no-install-recommends musl-tools ca-certificates \
- && rm -rf /var/lib/apt/lists/* \
- && rustup target add x86_64-unknown-linux-musl
+#
+# Alpine's rust image is musl-native, so the x86_64-unknown-linux-musl
+# target is the host target: no cross-compile toolchain to install,
+# which also keeps the build identical to node/python rootfs images.
+FROM ${RUST_ALPINE} AS agent-build
+RUN apk add --no-cache musl-dev
 WORKDIR /src
 COPY . .
 RUN RUSTFLAGS="-C relocation-model=static" \
@@ -45,8 +46,11 @@ RUN apt-get update \
 COPY --from=agent-build \
     /src/target/x86_64-unknown-linux-musl/release/nanovm-agent \
     /usr/sbin/nanovm-agent
-COPY tools/chrome-rootfs/init.sh /sbin/init
-RUN chmod +x /sbin/init && ln -sf /sbin/init /init
+COPY tools/chrome-rootfs/init.sh /sbin/nanovm-init
+RUN rm -f /sbin/init /init \
+ && mv /sbin/nanovm-init /sbin/init \
+ && chmod +x /sbin/init \
+ && ln -sf /sbin/init /init
 
 WORKDIR /workspace
 LABEL org.opencontainers.image.title="nanovm-headless-chrome-rootfs"
