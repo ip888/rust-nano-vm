@@ -10,6 +10,7 @@ import org.springframework.boot.SpringApplication;
 import org.springframework.boot.autoconfigure.SpringBootApplication;
 import org.springframework.context.annotation.Bean;
 import org.springframework.web.bind.annotation.RequestMapping;
+import org.springframework.web.bind.annotation.RequestMethod;
 import org.springframework.web.bind.annotation.RestController;
 
 /**
@@ -76,7 +77,7 @@ public class EntropyProbeApplication {
      * {@code /actuator/health} is 200. Return 200 for every non-actuator path so the same script
      * works against the probe with no edits.
      */
-    @RequestMapping("/**")
+    @RequestMapping(value = "/**", method = RequestMethod.GET)
     public String ok() {
         return "nanovm-entropy-probe ok";
     }
