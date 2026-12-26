@@ -2362,6 +2362,40 @@ impl Hypervisor for KvmHypervisor {
                 Ok(())
             })();
 
+            // Source-side TRANSPORT_RESET delivery. `drop_live_connections`
+            // set `pending_transport_reset=true` on the live device and
+            // the capture a few lines up serialized that state so each
+            // restored fork can replay it under `restore()`. The source
+            // VM itself still needs the same slice to run against its
+            // own guest — otherwise the source agent stays blocked in
+            // `read()` on its now-dead vsock socket, the kernel sees no
+            // interrupt, the reconnect loop never fires, and the source
+            // appears silent on serial. Same primitive as the restore
+            // path uses for the fork.
+            if let Some(backend) = vm.runtime.vsock.as_ref() {
+                let mem = GuestRamMem(&vm.runtime.boot_plan.guest_mem);
+                let mut device = backend.lock_device();
+                if device.transport_reset_pending() {
+                    match device.process(&mem) {
+                        Ok(raised) => {
+                            drop(device);
+                            if raised {
+                                if let Err(e) = backend.pulse_irq() {
+                                    eprintln!(
+                                        "vm-kvm: WARNING pulse IRQ for source \
+                                         TRANSPORT_RESET on snapshot failed: {e}"
+                                    );
+                                }
+                            }
+                        }
+                        Err(e) => eprintln!(
+                            "vm-kvm: WARNING vsock process to deliver source \
+                             TRANSPORT_RESET on snapshot failed: {e}"
+                        ),
+                    }
+                }
+            }
+
             self.resume_vcpu(thread);
             write_result?;
 
