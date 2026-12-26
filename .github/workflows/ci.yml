@@ -49,6 +49,12 @@ jobs:
       - name: Compile JUnit/Testcontainers example
         working-directory: clients/java-testcontainers/examples/junit
         run: mvn -B test-compile
+      - name: Build and test Java fork hook
+        working-directory: clients/java-fork-hook
+        run: mvn -B -DskipITs install
+      - name: Build and test Spring Boot starter
+        working-directory: clients/java-fork-hook-spring-boot-starter
+        run: mvn -B verify
 
   fmt:
     name: rustfmt
