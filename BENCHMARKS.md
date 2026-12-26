@@ -253,6 +253,42 @@ handler path.
    subscribers, and external calls will see different startup
    profiles — but the fork cost is the same (COW).
 
+### 5. izula laptop run — 2026-12-26 (`c2c6942`)
+
+Independent reproduction on a second host to sanity-check §1-§4. Machine:
+`izula`, Intel Core i5-5250U @ 1.60 GHz (4 CPUs, Broadwell-U), 7.7 GiB RAM,
+Linux 7.2.11-arch1-1.
+
+Methodology varies from §1-§4 (smaller N: 3 end-to-end forks, 10
+restore-only, 20 alive for memory) so these are a floor, not p99 claims.
+
+| step | metric | value |
+|---|---|---|
+| `tools/java-demo/run.sh --forks 3` (end-to-end Petclinic) | restore p50 | 34.96 ms |
+| | time-to-ready p50 | 53.80 ms |
+| | HTTP first-byte p50 | 204.77 ms |
+| | HTTP first-byte p99 (3 samples) | 2.326 s |
+| | cold warmup to READY | 70.9 s |
+| | warm snapshot write | 12.58 s |
+| `nanovm-jvm-bench --snapshot-at both --forks 10 --memory-mib 2048` | cold boot to READY p50 | 30.66 s |
+| | warm restore-only p50 / p95 / p99 | 3.57 / 3.85 / 3.85 ms |
+| | cold restore-only p50 | 2.53 ms |
+| `nanovm-fork-bench --warm-pool 5 --alive 20` (agent initramfs, 128 MiB) | cold fork p50 / p95 / p99 | 3.21 / 7.38 / 8.40 ms |
+| | warm-pool pull p50 / p99 | 21.56 µs / 4.49 ms |
+| | per-fork RSS (20 alive) | 3.92 MiB (4010 KiB) |
+| | per-fork PSS (20 alive) | 0.68 MiB (694 KiB) |
+
+Per-fork PSS at 694 KiB is ~4× the 172 KiB headline from §3a. Suspected
+causes to investigate before republishing 172 KiB as the floor: agent
+initramfs size drift since §3a, kernel 7.2 vs the kernel §3a was run on,
+and the `--warm-pool` path's own per-worker overhead. Until that is
+sorted, prefer the izula number (0.68 MiB PSS) over the older headline.
+
+The 204.77 ms HTTP p50 and 2.3 s p99 (3 samples) are the numbers a Java
+user actually feels; the published-everywhere "3 ms" is the raw
+`restore()` cost, not what the first request sees. Both are kept in
+§4-§5 so every reader can see the two apart.
+
 ## Positioning
 
 > **Firecracker optimises 1→1 restore. rust-nano-vm optimises 1→N
