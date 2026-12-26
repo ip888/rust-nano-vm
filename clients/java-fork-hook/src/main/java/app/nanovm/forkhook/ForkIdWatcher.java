@@ -95,10 +95,13 @@ public final class ForkIdWatcher implements AutoCloseable {
     }
 
     /**
-     * Stop the watcher thread and release the worker handle. Safe to call more than once; after
-     * this returns, the watcher is reusable — a later {@link #start()} spawns a fresh thread. Join
-     * waits up to two seconds, so a listener that blocks longer than that may still be running when
-     * {@code close} returns.
+     * Stop the watcher thread and release the worker handle. Safe to call more than once. If the
+     * join succeeds within two seconds the watcher becomes reusable — a later {@link #start()}
+     * spawns a fresh thread. If the old worker is still alive after the join (a listener that
+     * blocks longer than two seconds, or an interrupted join), {@code stopped} stays {@code true}
+     * and {@code worker} is NOT cleared, so a later {@code start()} is a no-op rather than
+     * spawning a second thread that would race the straggler for {@code last} and fire duplicate
+     * {@link ForkEvent}s against the listener list.
      */
     @Override
     public synchronized void close() {
@@ -112,7 +115,9 @@ public final class ForkIdWatcher implements AutoCloseable {
             t.join(Duration.ofSeconds(2).toMillis());
         } catch (InterruptedException ex) {
             Thread.currentThread().interrupt();
-        } finally {
+            return;
+        }
+        if (!t.isAlive()) {
             worker = null;
             stopped = false;
         }
