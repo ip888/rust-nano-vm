@@ -145,6 +145,11 @@ pub struct AppState {
     /// empty list and `CreateVmRequest.template` resolves to a 404 for
     /// every name; the legacy `kernel` / `rootfs` fields still work.
     templates: Option<Arc<templates::TemplateRegistry>>,
+    /// Wall-clock-age tracker, feeds the per-VM runtime cap reaper
+    /// (see [`crate::vm_runtime_cap`]). In-memory only; a restart
+    /// resets every VM's clock and the reaper rediscovers them
+    /// through the next tick.
+    vm_age: crate::vm_runtime_cap::VmAgeTracker,
 }
 
 impl std::fmt::Debug for AppState {
@@ -197,6 +202,7 @@ impl AppState {
             vm_defaults: crate::api::VmConfigDefaults::default(),
             org_limits: crate::org_limits::OrgLimits::from_env(),
             templates: None,
+            vm_age: crate::vm_runtime_cap::VmAgeTracker::default(),
         }
     }
 
@@ -245,6 +251,37 @@ impl AppState {
         state.endpoints = handle.endpoints.clone();
         state.active = handle.state == VmState::Running;
         state.cancel = Arc::new(tokio_util::sync::CancellationToken::new());
+        drop(endpoints);
+        // Age tracker piggybacks on every VM-landing handler so the
+        // reaper sees the VM before its first reap tick. Adoption on
+        // recovery takes the same path via record_recovered_endpoints
+        // and resets the clock, which is the documented behaviour
+        // (in-memory, restart-safe).
+        self.vm_age.record(handle.id);
+    }
+
+    /// Borrow the per-VM age tracker. The reaper reads this to find
+    /// VMs past their runtime cap.
+    pub fn vm_age_tracker(&self) -> &crate::vm_runtime_cap::VmAgeTracker {
+        &self.vm_age
+    }
+
+    /// Destroy `vm` through the hypervisor and clean up the
+    /// control-plane's local state for it (endpoint rows, age
+    /// tracker entry). Used by the runtime-cap reaper. Logs on
+    /// failure and does not panic — the reaper retries on its next
+    /// tick. `UnknownVm` is treated as success (the backend already
+    /// forgot the VM; we just drop our bookkeeping).
+    pub fn reap_vm(&self, vm: VmId) {
+        match self.hypervisor.destroy(vm) {
+            Ok(()) => self.forget_endpoint_state(vm),
+            Err(vm_core::VmError::UnknownVm(_)) => self.forget_endpoint_state(vm),
+            Err(error) => tracing::warn!(
+                vm = vm.0,
+                error = %error,
+                "vm_runtime_cap: destroy failed; will retry next reap tick"
+            ),
+        }
     }
 
     pub(crate) fn record_recovered_endpoints(&self, handle: &vm_core::VmHandle) {
@@ -280,6 +317,10 @@ impl AppState {
             .lock()
             .expect("vm endpoints mutex poisoned")
             .remove(&id);
+        // The age tracker is paired with endpoint state: one entry
+        // per live VM. Clear it here so a destroyed VM doesn't leak
+        // into the reaper's expired-set.
+        self.vm_age.forget(id);
     }
 
     pub(crate) fn lifecycle_operation(&self, id: VmId) -> Arc<tokio::sync::Mutex<()>> {
