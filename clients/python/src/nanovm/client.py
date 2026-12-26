@@ -36,6 +36,7 @@ from .models import (
     StderrFrame,
     StdoutFrame,
     StreamFrame,
+    Template,
     UsageResponse,
     VmHandle,
     VmListEntry,
@@ -393,6 +394,19 @@ class NanoVM(_BaseClient):
 
     # ------------------------------------------------------- high-level sandbox
 
+    def list_templates(self) -> List[Template]:
+        """List the sandbox templates the caller's org can see.
+
+        A template's ``visibility`` is either ``public`` (every org) or
+        ``private`` (owning org only). Unknown names and out-of-tenancy
+        names both return 404 from :meth:`get_template`.
+        """
+        body = self._request("GET", "/v1/templates")
+        return [Template._from_dict(t) for t in (body or {}).get("templates", [])]
+
+    def get_template(self, name: str) -> Template:
+        return Template._from_dict(self._request("GET", f"/v1/templates/{name}"))
+
     def sandbox_invoke(self, action: SandboxAction) -> SandboxResult:
         """Fork from a snapshot, run the action, return the result.
 
@@ -636,6 +650,13 @@ class AsyncNanoVM(_BaseClient):
         return ForkResponse._from_dict(
             await self._request("POST", f"/v1/snapshots/{snapshot_id}/fork")
         )
+
+    async def list_templates(self) -> List[Template]:
+        body = await self._request("GET", "/v1/templates")
+        return [Template._from_dict(t) for t in (body or {}).get("templates", [])]
+
+    async def get_template(self, name: str) -> Template:
+        return Template._from_dict(await self._request("GET", f"/v1/templates/{name}"))
 
     async def sandbox_invoke(self, action: SandboxAction) -> SandboxResult:
         return SandboxResult._from_dict(

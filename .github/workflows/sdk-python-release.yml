@@ -1,0 +1,112 @@
+name: SDK (Python) release
+
+# Publishes `clients/python/` to PyPI via Trusted Publishers
+# (https://docs.pypi.org/trusted-publishers/). No long-lived API token
+# is stored in the repo. Before this workflow can publish:
+#   1. The PyPI project must exist (first release: add a Pending
+#      Trusted Publisher at https://pypi.org/manage/account/publishing/
+#      with Owner: ip888, Repository: rust-nano-vm, Workflow:
+#      sdk-python-release.yml, Environment: pypi).
+#   2. A GitHub environment named `pypi` must exist on this repo with
+#      no approval reviewers configured (or configured to require the
+#      owner's approval before each publish).
+#
+# Triggers:
+#   - `workflow_dispatch` (owner opts in to a release)
+#   - A git tag matching `sdk-python-v*` on `main` (e.g. `sdk-python-v0.0.1`).
+#
+# The job is a no-op on the main development branch — nothing is pushed
+# anywhere without an explicit tag or dispatch, and the `pypi` environment
+# is where any human approval step would live.
+
+on:
+  push:
+    tags:
+      - "sdk-python-v*"
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  build:
+    name: Build sdist + wheel
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: clients/python
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 200
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.12"
+      - name: Verify the release tag points at a main-branch commit
+        if: startsWith(github.ref, 'refs/tags/sdk-python-v')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          # `actions/checkout` checks out the tag's commit detached;
+          # bring `origin/main` in so we can check ancestry.
+          git fetch --no-tags --depth=200 origin main
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+            echo "::error::tag ${GITHUB_REF##*/} does not point at a commit on origin/main"
+            exit 1
+          fi
+      - name: Verify tag matches pyproject version
+        if: startsWith(github.ref, 'refs/tags/sdk-python-v')
+        run: |
+          set -euo pipefail
+          tag="${GITHUB_REF##*/sdk-python-v}"
+          ver=$(python -c "import tomllib,sys; print(tomllib.load(open('pyproject.toml','rb'))['project']['version'])")
+          if [ "$tag" != "$ver" ]; then
+            echo "::error::tag sdk-python-v$tag does not match pyproject version $ver"
+            exit 1
+          fi
+      - name: Install + lint + test
+        # Same gate CI applies on PRs — refuse to publish a broken
+        # wheel even if the release tag races past a CI failure.
+        run: |
+          python -m pip install --upgrade pip build
+          pip install -e '.[dev]'
+          ruff check src tests
+          mypy src
+          pytest -q
+      - name: Build
+        run: python -m build --sdist --wheel
+      - name: Upload artifacts
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: nanovm-python-dist
+          path: clients/python/dist/*
+
+  publish:
+    name: Publish to PyPI
+    needs: build
+    runs-on: ubuntu-24.04
+    # Gate on a GitHub Environment so owners can wire approval reviewers,
+    # view publish history, and revoke the trusted-publisher binding
+    # from one place.
+    environment:
+      name: pypi
+      url: https://pypi.org/p/${{ vars.PYPI_PROJECT_NAME }}
+    permissions:
+      # Required for the OIDC exchange that gives PyPI a short-lived
+      # token; nothing else is needed.
+      id-token: write
+    steps:
+      - name: Download build artifacts
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: nanovm-python-dist
+          path: dist
+      # `pypi-publish` uses the id-token above to request a scoped
+      # upload token. The Pending Publisher on pypi.org must name this
+      # repository, this workflow file, and the `pypi` environment.
+      - name: Publish
+        uses: pypa/gh-action-pypi-publish@76f52bc884231f62b9a034ebfe128415bbaabdfc # v1.12.4
+        with:
+          packages-dir: dist
+          # Fail loudly rather than silently reusing a stale version.
+          skip-existing: false
