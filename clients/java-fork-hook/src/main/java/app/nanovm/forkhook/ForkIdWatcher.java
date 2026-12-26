@@ -61,6 +61,18 @@ public final class ForkIdWatcher implements AutoCloseable {
         return new ForkIdWatcher(path, DEFAULT_POLL);
     }
 
+    /**
+     * Watch a specific file with an explicit poll interval. Intended for integrations that need to
+     * expose the interval as a configuration knob (for example the Spring Boot starter); production
+     * code can stay on {@link #of(Path)} and get the vetted 50 ms default.
+     */
+    public static ForkIdWatcher of(Path path, Duration pollInterval) {
+        if (pollInterval == null || pollInterval.isZero() || pollInterval.isNegative()) {
+            throw new IllegalArgumentException("pollInterval must be positive");
+        }
+        return new ForkIdWatcher(path, pollInterval);
+    }
+
     /** Only visible for tests: use a shorter poll interval than production. */
     static ForkIdWatcher forTest(Path path, Duration pollInterval) {
         return new ForkIdWatcher(path, pollInterval);
@@ -99,9 +111,9 @@ public final class ForkIdWatcher implements AutoCloseable {
      * join succeeds within two seconds the watcher becomes reusable — a later {@link #start()}
      * spawns a fresh thread. If the old worker is still alive after the join (a listener that
      * blocks longer than two seconds, or an interrupted join), {@code stopped} stays {@code true}
-     * and {@code worker} is NOT cleared, so a later {@code start()} is a no-op rather than
-     * spawning a second thread that would race the straggler for {@code last} and fire duplicate
-     * {@link ForkEvent}s against the listener list.
+     * and {@code worker} is NOT cleared, so a later {@code start()} is a no-op rather than spawning
+     * a second thread that would race the straggler for {@code last} and fire duplicate {@link
+     * ForkEvent}s against the listener list.
      */
     @Override
     public synchronized void close() {

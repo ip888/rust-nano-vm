@@ -1,0 +1,112 @@
+/* SPDX-License-Identifier: Apache-2.0 OR MIT */
+package app.nanovm.forkhook.springboot;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+import app.nanovm.forkhook.ForkEvent;
+import app.nanovm.forkhook.ForkIdWatcher;
+import app.nanovm.forkhook.ForkListener;
+import app.nanovm.forkhook.SecureRandomReseeder;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.security.SecureRandom;
+import java.util.UUID;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+import org.springframework.boot.autoconfigure.AutoConfigurations;
+import org.springframework.boot.test.context.runner.ApplicationContextRunner;
+import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Configuration;
+
+class NanoVmForkHookAutoConfigurationTest {
+
+    private final ApplicationContextRunner runner =
+            new ApplicationContextRunner()
+                    .withConfiguration(
+                            AutoConfigurations.of(NanoVmForkHookAutoConfiguration.class));
+
+    @Test
+    void wiresWatcherReseederAndRegistersSecureRandomBeans(@TempDir Path tmp) throws Exception {
+        Path forkId = tmp.resolve("fork_id");
+        Files.writeString(forkId, UUID.randomUUID().toString());
+        runner.withPropertyValues(
+                        "nanovm.fork-hook.path=" + forkId.toAbsolutePath(),
+                        "nanovm.fork-hook.poll-interval=20ms")
+                .withUserConfiguration(AppRngConfig.class)
+                .run(
+                        ctx -> {
+                            assertNotNull(ctx.getBean(ForkIdWatcher.class));
+                            SecureRandomReseeder reseeder = ctx.getBean(SecureRandomReseeder.class);
+                            assertEquals(1, reseeder.registered());
+                            TestListener listener = ctx.getBean(TestListener.class);
+                            Files.writeString(forkId, UUID.randomUUID().toString());
+                            assertTrue(listener.latch.await(2, TimeUnit.SECONDS));
+                            assertNotNull(listener.lastEvent);
+                            assertNotNull(listener.lastEvent.forkId());
+                            // The reseeder is itself a ForkListener bean; make
+                            // sure the starter did not register it twice (it
+                            // would fire two reseeds per fork otherwise).
+                            Thread.sleep(80);
+                            assertEquals(
+                                    1,
+                                    listener.fireCount.get(),
+                                    "user ForkListener should fire exactly once per fork");
+                        });
+    }
+
+    @Test
+    void disabledPropertyPreventsWiring() {
+        runner.withPropertyValues("nanovm.fork-hook.enabled=false")
+                .run(
+                        ctx -> {
+                            assertEquals(0, ctx.getBeansOfType(ForkIdWatcher.class).size());
+                            assertEquals(0, ctx.getBeansOfType(SecureRandomReseeder.class).size());
+                        });
+    }
+
+    @Test
+    void autoRegisterCanBeTurnedOff(@TempDir Path tmp) throws Exception {
+        Path forkId = tmp.resolve("fork_id");
+        Files.writeString(forkId, UUID.randomUUID().toString());
+        runner.withPropertyValues(
+                        "nanovm.fork-hook.path=" + forkId.toAbsolutePath(),
+                        "nanovm.fork-hook.auto-register-secure-random-beans=false")
+                .withUserConfiguration(AppRngConfig.class)
+                .run(
+                        ctx -> {
+                            SecureRandomReseeder reseeder = ctx.getBean(SecureRandomReseeder.class);
+                            assertEquals(0, reseeder.registered());
+                        });
+    }
+
+    @Configuration
+    static class AppRngConfig {
+        @Bean
+        SecureRandom appRandom() {
+            return new SecureRandom();
+        }
+
+        @Bean
+        TestListener testListener() {
+            return new TestListener();
+        }
+    }
+
+    static final class TestListener implements ForkListener {
+        final CountDownLatch latch = new CountDownLatch(1);
+        final AtomicInteger fireCount = new AtomicInteger();
+        volatile ForkEvent lastEvent;
+
+        @Override
+        public void onFork(ForkEvent event) {
+            lastEvent = event;
+            fireCount.incrementAndGet();
+            latch.countDown();
+        }
+    }
+}

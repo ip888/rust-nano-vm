@@ -25,7 +25,11 @@ jobs:
           distribution: temurin
           java-version: '17'
           cache: maven
-          cache-dependency-path: clients/java/pom.xml
+          cache-dependency-path: |
+            clients/java/pom.xml
+            clients/java-testcontainers/pom.xml
+            clients/java-fork-hook/pom.xml
+            clients/java-fork-hook-spring-boot-starter/pom.xml
       - name: Test Java SDK
         working-directory: clients/java
         run: mvn -B verify
@@ -49,6 +53,12 @@ jobs:
       - name: Compile JUnit/Testcontainers example
         working-directory: clients/java-testcontainers/examples/junit
         run: mvn -B test-compile
+      - name: Build and test Java fork hook
+        working-directory: clients/java-fork-hook
+        run: mvn -B -DskipITs install
+      - name: Build and test Spring Boot starter
+        working-directory: clients/java-fork-hook-spring-boot-starter
+        run: mvn -B verify
 
   fmt:
     name: rustfmt
