@@ -168,6 +168,24 @@ enum Command {
         /// Snapshot id (raw u64 or `snap-...` display form).
         snapshot: String,
     },
+    /// Browse the control plane's sandbox template registry.
+    Templates {
+        #[command(subcommand)]
+        action: TemplatesAction,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum TemplatesAction {
+    /// List templates the caller can see (public + their own org).
+    List,
+    /// Show one template by name. Returns 404 for a template the
+    /// caller's org cannot see — the same shape as the HTTP API, so
+    /// the message is the one an SDK would surface.
+    Show {
+        /// Template name (e.g. `alpine-base`, `python-3-12`).
+        name: String,
+    },
 }
 
 fn main() -> ExitCode {
@@ -206,6 +224,10 @@ fn main() -> ExitCode {
         Command::RmVm { id } => cmd_rm_vm(&client, &id),
         Command::Snapshots => cmd_snapshots(&client),
         Command::RmSnap { snapshot } => cmd_rm_snap(&client, &snapshot),
+        Command::Templates { action } => match action {
+            TemplatesAction::List => cmd_templates_list(&client),
+            TemplatesAction::Show { name } => cmd_templates_show(&client, &name),
+        },
     }
 }
 
@@ -760,6 +782,64 @@ fn urlenc_path(path: &str) -> String {
 
 // ---------------------------------------------------------------------------
 // Tests
+// ---------------------------------------------------------------------------
+// Templates
+// ---------------------------------------------------------------------------
+
+fn cmd_templates_list(client: &Client) -> ExitCode {
+    let body = match client.get("/v1/templates") {
+        Ok(v) => v,
+        Err(e) => return fail("templates list", &e),
+    };
+    let templates = match body["templates"].as_array() {
+        Some(a) => a,
+        None => {
+            eprintln!("nanovm templates list: unexpected response shape: {body}");
+            return ExitCode::from(1);
+        }
+    };
+    if templates.is_empty() {
+        println!("no templates (is NANOVM_TEMPLATES_PATH set on the server?)");
+        return ExitCode::SUCCESS;
+    }
+    println!(
+        "{:<24} {:<8} {:>6} {:>8}  DESCRIPTION",
+        "NAME", "VIS", "VCPU", "MEM"
+    );
+    for t in templates {
+        let name = t["name"].as_str().unwrap_or("?");
+        let vis = t["visibility"].as_str().unwrap_or("?");
+        let vcpu = t["default_vcpus"]
+            .as_u64()
+            .map(|v| v.to_string())
+            .unwrap_or_else(|| "-".into());
+        let mem = t["default_memory_mib"]
+            .as_u64()
+            .map(|m| format!("{m} MiB"))
+            .unwrap_or_else(|| "-".into());
+        let desc = t["description"].as_str().unwrap_or("");
+        println!("{name:<24} {vis:<8} {vcpu:>6} {mem:>8}  {desc}");
+    }
+    ExitCode::SUCCESS
+}
+
+fn cmd_templates_show(client: &Client, name: &str) -> ExitCode {
+    let body = match client.get(&format!("/v1/templates/{name}")) {
+        Ok(v) => v,
+        Err(e) => return fail("templates show", &e),
+    };
+    // Pretty-print the raw JSON so operators get every field,
+    // including `kernel` / `rootfs` paths and declared SHA-256s.
+    match serde_json::to_string_pretty(&body) {
+        Ok(s) => println!("{s}"),
+        Err(e) => {
+            eprintln!("nanovm templates show: format response: {e}");
+            return ExitCode::from(1);
+        }
+    }
+    ExitCode::SUCCESS
+}
+
 // ---------------------------------------------------------------------------
 
 #[cfg(test)]
