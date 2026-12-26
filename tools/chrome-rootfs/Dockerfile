@@ -46,8 +46,11 @@ RUN apt-get update \
 COPY --from=agent-build \
     /src/target/x86_64-unknown-linux-musl/release/nanovm-agent \
     /usr/sbin/nanovm-agent
-COPY tools/chrome-rootfs/init.sh /sbin/init
-RUN chmod +x /sbin/init && ln -sf /sbin/init /init
+COPY tools/chrome-rootfs/init.sh /sbin/nanovm-init
+RUN rm -f /sbin/init /init \
+ && mv /sbin/nanovm-init /sbin/init \
+ && chmod +x /sbin/init \
+ && ln -sf /sbin/init /init
 
 WORKDIR /workspace
 LABEL org.opencontainers.image.title="nanovm-headless-chrome-rootfs"
