@@ -10,9 +10,18 @@ The SDK follows the published `docs/openapi.json` spec: VM lifecycle, exec
 
 ## Install
 
-```bash
-pip install nanovm
-```
+> ⚠️ **No PyPI release yet.** The `nanovm` name on PyPI already belongs
+> to an unrelated company at [nanovm.dev](https://nanovm.dev) — running
+> `pip install nanovm` would fetch *their* code, not this one. Pick a
+> package name (see `clients/RELEASING.md`) and set up Trusted Publishing
+> before the first release. Until then, install from source:
+>
+> ```bash
+> pip install "git+https://github.com/ip888/Rust-nano-vm.git#subdirectory=clients/python"
+> # or, for local development:
+> git clone https://github.com/ip888/Rust-nano-vm.git
+> pip install -e Rust-nano-vm/clients/python
+> ```
 
 Requires Python 3.9+. The only runtime dependency is
 [`httpx`](https://www.python-httpx.org/).
@@ -63,6 +72,20 @@ with NanoVM(base_url=URL, api_token=TOKEN) as nv:
         elif isinstance(frame, ExitFrame):
             print("exit", frame.exit_code, "in", frame.duration_ms, "ms")
 ```
+
+### Named templates
+
+```python
+from nanovm import NanoVM, CreateVmRequest
+
+with NanoVM(base_url=URL, api_token=TOKEN) as nv:
+    for t in nv.list_templates():
+        print(t.name, t.description, t.visibility)
+    vm = nv.create_vm(CreateVmRequest(template="python-3.12", memory_mib=2048))
+```
+
+Unknown or out-of-tenancy template names return `NotFoundError` (never
+`AuthError`), so callers can't probe other orgs' template inventories.
 
 ### Async
 

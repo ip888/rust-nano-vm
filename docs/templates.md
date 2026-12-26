@@ -130,6 +130,26 @@ point `NANOVM_TEMPLATES_PATH` at it, restart the control plane, and
    `loaded sandbox template registry count=<N>` confirms the number
    of entries picked up.
 
+## CLI
+
+The `nanovm` CLI has `templates` subcommands against the same HTTP
+API an SDK would use:
+
+```sh
+# List the templates the caller can see (public + their own org).
+nanovm templates list
+NAME                     VIS      VCPU     MEM   DESCRIPTION
+alpine-base              public      1  128 MiB  Minimal Alpine userspace…
+
+# Pretty-print one template, including kernel / rootfs paths and
+# declared SHA-256s. A template the caller cannot see returns the
+# same 404 an SDK would see.
+nanovm templates show alpine-base
+```
+
+Both pass through `NANOVM_SERVER` / `NANOVM_TOKEN` like the other
+subcommands.
+
 ## Reloading
 
 Phase 1 has no live-reload endpoint; a `SIGHUP`-driven reload is on

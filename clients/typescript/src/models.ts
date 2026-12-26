@@ -29,6 +29,30 @@ export interface CreateVmRequest {
   vsock_cid?: number;
   net_backend?: NetBackend;
   port_forwards?: PortForward[];
+  /**
+   * Named sandbox template. The server resolves it to concrete
+   * kernel/rootfs/cmdline before dispatch; an explicit `kernel` or
+   * `rootfs` on the same request still wins. Unknown or out-of-tenancy
+   * names return `NotFoundError` (never `AuthError`) so callers can't
+   * probe other orgs' template inventories.
+   */
+  template?: string;
+}
+
+export type TemplateVisibility = "public" | "private";
+
+/** One entry of the control-plane template registry. */
+export interface Template {
+  name: string;
+  description: string;
+  visibility: TemplateVisibility;
+  kernel: string;
+  rootfs: string;
+  cmdline: string;
+  default_vcpus?: number;
+  default_memory_mib?: number;
+  base_snapshot_id?: number;
+  labels?: Record<string, string>;
 }
 
 export interface VmEndpoint {
