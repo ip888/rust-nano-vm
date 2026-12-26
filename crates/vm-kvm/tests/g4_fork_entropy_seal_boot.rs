@@ -325,6 +325,109 @@ fn two_forks_see_different_urandom_bytes() {
     eprintln!("g4 happy-path: two forks saw distinct /dev/urandom bytes");
 }
 
+/// A3: the source VM must stay serviceable after `snapshot()`.
+///
+/// `snapshot()` drops every live vsock connection and queues a
+/// `VIRTIO_VSOCK_EVENT_TRANSPORT_RESET` for the paused VM (see
+/// `docs/vsock-snapshot-design.md`), then resumes the source. The
+/// guest-agent is supposed to see the reset, reconnect on its own
+/// (PR #385), and keep serving exec requests from the host. Without
+/// that path, a caller who snapshots a running tenant VM would lose
+/// its agent session entirely and have to tear the source down.
+#[test]
+fn source_vm_answers_after_snapshot() {
+    let Some((kernel, initrd)) = fork_test_fixtures() else {
+        eprintln!(
+            "g4 A3: skipping — run tools/kernel/build-tiny-kernel.sh and \
+             NANOVM_INIT=agent-fork-test tools/initramfs/build-initramfs.sh first."
+        );
+        return;
+    };
+    let Some(hv) = open_hv() else {
+        return;
+    };
+
+    let cfg = VmConfig {
+        vcpus: 1,
+        memory_mib: SMALL_MEM_MIB,
+        kernel: Some(kernel),
+        initrd: Some(initrd),
+        vsock_cid: Some(3),
+        cmdline: "console=ttyS0,115200 panic=-1 rdinit=/init".into(),
+        require_fork_entropy_seal: true,
+        ..VmConfig::default()
+    };
+
+    let source = hv.create_vm(&cfg).expect("create_vm");
+    hv.start(source.id).expect("start");
+    let serial = wait_for_serial(
+        &hv,
+        source.id,
+        "vsock connected; serving requests",
+        Duration::from_secs(40),
+    );
+    assert!(
+        serial.contains("vsock connected"),
+        "guest-agent never opened its first vsock session.\n  serial:\n{serial}"
+    );
+    let serial_pre_snap_len = serial.len();
+
+    // Baseline: exec works before snapshot.
+    let before = read_urandom_hex(&hv, source.id);
+    assert_eq!(before.len(), 128, "pre-snapshot /urandom-hex output short");
+
+    // Take the snapshot. This drops the source's vsock connection and
+    // queues TRANSPORT_RESET for its (still running) guest.
+    let snap = hv
+        .snapshot(source.id)
+        .expect("snapshot of a vsock-connected agent VM");
+
+    // The agent must reconnect on its own. We wait for a *second*
+    // "vsock connected" banner by scanning past the slice of serial
+    // text that was already there when we took the snapshot.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let reconnected = loop {
+        let s = hv
+            .serial_output(source.id)
+            .map(|b| String::from_utf8_lossy(&b).into_owned())
+            .unwrap_or_default();
+        if s.len() > serial_pre_snap_len
+            && s[serial_pre_snap_len..].contains("vsock connected; serving requests")
+        {
+            break s;
+        }
+        if Instant::now() >= deadline {
+            panic!(
+                "g4 A3: source agent did not reconnect within 30s after snapshot.\n\
+                 pre-snapshot serial len = {serial_pre_snap_len}\n\
+                 current serial:\n{s}"
+            );
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    assert!(
+        reconnected[serial_pre_snap_len..].contains("vsock connected"),
+        "no reconnect banner after snapshot.\n  serial tail:\n{}",
+        &reconnected[serial_pre_snap_len..]
+    );
+
+    // And a fresh exec on the source VM must now succeed on the new
+    // vsock session, with no restart.
+    let after = read_urandom_hex(&hv, source.id);
+    assert_eq!(after.len(), 128, "post-snapshot /urandom-hex output short");
+    assert_ne!(
+        before, after,
+        "g4 A3: source /dev/urandom returned identical bytes before and \
+         after the snapshot — unexpected, but not fatal to A3; this \
+         assertion exists only to guarantee the second exec actually ran."
+    );
+
+    let _ = hv.stop(source.id);
+    let _ = hv.destroy(source.id);
+    let _ = hv.delete_snapshot(snap);
+    eprintln!("g4 A3: source VM kept serving exec after snapshot + reconnect");
+}
+
 /// Run `head -c 64 /dev/urandom | od -An -tx1 -w64 | tr -d ' '` in
 /// the guest via the agent and return the hex string. 64 bytes is
 /// plenty to make a collision between two forks astronomically
