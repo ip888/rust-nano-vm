@@ -5,9 +5,9 @@ to "mitigated" in `docs/threat-model.md`, specifically the "Java SecureRandom
 differs between forks" line.
 
 The procedure is run manually from the "Verify real KVM on the laptop"
-thread. It touches only files under the user's home and
-`$XDG_STATE_HOME/nanovm/`; it writes no network and installs nothing beyond
-a per-user JDK unpack.
+thread. It touches only files under the user's home and `/tmp`; it writes
+no network and installs nothing beyond what `tools/java-demo/run.sh`
+already needs.
 
 ## What we are proving
 
@@ -21,66 +21,67 @@ a per-user JDK unpack.
   across forks even without the hook. Both are checked because only the
   `SHA1PRNG` result demonstrates that the reseed fired.
 
+Hook correctness **without KVM** is already covered by the CI integration
+test `EntropyProbeIntegrationTest`, which boots the probe application
+on the CI runner, writes a `fork_id` file, and asserts that both
+`tag=fork provider=sha1prng` and `tag=fork provider=default` lines
+appear with the new id. If that test is red, do not run this procedure
+— fix the hook first.
+
 ## What you need on the laptop
 
-- The engine checkout at `main` with PR 426's merge commit `c2c6942` (or
-  any newer merge) present. No JDK is needed on the laptop: CI builds the
-  probe fat-jar and uploads it as an artifact.
-- About 4 GiB of free space under `$HOME/.local/state/nanovm/`. Since PR 427
-  the snapshot dir defaults there; the old `/tmp/nanovm-snapshots` path
-  blows a tmpfs quota writing a 2 GiB VM.
+- The engine checkout at `main` with the Java-cold-start PRs merged.
+- `tools/java-demo/run.sh` has already passed on this host at least once.
+  That confirms the kernel build, rootfs build, jailer, and VMM paths
+  work. This procedure reuses the same kernel.
+- About 2 GiB of free space under `$HOME/.local/state/nanovm/` for the
+  snapshot files (that is the new default since 2026-12-26; override
+  with `NANOVM_SNAPSHOT_DIR` if needed).
+- No JDK on the laptop — the probe fat-jar comes from CI.
 
 ## Steps
 
-### 1. Fetch the probe fat-jar from CI
+### 1. Download the probe fat-jar from CI
 
-On GitHub Actions, find the latest green run of the `Java 17 SDK` job on
-`main`. It uploads an artifact named `nanovm-entropy-probe-jar` containing
-`nanovm-entropy-probe.jar` (about 10 MiB). Download it:
+On GitHub Actions, find the latest green run of the `Java 17 SDK` job
+on `main`. It uploads an artifact named `nanovm-entropy-probe-jar`
+(about 20 MiB) containing `nanovm-entropy-probe.jar`.
 
 ```sh
-gh run list -w ci.yml -b main --json databaseId,conclusion \
+RUN_ID=$(gh run list -w ci.yml -b main \
+    --json databaseId,conclusion,headBranch \
     --jq '.[] | select(.conclusion == "success") | .databaseId' \
-    | head -1 \
-    | xargs -I{} gh run download {} -n nanovm-entropy-probe-jar -D /tmp/
-# -> /tmp/nanovm-entropy-probe.jar
+    | head -1)
+gh run download "$RUN_ID" -n nanovm-entropy-probe-jar -D /tmp/probe
+# -> /tmp/probe/nanovm-entropy-probe.jar
 ```
 
-If `gh` is not available, download the artifact from the Actions UI
-manually. No JDK install, no Maven, no network beyond GitHub.
+If `gh` is not available, download the artifact from the Actions UI.
 
-### 2. Build a probe rootfs
-
-Copy `tools/java-rootfs/` to a scratch directory, then make two edits:
-
-- In `Dockerfile`, the Petclinic jar is built by the `petclinic-builder`
-  stage and copied as `/petclinic.jar` into the final image. Replace that
-  stage's content (or edit the `COPY --from=petclinic-builder` line in the
-  final stage) to drop the downloaded probe jar in place of `/petclinic.jar`.
-  The simplest patch: delete the `petclinic-builder` stage, add
-  `COPY nanovm-entropy-probe.jar /petclinic.jar` directly in the final
-  stage, and copy the downloaded jar into `tools/java-rootfs/` (next to
-  `Dockerfile`) before building.
-- In `warmup.sh`, replace the warmup loop with `sleep 2` — the probe does
-  not need JIT.
-
-Rebuild:
+### 2. Build the probe initramfs (one command)
 
 ```sh
-tools/java-rootfs/build.sh
-# emits cache/initramfs.cpio.gz
+tools/java-rootfs-entropy-probe.sh /tmp/probe/nanovm-entropy-probe.jar
+# -> tools/java-rootfs/cache-entropy-probe/initramfs.cpio.gz
 ```
+
+The script copies `tools/java-rootfs/` into a scratch directory, swaps
+the Petclinic builder stage for a direct `COPY` of your probe jar, and
+rebuilds the initramfs through the normal `tools/java-rootfs/build.sh`
+path. The probe's embedded Tomcat listens on `:8080` and exposes
+`/actuator/health`, so the unchanged `warmup.sh` sees the TCP socket
+open and `/actuator/health` respond 200 exactly as against Petclinic.
+
+The build needs Docker + buildx, `cpio`, `gzip`, and the host side of
+`tools/java-rootfs/fetch.sh` (Oracle JDK tarball) in the cache.
 
 ### 3. Warm-snapshot the probe guest and fork twice
-
-`nanovm-jvm-bench` boots, warms, snapshots, and forks in one invocation.
-`--snapshot-at warm --forks 2` is enough:
 
 ```sh
 mkdir -p /tmp/entropy-logs
 cargo run --release --features kvm --bin nanovm-jvm-bench -- \
-    --kernel tools/kvm-images/cache/vmlinux \
-    --initramfs tools/java-rootfs/cache/initramfs.cpio.gz \
+    --kernel tools/kernel/cache/bzImage-jvm \
+    --initramfs tools/java-rootfs/cache-entropy-probe/initramfs.cpio.gz \
     --snapshot-at warm \
     --forks 2 \
     --warmup 0 \
@@ -89,12 +90,7 @@ cargo run --release --features kvm --bin nanovm-jvm-bench -- \
 ```
 
 `--serial-dump-dir` writes one serial transcript per fork as
-`<phase>-<idx>.log` (here, `warm-0.log` and `warm-1.log`). Set
-`NANOVM_SNAPSHOT_DIR=$HOME/.local/state/nanovm/snapshots-entropy` to
-override the snapshot dir default and keep this run isolated from other
-benches.
-
-Each per-fork log contains two lines per lifecycle event:
+`warm-<idx>.log`. The probe writes lines of the form:
 
 ```
 NANOVM_ENTROPY_PROBE tag=initial  provider=default  hex=...
@@ -105,8 +101,6 @@ NANOVM_ENTROPY_PROBE tag=fork=<uuid> provider=sha1prng hex=...
 
 ### 4. Compare
 
-Extract the four hex strings:
-
 ```sh
 grep NANOVM_ENTROPY_PROBE /tmp/entropy-logs/warm-0.log /tmp/entropy-logs/warm-1.log
 ```
@@ -115,34 +109,40 @@ Pass criteria (all three must hold):
 
 - The two `provider=sha1prng tag=fork=...` hex strings differ from each
   other.
-- Each `provider=sha1prng tag=fork=...` string differs from the
-  `provider=sha1prng tag=initial` string recorded on the golden guest.
-- The two `provider=default tag=fork=...` strings differ from each other
-  (sanity check; expected to pass regardless of the hook).
+- The two `provider=default tag=fork=...` hex strings differ from each
+  other (sanity check; expected to pass regardless of the hook because
+  `NativePRNG` reads `/dev/urandom` on demand).
+- Each fork's `sha1prng` hex differs from the `provider=sha1prng
+  tag=initial` hex recorded by the golden guest.
 
-**If the two `sha1prng` fork strings match, the reseed path is broken.**
-Capture both logs and attach them to the "Finish Java cold start for
-release" thread; do not mark G4 as mitigated.
+**If any `sha1prng` pair matches, the reseed path is broken on real
+KVM.** Capture both logs and attach them to the "Finish Java cold start
+for release" thread; do not mark G4 as mitigated.
 
 ### 5. Record the result
 
 - On success: update `docs/threat-model.md` G4 entry (the "SecureRandom
   differs between forks" line) to `verified on <hostname>, <date>, kernel
   <uname -r>`.
-- On failure: file the fork_id values from each guest's `/run/nanovm/fork_id`
-  along with both logs. The usual culprit is a watcher thread that did not
-  start, which the starter's `ContextRefreshedEvent` hook should cover but
-  is worth double-checking.
+- On failure: file both logs plus the fork_id values from each guest's
+  `/run/nanovm/fork_id` (reachable through `nanovm exec` on the restored
+  guest if it is still alive). The usual culprit is a watcher thread
+  that never started, which the Spring Boot starter's
+  `ContextRefreshedEvent` hook should cover but is worth double-checking.
 
 ## Notes
 
 - `SecureRandom.nextBytes` with the default provider on OpenJDK 17+ on
   Linux resolves to `NativePRNG`, which reads `/dev/urandom` on demand.
-  Two forks of a snapshot will almost always see different default-provider
-  bytes even if the reseeder never fires — that is why the `sha1prng`
-  comparison is the real test. The default-provider comparison is kept as
-  a sanity check that the probe itself is working.
-- The probe writes to stdout, which the guest-agent forwards to the serial
-  console. If a future rootfs suppresses serial output, write to a file
-  under `/run/nanovm/` instead; the host collects that directory with the
-  snapshot artefact.
+  Two forks of a snapshot will almost always see different default-
+  provider bytes even if the reseeder never fires — that is why the
+  `sha1prng` comparison is the real test.
+- The probe writes to stdout, which the guest-agent forwards to the
+  serial console; `--serial-dump-dir` persists that transcript so step 4
+  does not depend on a live guest.
+- The entropy-probe application depends on `spring-boot-starter-web`
+  deliberately. The fork hook's watcher thread is a daemon; a non-web
+  Spring Boot app would exit about 0.2 s after startup and the probe
+  would never see any fork. The same caveat applies to any
+  non-web Spring Boot application a customer wants to protect with
+  the hook — see the starter README.
