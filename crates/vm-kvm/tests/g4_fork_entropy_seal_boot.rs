@@ -462,6 +462,151 @@ fn source_vm_answers_after_snapshot() {
     eprintln!("g4 A3: source VM kept serving exec after snapshot + reconnect");
 }
 
+/// Three forks of one snapshot must be alive at the same time, each
+/// with its own sealed CRNG, its own `/run/nanovm/fork_id`, and its
+/// own serviceable exec channel — and none of them must receive
+/// another fork's reply.
+///
+/// vm-kvm's virtio-vsock is **in-process per-VM**: no vhost-vsock, no
+/// shared host AF_VSOCK socket. The advertised guest cid is a
+/// convention inside each VM, so forks reusing the snapshot's cid is
+/// safe at the host side. This test is the empirical check.
+#[test]
+fn three_forks_are_isolated_and_sealed_in_parallel() {
+    let Some((kernel, initrd)) = fork_test_fixtures() else {
+        eprintln!(
+            "g4 three-fork: skipping — run tools/kernel/build-tiny-kernel.sh and \
+             NANOVM_INIT=agent-fork-test tools/initramfs/build-initramfs.sh first."
+        );
+        return;
+    };
+    let Some(hv) = open_hv() else {
+        return;
+    };
+
+    let cfg = VmConfig {
+        vcpus: 1,
+        memory_mib: SMALL_MEM_MIB,
+        kernel: Some(kernel),
+        initrd: Some(initrd),
+        vsock_cid: Some(3),
+        cmdline: "console=ttyS0,115200 panic=-1 rdinit=/init".into(),
+        require_fork_entropy_seal: true,
+        ..VmConfig::default()
+    };
+
+    let source = hv.create_vm(&cfg).expect("create_vm");
+    hv.start(source.id).expect("start");
+    let serial = wait_for_serial(
+        &hv,
+        source.id,
+        "vsock connected; serving requests",
+        Duration::from_secs(40),
+    );
+    assert!(
+        serial.contains("vsock connected"),
+        "guest-agent never opened its vsock session.\n  serial:\n{serial}"
+    );
+
+    let snap = hv.snapshot(source.id).expect("snapshot source");
+
+    // Three forks of the same snapshot. Each restore blocks on its
+    // own post_fork_reseed, so returning three VmHandles means all
+    // three seals landed — and both earlier siblings are still alive
+    // (nothing was torn down between restores).
+    let fork_a = hv.restore(snap).expect("restore fork A");
+    let fork_b = hv.restore(snap).expect("restore fork B");
+    let fork_c = hv.restore(snap).expect("restore fork C");
+
+    // Each fork must report its own /dev/urandom bytes.
+    let bytes_a = read_urandom_hex(&hv, fork_a.id);
+    let bytes_b = read_urandom_hex(&hv, fork_b.id);
+    let bytes_c = read_urandom_hex(&hv, fork_c.id);
+
+    // Each fork must have its own /run/nanovm/fork_id, written by
+    // the guest-agent after the seal landed. If two forks shared a
+    // vsock channel, they'd see each other's writes.
+    let fork_id_a = String::from_utf8(
+        hv.read_file(fork_a.id, "/run/nanovm/fork_id".into())
+            .expect("read fork_id A"),
+    )
+    .expect("fork_id A utf-8")
+    .trim()
+    .to_string();
+    let fork_id_b = String::from_utf8(
+        hv.read_file(fork_b.id, "/run/nanovm/fork_id".into())
+            .expect("read fork_id B"),
+    )
+    .expect("fork_id B utf-8")
+    .trim()
+    .to_string();
+    let fork_id_c = String::from_utf8(
+        hv.read_file(fork_c.id, "/run/nanovm/fork_id".into())
+            .expect("read fork_id C"),
+    )
+    .expect("fork_id C utf-8")
+    .trim()
+    .to_string();
+
+    // Second exec on each fork proves the vsock channel is still
+    // its own after the fork_id read — i.e., the earlier reads
+    // didn't park another fork's channel.
+    let bytes_a_again = read_urandom_hex(&hv, fork_a.id);
+    let bytes_b_again = read_urandom_hex(&hv, fork_b.id);
+    let bytes_c_again = read_urandom_hex(&hv, fork_c.id);
+
+    let _ = hv.stop(fork_a.id);
+    let _ = hv.destroy(fork_a.id);
+    let _ = hv.stop(fork_b.id);
+    let _ = hv.destroy(fork_b.id);
+    let _ = hv.stop(fork_c.id);
+    let _ = hv.destroy(fork_c.id);
+    let _ = hv.stop(source.id);
+    let _ = hv.destroy(source.id);
+    let _ = hv.delete_snapshot(snap);
+
+    // All three /dev/urandom reads must differ.
+    assert_ne!(
+        bytes_a, bytes_b,
+        "forks A and B observed identical /dev/urandom bytes"
+    );
+    assert_ne!(
+        bytes_b, bytes_c,
+        "forks B and C observed identical /dev/urandom bytes"
+    );
+    assert_ne!(
+        bytes_a, bytes_c,
+        "forks A and C observed identical /dev/urandom bytes"
+    );
+    // And the second reads must also all differ from each other.
+    assert_ne!(
+        bytes_a_again, bytes_b_again,
+        "forks A and B shared CRNG state on the second exec"
+    );
+    assert_ne!(
+        bytes_b_again, bytes_c_again,
+        "forks B and C shared CRNG state on the second exec"
+    );
+    assert_ne!(
+        bytes_a_again, bytes_c_again,
+        "forks A and C shared CRNG state on the second exec"
+    );
+    // Each fork id is unique: a non-empty string, and all three
+    // distinct. If two forks had swapped exec channels, their
+    // fork_ids would collide.
+    assert!(!fork_id_a.is_empty(), "fork_id A is empty");
+    assert!(!fork_id_b.is_empty(), "fork_id B is empty");
+    assert!(!fork_id_c.is_empty(), "fork_id C is empty");
+    assert_ne!(fork_id_a, fork_id_b, "fork_ids A and B collided");
+    assert_ne!(fork_id_b, fork_id_c, "fork_ids B and C collided");
+    assert_ne!(fork_id_a, fork_id_c, "fork_ids A and C collided");
+
+    eprintln!(
+        "g4 three-fork: three sealed forks alive together, fork_ids = \
+         [{fork_id_a}, {fork_id_b}, {fork_id_c}]"
+    );
+}
+
 /// Run `head -c 64 /dev/urandom | od -An -tx1 -w64 | tr -d ' '` in
 /// the guest via the agent and return the hex string. 64 bytes is
 /// plenty to make a collision between two forks astronomically
