@@ -31,6 +31,13 @@ public final class ForkIdWatcher implements AutoCloseable {
 
     private static final Duration DEFAULT_POLL = Duration.ofMillis(50);
 
+    /**
+     * Hard cap on the fork-id file size. The guest-agent writes a UUID (~36 bytes) and caps the
+     * content itself; this second cap protects the JVM from a stuck or corrupt writer handing us an
+     * unbounded file.
+     */
+    private static final long MAX_FORK_ID_FILE_BYTES = 4096;
+
     private final Path path;
     private final Duration pollInterval;
     private final List<ForkListener> listeners = new CopyOnWriteArrayList<>();
@@ -87,8 +94,17 @@ public final class ForkIdWatcher implements AutoCloseable {
         return last.get();
     }
 
+    /**
+     * Stop the watcher thread and release the worker handle. Safe to call more than once. If the
+     * join succeeds within two seconds the watcher becomes reusable — a later {@link #start()}
+     * spawns a fresh thread. If the old worker is still alive after the join (a listener that
+     * blocks longer than two seconds, or an interrupted join), {@code stopped} stays {@code true}
+     * and {@code worker} is NOT cleared, so a later {@code start()} is a no-op rather than
+     * spawning a second thread that would race the straggler for {@code last} and fire duplicate
+     * {@link ForkEvent}s against the listener list.
+     */
     @Override
-    public void close() {
+    public synchronized void close() {
         stopped = true;
         Thread t = worker;
         if (t == null) {
@@ -99,6 +115,11 @@ public final class ForkIdWatcher implements AutoCloseable {
             t.join(Duration.ofSeconds(2).toMillis());
         } catch (InterruptedException ex) {
             Thread.currentThread().interrupt();
+            return;
+        }
+        if (!t.isAlive()) {
+            worker = null;
+            stopped = false;
         }
     }
 
@@ -142,6 +163,9 @@ public final class ForkIdWatcher implements AutoCloseable {
     private static String readOrNull(Path p) {
         try {
             if (!Files.isRegularFile(p)) {
+                return null;
+            }
+            if (Files.size(p) > MAX_FORK_ID_FILE_BYTES) {
                 return null;
             }
             String s = Files.readString(p).trim();
