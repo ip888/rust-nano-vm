@@ -121,6 +121,14 @@ pub struct OrgLimits {
     /// each other; use a shared SQLite / Postgres backing once
     /// multiple replicas run.
     monthly_fork_usage_path: Option<std::path::PathBuf>,
+    /// Serialises on-disk write-through so two concurrent
+    /// admissions can't race: without it, admission A (view
+    /// `{org: N+1}`) could rename-after admission B (view
+    /// `{org: N+2}`), silently losing B's increment on disk.
+    /// Each holder re-snapshots the counter inside this
+    /// critical section, so the disk always converges to the
+    /// most recent state at the time of its serialization slot.
+    monthly_fork_persist_lock: Arc<Mutex<()>>,
 }
 
 #[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
@@ -277,6 +285,7 @@ impl OrgLimits {
             snapshot_in_flight: Arc::default(),
             monthly_fork_usage: Arc::new(Mutex::new(monthly_fork_usage)),
             monthly_fork_usage_path,
+            monthly_fork_persist_lock: Arc::default(),
         }
     }
 
@@ -376,20 +385,29 @@ impl OrgLimits {
             });
         }
         entry.count += 1;
-        // Snapshot under the lock so persistence sees a consistent
-        // view, then drop the lock before touching the disk — we
-        // never block another admission on an I/O stall.
-        let snapshot = if self.monthly_fork_usage_path.is_some() {
-            Some(map.clone())
-        } else {
-            None
-        };
         drop(map);
-        if let (Some(path), Some(snap)) = (self.monthly_fork_usage_path.as_ref(), snapshot) {
-            if let Err(error) = persist_monthly_fork_usage(path, &snap) {
-                // Persistence is best-effort by design: a disk
-                // hiccup must not refuse a legitimate fork. On
-                // restart we'd just undercount by the lost delta.
+        // Persist each admission on its own serialization slot so
+        // two concurrent writers don't race rename-after-rename
+        // and lose a count. Inside the persist critical section
+        // we re-read the counter map: that way whichever writer
+        // reaches the disk second dumps the strictly-more-recent
+        // state, so the file always converges to the latest view.
+        //
+        // The persist lock does NOT guard admission itself — only
+        // disk I/O. A disk stall slows the write-through queue
+        // but never refuses a legitimate fork.
+        if let Some(path) = self.monthly_fork_usage_path.clone() {
+            let persist_lock = Arc::clone(&self.monthly_fork_persist_lock);
+            let usage = Arc::clone(&self.monthly_fork_usage);
+            let _persist_guard = match persist_lock.lock() {
+                Ok(guard) => guard,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            let snapshot = match usage.lock() {
+                Ok(guard) => guard.clone(),
+                Err(poisoned) => poisoned.into_inner().clone(),
+            };
+            if let Err(error) = persist_monthly_fork_usage(&path, &snapshot) {
                 tracing::warn!(
                     path = %path.display(),
                     error = %error,
@@ -809,6 +827,53 @@ mod tests {
             }
             other => panic!("expected TooManyRequests, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn monthly_fork_usage_concurrent_writes_converge_to_latest() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let n = SEQ.fetch_add(1, Ordering::SeqCst);
+        let path = std::env::temp_dir().join(format!(
+            "rust-nano-vm-monthly-fork-concurrent-{}-{n}.json",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+
+        let limits = OrgLimits {
+            max_forks_per_org_per_month: Some(1000),
+            monthly_fork_usage_path: Some(path.clone()),
+            ..OrgLimits::default()
+        };
+        let limits = Arc::new(limits);
+
+        // 8 threads each firing 25 admissions concurrently.
+        // Without the persist lock, two write-throughs can rename
+        // out of order and leave an older view on disk; with the
+        // fix the on-disk count must match the in-memory count.
+        let mut handles = Vec::new();
+        for t in 0..8 {
+            let limits = Arc::clone(&limits);
+            let org = OrgId::new(format!("race-org-{t}"));
+            handles.push(std::thread::spawn(move || {
+                for _ in 0..25 {
+                    limits
+                        .enforce_monthly_fork_budget(&org)
+                        .expect("under cap")
+                        .consume();
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+
+        // Read back from disk; sum must equal 8 * 25 = 200.
+        let on_disk = load_monthly_fork_usage(&path);
+        let on_disk_sum: u64 = on_disk.values().map(|m| m.count).sum();
+        assert_eq!(on_disk_sum, 200, "on-disk sum lost admissions: {on_disk:?}");
+
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]
