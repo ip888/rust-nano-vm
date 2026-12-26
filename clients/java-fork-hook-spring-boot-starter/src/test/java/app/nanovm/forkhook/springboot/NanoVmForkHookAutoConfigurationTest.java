@@ -15,6 +15,7 @@ import java.security.SecureRandom;
 import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.springframework.boot.autoconfigure.AutoConfigurations;
@@ -47,6 +48,14 @@ class NanoVmForkHookAutoConfigurationTest {
                             assertTrue(listener.latch.await(2, TimeUnit.SECONDS));
                             assertNotNull(listener.lastEvent);
                             assertNotNull(listener.lastEvent.forkId());
+                            // The reseeder is itself a ForkListener bean; make
+                            // sure the starter did not register it twice (it
+                            // would fire two reseeds per fork otherwise).
+                            Thread.sleep(80);
+                            assertEquals(
+                                    1,
+                                    listener.fireCount.get(),
+                                    "user ForkListener should fire exactly once per fork");
                         });
     }
 
@@ -90,11 +99,13 @@ class NanoVmForkHookAutoConfigurationTest {
 
     static final class TestListener implements ForkListener {
         final CountDownLatch latch = new CountDownLatch(1);
+        final AtomicInteger fireCount = new AtomicInteger();
         volatile ForkEvent lastEvent;
 
         @Override
         public void onFork(ForkEvent event) {
             lastEvent = event;
+            fireCount.incrementAndGet();
             latch.countDown();
         }
     }

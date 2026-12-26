@@ -2,6 +2,7 @@
 package app.nanovm.forkhook.springboot;
 
 import app.nanovm.forkhook.ForkIdWatcher;
+import app.nanovm.forkhook.SecureRandomReseeder;
 import java.time.Duration;
 import org.springframework.boot.context.properties.ConfigurationProperties;
 
@@ -36,6 +37,11 @@ public class NanoVmForkHookProperties {
      * Automatically register every {@code SecureRandom} bean in the application context with the
      * reseeder. Default {@code true}. Set to {@code false} if you want to register instances
      * manually (for example, to exclude a specific RNG that must stay deterministic in tests).
+     *
+     * <p>Beans are discovered at starter bean-creation time with {@code getBeansOfType}, so
+     * {@code @Lazy}, prototype-scoped, and dynamically-registered {@code SecureRandom} beans are
+     * not picked up. Register those manually against the autowired {@link SecureRandomReseeder}
+     * from your own {@code @PostConstruct} or {@code @EventListener(ContextRefreshedEvent.class)}.
      */
     private boolean autoRegisterSecureRandomBeans = true;
 

@@ -56,7 +56,12 @@ public class NanoVmForkHookAutoConfiguration {
             ObjectProvider<ForkListener> listeners) {
         ForkIdWatcher watcher = buildWatcher(props);
         watcher.addListener(reseeder);
-        listeners.orderedStream().forEach(watcher::addListener);
+        // SecureRandomReseeder implements ForkListener and is itself a bean in
+        // this auto-configuration, so the ObjectProvider stream below will
+        // return it alongside any user-declared ForkListener beans. Filter it
+        // out to avoid registering the reseeder twice and firing every reseed
+        // a second time per fork.
+        listeners.orderedStream().filter(l -> l != reseeder).forEach(watcher::addListener);
         return watcher;
     }
 

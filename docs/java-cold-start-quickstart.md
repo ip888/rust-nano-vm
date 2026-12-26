@@ -94,19 +94,21 @@ starters are deferred until there is demand.
 
 ## 4. Take the warm snapshot
 
-Boot with your rootfs, let `warmup.sh` finish, then snapshot:
+Boot with your rootfs, let `warmup.sh` finish, then run the bench with your
+initramfs — the bench boots, warms, snapshots and benchmarks in one invocation:
 
 ```sh
-nanovm-jvm-bench \
+cargo run --release --features kvm --bin nanovm-jvm-bench -- \
   --kernel tools/kvm-images/cache/vmlinux \
-  --initrd tools/my-app-rootfs/initramfs.cpio.gz \
-  --mode warm \
-  --snapshot /var/lib/nanovm/snapshots/my-app-warm \
+  --initramfs tools/my-app-rootfs/initramfs.cpio.gz \
+  --snapshot-at warm \
   --forks 10
 ```
 
-`--mode warm` tells the harness to drive the in-guest warmup to completion
-before taking the snapshot. The harness prints two tables per BENCHMARKS.md §4:
+`--snapshot-at warm` tells the harness to drive the in-guest warmup to
+completion before taking the snapshot. Use `--snapshot-at both` to also
+capture a cold snapshot in the same run. The harness prints two tables per
+BENCHMARKS.md §4:
 
 - **Honest fork cost (restore only).** The raw `hv.restore()` wall-clock,
   typically 2–7 ms on commodity hardware.
@@ -123,18 +125,30 @@ on your own workload before quoting a number publicly.
 
 ## 5. Fork on demand
 
-Restore the same snapshot N times to serve N isolated copies:
+The `nanovm-jvm-bench` run from step 4 already forks `--forks` times off
+the warm snapshot it captured. For a pure fork-throughput measurement (no
+JVM workload required — small agent initramfs is enough), use
+`nanovm-fork-bench`:
 
 ```sh
-nanovm-fork-bench \
-  --snapshot /var/lib/nanovm/snapshots/my-app-warm \
-  --forks 10 \
-  --parallel 4
+cargo run --release --features kvm --bin nanovm-fork-bench -- \
+  --kernel tools/kvm-images/cache/vmlinux \
+  --initrd tools/kvm-images/cache/agent-initramfs.cpio.gz \
+  --forks 100 \
+  --warm-pool 10 \
+  --alive 50
 ```
 
+`--warm-pool N` pre-restores N children into a pool and benches pulls from
+it (apples-to-apples cold-vs-warm comparison on the same snapshot).
+`--alive N` keeps N forks alive while the host measures per-fork RSS / PSS
+— this is where the 172 KiB headline comes from. For parallel-fork timing
+specifically, use the sibling `nanovm-parallel-fork-bench` binary.
+
 Each fork gets a private copy-on-write memory space; the resident set grows
-only with pages the fork writes. Typical observed overhead: <10 MiB per fork
-for a request-handler path on top of a 500 MiB warmed Spring Boot heap.
+only with pages the fork writes. Typical observed overhead: 172 KiB idle,
+up to ~10 MiB for a request-handler path on top of a 500 MiB warmed Spring
+Boot heap.
 
 For the HTTP-service shape (one fork per request or per tenant), drive
 `restore()` from your orchestrator and route traffic to the restored guest's

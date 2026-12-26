@@ -6,7 +6,8 @@
 > — 20 000× faster than a fresh 67 s boot of the same workload. End-to-end
 > "fork → first authenticated response" on a safety-first configuration
 > (entropy reseed + Java fork hook + port proxy) is tens to hundreds of
-> milliseconds, not 3 ms. ~10 MB host memory per fork via copy-on-write.
+> milliseconds, not 3 ms. 172 KiB host RSS per idle fork (0.17 MiB),
+> growing to ~10 MiB for an active request path, via copy-on-write.
 > Independent of your database, your JDK vendor, and your cloud.**
 > ([measured benchmarks](BENCHMARKS.md) ·
 > [Java quickstart](docs/java-cold-start-quickstart.md) ·

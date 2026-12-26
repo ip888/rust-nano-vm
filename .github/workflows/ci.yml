@@ -25,7 +25,11 @@ jobs:
           distribution: temurin
           java-version: '17'
           cache: maven
-          cache-dependency-path: clients/java/pom.xml
+          cache-dependency-path: |
+            clients/java/pom.xml
+            clients/java-testcontainers/pom.xml
+            clients/java-fork-hook/pom.xml
+            clients/java-fork-hook-spring-boot-starter/pom.xml
       - name: Test Java SDK
         working-directory: clients/java
         run: mvn -B verify
