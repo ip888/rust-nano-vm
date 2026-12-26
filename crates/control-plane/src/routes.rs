@@ -272,7 +272,23 @@ impl AppState {
     /// failure and does not panic — the reaper retries on its next
     /// tick. `UnknownVm` is treated as success (the backend already
     /// forgot the VM; we just drop our bookkeeping).
+    ///
+    /// Serialises with every other mutating handler through the
+    /// per-VM `lifecycle_operation` mutex that `DELETE /v1/vms/:id`,
+    /// `snapshot_vm`, `stop_vm` and restart-recovery hold. If the
+    /// lock is contended (a handler is mid-snapshot / mid-restore),
+    /// the reaper defers to its next tick rather than block the
+    /// runtime — that keeps a long-running operation from being
+    /// torn down mid-flight.
     pub fn reap_vm(&self, vm: VmId) {
+        let lifecycle = self.lifecycle_operation(vm);
+        let Ok(_guard) = lifecycle.try_lock_owned() else {
+            tracing::debug!(
+                vm = vm.0,
+                "vm_runtime_cap: lifecycle operation in flight, deferring reap"
+            );
+            return;
+        };
         match self.hypervisor.destroy(vm) {
             Ok(()) => self.forget_endpoint_state(vm),
             Err(vm_core::VmError::UnknownVm(_)) => self.forget_endpoint_state(vm),
@@ -282,6 +298,81 @@ impl AppState {
                 "vm_runtime_cap: destroy failed; will retry next reap tick"
             ),
         }
+    }
+
+    /// Snapshot `vm` from the reaper. Returns `true` on success,
+    /// `false` on any failure (log-and-retry-next-tick). Must not
+    /// be called concurrently with another lifecycle operation on
+    /// the same VM; the reaper takes `lifecycle_operation(vm)`
+    /// around this.
+    ///
+    /// Mirrors the handler-side `snapshot_vm` route minus the role
+    /// check, the admission caps (the reaper's snapshot is
+    /// defensive customer-work preservation, not a billable
+    /// admission) and the HTTP response. Ownership and the
+    /// recovery journal are written the same way.
+    ///
+    /// **Not yet validated on real KVM.** The vsock-quiescent
+    /// snapshot that landed in PR #392 needs the laptop
+    /// acceptance checks in `docs/fork-entropy-design.md` and
+    /// `docs/vsock-snapshot-design.md` to confirm the restore
+    /// side works end-to-end. Until those pass, keep
+    /// `NANOVM_SNAPSHOT_BEFORE_REAP` off in prod.
+    pub fn snapshot_from_reaper(&self, vm: VmId) -> bool {
+        let lifecycle = self.lifecycle_operation(vm);
+        let Ok(_guard) = lifecycle.try_lock_owned() else {
+            tracing::debug!(
+                vm = vm.0,
+                "vm_runtime_cap: lifecycle operation in flight, deferring snapshot-before-reap"
+            );
+            return false;
+        };
+        let snap = match self.hypervisor.snapshot(vm) {
+            Ok(snap) => snap,
+            Err(error) => {
+                tracing::warn!(
+                    vm = vm.0,
+                    error = %error,
+                    "vm_runtime_cap: pre-reap snapshot failed"
+                );
+                return false;
+            }
+        };
+        // The reaper has no per-request OrgId, so attribute the
+        // snapshot to the VM's recorded owner. A VM that somehow
+        // has no owner (default org, single-tenant mode) gets the
+        // same default-org attribution the handlers use.
+        let org = self.ownership.vm_owner(vm);
+        self.ownership.record_snapshot(snap, org.clone());
+        if let Some(recovery) = self.recovery_store() {
+            if let Err(error) = recovery.record_snapshot(snap, &org) {
+                // Journal write failed: roll the hypervisor-side
+                // snapshot back and treat the pre-reap snapshot
+                // as failed, so the caller destroys this tick.
+                if let Err(rollback) = self.hypervisor.delete_snapshot(snap) {
+                    tracing::warn!(
+                        vm = vm.0,
+                        error = %error,
+                        rollback_error = %rollback,
+                        "vm_runtime_cap: recovery journal write failed and snapshot cleanup also failed"
+                    );
+                } else {
+                    self.ownership.forget_snapshot(snap);
+                    tracing::warn!(
+                        vm = vm.0,
+                        error = %error,
+                        "vm_runtime_cap: recovery journal write failed; snapshot rolled back"
+                    );
+                }
+                return false;
+            }
+        }
+        tracing::info!(
+            vm = vm.0,
+            snapshot = snap.0,
+            "vm_runtime_cap: pre-reap snapshot captured; entering grace window"
+        );
+        true
     }
 
     pub(crate) fn record_recovered_endpoints(&self, handle: &vm_core::VmHandle) {

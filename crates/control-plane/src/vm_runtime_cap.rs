@@ -21,17 +21,40 @@
 //! will be re-observed by the next reaper pass with a fresh start
 //! time. Persistence can come later with the billing store.
 //!
-//! **Reaper behaviour (slice 1, this change).** Every
-//! `NANOVM_REAP_INTERVAL_SECS` the reaper scans the tracker, picks
-//! VMs older than the cap, and calls `Hypervisor::destroy` on each
-//! one. Ownership rows and endpoint state are cleaned up the same
-//! way `destroy_vm` would.
+//! **Reaper behaviour.** Every `NANOVM_REAP_INTERVAL_SECS` the
+//! reaper scans the tracker and picks VMs older than the cap. What
+//! happens next depends on `NANOVM_SNAPSHOT_BEFORE_REAP`:
 //!
-//! **Slice 2 (follow-up).** Snapshot-before-stop with a configurable
-//! grace period (coordinator's recommended defaults: warn at 80%,
-//! refuse new at 100%, snapshot then stop, never delete snapshots
-//! because of a cap). That needs a per-VM "last snapshot ok?" flag
-//! and a grace-period scheduler, so it ships separately.
+//! - Off (default): `Hypervisor::destroy` is called directly.
+//!   Endpoint state is cleaned up the same way `destroy_vm` would.
+//!   Customer loses any in-VM work.
+//! - On: the reaper attempts a snapshot first through
+//!   [`crate::AppState::snapshot_from_reaper`], which exercises
+//!   the same code path a tenant's `POST /v1/vms/:id/snapshot`
+//!   does (operation lock, hypervisor.snapshot, ownership record,
+//!   recovery journal) minus the HTTP-side role/caller checks.
+//!   Once the snapshot lands, the VM enters a grace window
+//!   (`NANOVM_REAP_GRACE_SECS`, default 300 s) during which it
+//!   keeps running — so a tenant observing the "about to be
+//!   reaped" warn log has time to react before their work is
+//!   torn down. When the window closes, destroy runs on the next
+//!   reap tick.
+//!
+//! **Unverified on real KVM.** Snapshot-before-reap exercises the
+//! snapshot path from the host rather than through a tenant RPC.
+//! Snapshot-of-live-VMs-with-vsock landed in PR #392 as the
+//! Firecracker-style TRANSPORT_RESET flow, but the laptop
+//! acceptance checks in `docs/fork-entropy-design.md` and
+//! `docs/vsock-snapshot-design.md` have not yet confirmed that
+//! restore works end-to-end on real KVM. Keep
+//! `NANOVM_SNAPSHOT_BEFORE_REAP` off in prod until those pass; the
+//! default is off for exactly that reason.
+//!
+//! The 80%-warn + refuse-new-at-100% side of the coordinator's
+//! defaults lives on the admission caps (`enforce_vm_cap`,
+//! `enforce_monthly_fork_budget`): both refuse at 100% today.
+//! The pre-warn at 80% is a follow-up — it needs per-tenant usage
+//! telemetry, which is tracked with the metrics work, not here.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -41,9 +64,15 @@ use vm_core::VmId;
 
 /// Per-VM wall-clock-age tracker. Cheap to clone — shares one
 /// `Arc<Mutex<..>>`.
+///
+/// Also carries the "grace window" state for the snapshot-before-
+/// reap path: VMs that have been snapshotted and are now waiting
+/// `NANOVM_REAP_GRACE_SECS` before destroy. Kept on this struct
+/// so the reaper's expired + grace logic sees one view.
 #[derive(Debug, Clone, Default)]
 pub struct VmAgeTracker {
     inner: Arc<Mutex<HashMap<VmId, Instant>>>,
+    grace: Arc<Mutex<HashMap<VmId, Instant>>>,
 }
 
 impl VmAgeTracker {
@@ -62,6 +91,39 @@ impl VmAgeTracker {
         if let Ok(mut map) = self.inner.lock() {
             map.remove(&vm);
         }
+        if let Ok(mut g) = self.grace.lock() {
+            g.remove(&vm);
+        }
+    }
+
+    /// Mark `vm` as entered into the post-snapshot grace window
+    /// at `now`. The next reap tick that observes
+    /// `now() - entered >= grace` destroys the VM. Overwriting an
+    /// existing entry is fine: it only ever pushes the destroy
+    /// further out.
+    pub fn enter_grace(&self, vm: VmId) {
+        if let Ok(mut g) = self.grace.lock() {
+            g.insert(vm, Instant::now());
+        }
+    }
+
+    /// Whether `vm` has entered the grace window and that window
+    /// has now closed.
+    pub fn grace_elapsed(&self, vm: VmId, grace: Duration) -> bool {
+        let Ok(g) = self.grace.lock() else {
+            return false;
+        };
+        g.get(&vm)
+            .map(|entered| Instant::now().duration_since(*entered) >= grace)
+            .unwrap_or(false)
+    }
+
+    /// Whether `vm` has entered the grace window at all.
+    pub fn in_grace(&self, vm: VmId) -> bool {
+        let Ok(g) = self.grace.lock() else {
+            return false;
+        };
+        g.contains_key(&vm)
     }
 
     /// Return every VM whose wall-clock age is at or past `cap`.
@@ -101,6 +163,53 @@ pub fn reaper_interval_from_env() -> Duration {
     parse_env_secs("NANOVM_REAP_INTERVAL_SECS").unwrap_or_else(|| Duration::from_secs(60))
 }
 
+/// Read whether the reaper should attempt a snapshot before
+/// destroying an expired VM. Off (`false`) by default: the
+/// snapshot-plus-grace path exercises the snapshot code
+/// host-side rather than through a tenant RPC, and its restore
+/// side has not yet been confirmed on real KVM — see the module
+/// doc.
+pub fn snapshot_before_reap_from_env() -> bool {
+    matches!(
+        std::env::var("NANOVM_SNAPSHOT_BEFORE_REAP")
+            .ok()
+            .as_deref()
+            .map(str::trim),
+        Some("1") | Some("true") | Some("yes") | Some("on")
+    )
+}
+
+/// Read the post-snapshot grace window. Default 300 s. Same
+/// panic-on-unparseable shape as the other knobs.
+pub fn reap_grace_from_env() -> Duration {
+    parse_env_secs("NANOVM_REAP_GRACE_SECS").unwrap_or_else(|| Duration::from_secs(300))
+}
+
+/// Snapshot-before-reap policy. `None` = slice-1 behaviour
+/// (destroy immediately). `Some` enables the snapshot-plus-grace
+/// path: the reaper calls `snapshot` on an expired VM; on success
+/// the VM enters a grace window of `grace` before destroy; on
+/// failure the reaper falls back to destroying immediately.
+pub struct SnapshotBeforeReap {
+    /// How long a VM stays alive after a successful snapshot
+    /// before destroy fires on the next tick. Typical: 5 minutes,
+    /// giving an observing tenant time to see the warn log and
+    /// claim the snapshot.
+    pub grace: Duration,
+    /// Attempt a snapshot of the VM. `true` = snapshotted
+    /// successfully, enter grace; `false` = snapshot failed,
+    /// destroy this tick.
+    pub snapshot: Arc<dyn Fn(VmId) -> bool + Send + Sync>,
+}
+
+impl std::fmt::Debug for SnapshotBeforeReap {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SnapshotBeforeReap")
+            .field("grace", &self.grace)
+            .finish()
+    }
+}
+
 /// Spawn the background reaper. Returns a [`tokio::task::JoinHandle`]
 /// the caller can keep for graceful shutdown; dropping it is fine
 /// too — the task will keep running until the runtime stops.
@@ -109,15 +218,15 @@ pub fn reaper_interval_from_env() -> Duration {
 /// unlimited deployment pays zero cost.
 ///
 /// `destroy` is the per-VM reclamation closure. The default wiring
-/// in `server.rs` passes the hypervisor's `destroy` plus the state's
-/// `forget_endpoint_state`, which matches what `DELETE /v1/vms/:id`
-/// does. Slice 2 (snapshot-before-stop with grace period) replaces
-/// this closure; the tracker and the interval stay the same.
+/// in `server.rs` passes `AppState::reap_vm`, which matches what
+/// `DELETE /v1/vms/:id` does. `snapshot_policy`, when `Some`,
+/// enables slice 2 (snapshot-before-stop + grace window).
 pub fn spawn_reaper<F>(
     tracker: VmAgeTracker,
     cap: Option<Duration>,
     interval: Duration,
     destroy: F,
+    snapshot_policy: Option<SnapshotBeforeReap>,
 ) -> Option<tokio::task::JoinHandle<()>>
 where
     F: Fn(VmId) + Send + Sync + 'static,
@@ -137,12 +246,45 @@ where
                 continue;
             }
             for vm in expired {
-                tracing::warn!(
-                    vm = vm.0,
-                    cap_secs = cap.as_secs(),
-                    "vm_runtime_cap: reaping VM past its wall-clock cap"
-                );
-                destroy(vm);
+                match &snapshot_policy {
+                    Some(policy) if tracker.in_grace(vm) => {
+                        if tracker.grace_elapsed(vm, policy.grace) {
+                            tracing::warn!(
+                                vm = vm.0,
+                                cap_secs = cap.as_secs(),
+                                grace_secs = policy.grace.as_secs(),
+                                "vm_runtime_cap: grace window elapsed, reaping VM"
+                            );
+                            destroy(vm);
+                        }
+                        // Still in grace: let the VM run.
+                    }
+                    Some(policy) => {
+                        tracing::warn!(
+                            vm = vm.0,
+                            cap_secs = cap.as_secs(),
+                            grace_secs = policy.grace.as_secs(),
+                            "vm_runtime_cap: VM past cap, attempting snapshot before reap"
+                        );
+                        if (policy.snapshot)(vm) {
+                            tracker.enter_grace(vm);
+                        } else {
+                            tracing::warn!(
+                                vm = vm.0,
+                                "vm_runtime_cap: pre-reap snapshot failed, destroying anyway"
+                            );
+                            destroy(vm);
+                        }
+                    }
+                    None => {
+                        tracing::warn!(
+                            vm = vm.0,
+                            cap_secs = cap.as_secs(),
+                            "vm_runtime_cap: reaping VM past its wall-clock cap"
+                        );
+                        destroy(vm);
+                    }
+                }
             }
         }
     }))
