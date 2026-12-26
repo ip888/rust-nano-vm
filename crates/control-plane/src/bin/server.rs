@@ -538,6 +538,7 @@ fn build_hypervisor() -> Result<BackendChoice, Box<dyn std::error::Error>> {
             "fleet" => {
                 let cfg = fleet_config_from_env()?;
                 check_fleet_binaries(&cfg)?;
+                prepare_cgroup_for_fleet(&cfg)?;
                 info!(
                     jailer = %cfg.jailer_binary.display(),
                     worker = %cfg.vmm_child_binary.display(),
@@ -646,6 +647,112 @@ fn fleet_config_from_env() -> Result<nanovm_fleet::FleetConfig, String> {
         cfg.cgroup_parent = Some(PathBuf::from(p));
     }
     Ok(cfg)
+}
+
+/// Make the control plane's own cgroup ready to host per-VM cgroups
+/// before any jailer runs.
+///
+/// Under cgroup v2, a non-root cgroup cannot have both direct
+/// processes and a non-empty domain-controller `subtree_control`.
+/// When the jailer uses the default parent (= its inherited cgroup,
+/// which is also ours), the control plane itself stays a direct
+/// member of that cgroup — the jailer's own `prepare_delegated_cgroup`
+/// can only move the jailer's own PID, so the parent stays populated
+/// by us and the kernel refuses to enable `+cpu` / `+memory`. The
+/// EBUSY retry loop then times out and every capped VM spawn fails.
+///
+/// This must run before the tokio runtime starts spawning worker
+/// threads and before any long-lived fd under the original cgroup
+/// directory is opened: writing our TGID to `cgroup.procs` migrates
+/// every thread of the process, and any downstream code that treats
+/// `/proc/self/cgroup` as stable would read a different path after
+/// this call. The `build_hypervisor` call site is that point —
+/// after env parsing, before the server starts accepting traffic.
+///
+/// Running this once at startup eliminates that race entirely:
+/// we self-migrate into `_jailer-init`, enable the controllers,
+/// and every subsequent jailer spawn hits the helper's fast path.
+///
+/// No-ops in three cases:
+///
+/// * No caps requested (`memory_limit_mib` and `cpu_quota_pct` both
+///   `None`) — the jailer won't ask for controllers either.
+/// * The operator passed `--cgroup-parent` / set `NANOVM_FLEET_CGROUP_PARENT`
+///   — that's their delegation setup, we don't touch it.
+/// * The host doesn't expose cgroup v2, our cgroup's controllers
+///   don't list memory/cpu, or the subtree_control is already
+///   populated — we log and continue. We never fall back to "run
+///   the VM without caps"; the jailer still enforces its own
+///   fail-closed check before spawning each VM, which is the real
+///   guard against silently uncapped guests.
+fn prepare_cgroup_for_fleet(
+    cfg: &nanovm_fleet::FleetConfig,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use std::path::PathBuf;
+    let mut needed: Vec<&'static str> = Vec::new();
+    if cfg.default_memory_limit_mib.is_some() {
+        needed.push("memory");
+    }
+    if cfg.default_cpu_quota_pct.is_some() {
+        needed.push("cpu");
+    }
+    if needed.is_empty() {
+        return Ok(());
+    }
+    if cfg.cgroup_parent.is_some() {
+        info!(
+            parent = ?cfg.cgroup_parent,
+            "cgroup parent explicitly set; skipping self-delegation \
+             (operator owns the subtree)"
+        );
+        return Ok(());
+    }
+    let own_rel = match nanovm_jailer::own_cgroup_path() {
+        Ok(p) => p,
+        Err(e) => {
+            warn!(error = %e, "cannot read /proc/self/cgroup; skipping \
+                              self-delegation — jailer will fail-closed \
+                              per-VM if controllers are missing");
+            return Ok(());
+        }
+    };
+    let own: PathBuf = if own_rel == "/" {
+        PathBuf::from("/sys/fs/cgroup")
+    } else {
+        PathBuf::from("/sys/fs/cgroup").join(own_rel.trim_start_matches('/'))
+    };
+    // If an earlier startup under the same systemd unit (or a
+    // buggy nested restart) left us inside the init leaf, walk
+    // back up to the real delegated parent so every restart
+    // converges on the same cgroup.
+    let delegated = nanovm_jailer::strip_init_leaf_segments(&own);
+    match nanovm_jailer::prepare_delegated_cgroup(&delegated, &needed) {
+        Ok(_) => {
+            info!(
+                delegated = %delegated.display(),
+                controllers = ?needed,
+                "self-delegated cgroup controllers; jailer spawns \
+                 will hit the fast path"
+            );
+            Ok(())
+        }
+        Err(nanovm_jailer::JailerError::ControllersMissing { parent, missing }) => {
+            // Host isn't a delegated-cgroup setup for us. Common on
+            // dev laptops, bare login sessions, or containers that
+            // weren't started with memory/cpu controllers available.
+            // Don't poke the operator's cgroup; the jailer itself
+            // still fails closed per-VM.
+            warn!(
+                parent = %parent.display(),
+                missing = ?missing,
+                "cgroup controllers not delegated to this process; \
+                 continuing without self-delegation. VMs that request \
+                 caps will fail at jailer spawn until delegation is set up."
+            );
+            Ok(())
+        }
+        Err(e) => Err(Box::new(e)),
+    }
 }
 
 /// The fleet backend must not start half-configured: both helper
@@ -843,4 +950,37 @@ fn sink_host_only(raw: &str) -> String {
         .map(|i| host_start + i)
         .unwrap_or(rest.len());
     format!("{scheme}://{}", &rest[host_start..host_end])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prepare_cgroup_for_fleet_noop_without_caps() {
+        // No limits requested → helper must not touch anything, no
+        // matter what cgroup we actually run in. This is also the
+        // happy path on dev laptops where the process boots from a
+        // login shell cgroup that isn't delegated to us.
+        let cfg = nanovm_fleet::FleetConfig {
+            default_memory_limit_mib: None,
+            default_cpu_quota_pct: None,
+            ..nanovm_fleet::FleetConfig::default()
+        };
+        prepare_cgroup_for_fleet(&cfg).expect("no-cap config is a no-op");
+    }
+
+    #[test]
+    fn prepare_cgroup_for_fleet_noop_when_operator_pins_parent() {
+        // Operator explicitly passed `--cgroup-parent`: we trust their
+        // delegation setup and don't poke their tree, even if the
+        // control plane also has limits configured.
+        let cfg = nanovm_fleet::FleetConfig {
+            default_memory_limit_mib: Some(256),
+            default_cpu_quota_pct: Some(100),
+            cgroup_parent: Some(std::path::PathBuf::from("/user.slice/nanovm.slice")),
+            ..nanovm_fleet::FleetConfig::default()
+        };
+        prepare_cgroup_for_fleet(&cfg).expect("explicit parent is a no-op here");
+    }
 }

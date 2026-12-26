@@ -234,6 +234,26 @@ pub fn child_cgroup_path(parent: &Path, vm_id: u64) -> PathBuf {
     base.join(format!("nanovm-vm-{vm_id}"))
 }
 
+/// Walk back up every trailing `INIT_LEAF` segment in `p`.
+/// The `/proc/self/cgroup` result may legitimately end in
+/// `.../nanovm-jailer-init` when a long-lived parent called
+/// `prepare_delegated_cgroup` earlier; it may even end in
+/// `.../nanovm-jailer-init/nanovm-jailer-init` if a buggy restart
+/// re-migrated. Stripping every such segment gives the real
+/// delegated parent — the cgroup the per-VM leaves should sit
+/// beside, not inside. If `p` is a single-segment path whose name
+/// is `INIT_LEAF` (no parent), returns `p` unchanged.
+pub fn strip_init_leaf_segments(p: &Path) -> PathBuf {
+    let mut cur = p.to_path_buf();
+    while cur.file_name().and_then(|n| n.to_str()) == Some(INIT_LEAF) {
+        match cur.parent() {
+            Some(parent) if parent != Path::new("") => cur = parent.to_path_buf(),
+            _ => break,
+        }
+    }
+    cur
+}
+
 /// Treat `parent` as an absolute cgroupfs path if it already lives
 /// under [`CGROUP_ROOT`]; otherwise treat it as a cgroup-relative
 /// path (the shape returned by `/proc/self/cgroup`) and join it
@@ -279,6 +299,147 @@ pub fn check_controllers(parent: &Path, needed: &[&str]) -> Result<(), JailerErr
     }
 }
 
+/// Name of the "init" leaf cgroup we move the current process into
+/// when we need to enable domain controllers in the delegated parent.
+/// Under cgroup v2, a non-root cgroup can't have both direct
+/// processes and a non-empty domain-controller `subtree_control`
+/// (the kernel's "no internal processes" rule), so the long-lived
+/// process that owns the delegation must migrate itself into a
+/// dedicated sub-cgroup before enabling controllers.
+///
+/// The name is deliberately long and project-specific so the
+/// walk-up heuristic in `apply_isolation_and_exec` can't collide
+/// with an unrelated operator-chosen cgroup name.
+pub const INIT_LEAF: &str = "nanovm-jailer-init";
+
+/// Make `delegated` ready to host per-VM cgroups by enabling every
+/// controller in `needed` in its `cgroup.subtree_control`.
+///
+/// Call this from the long-lived process that owns the delegated
+/// cgroup (typically the control plane at startup, or the jailer
+/// itself when running standalone). Design:
+///
+/// * **Idempotent.** If `cgroup.subtree_control` already has every
+///   controller in `needed`, the call is a no-op and returns `Ok`.
+/// * **Parallel-safe.** The function only moves the current process
+///   into `delegated/_jailer-init` — never another process. Multiple
+///   callers racing over the same delegated cgroup converge to the
+///   same final state (each one moves only itself; the
+///   `+<controller>` writes to `subtree_control` are idempotent).
+/// * **Scope-respecting.** Only writes to `delegated/`'s own
+///   `cgroup.subtree_control` and creates `delegated/_jailer-init`.
+///   Does not touch anything above `delegated`.
+/// * **Fail-closed.** If `delegated/cgroup.controllers` doesn't
+///   expose a requested controller, or enabling still leaves it
+///   missing from `subtree_control`, returns [`ControllersMissing`].
+///
+/// [`ControllersMissing`]: JailerError::ControllersMissing
+pub fn prepare_delegated_cgroup(delegated: &Path, needed: &[&str]) -> Result<(), JailerError> {
+    if needed.is_empty() {
+        return Ok(());
+    }
+
+    // Fast path: already set up.
+    if check_controllers(delegated, needed).is_ok() {
+        return Ok(());
+    }
+
+    // Verify the host *could* delegate these controllers at all —
+    // `cgroup.controllers` lists what's available at this cgroup.
+    // If a controller isn't available, writing `+name` below would
+    // return EOPNOTSUPP and we'd report a confusing error.
+    let available_path = delegated.join("cgroup.controllers");
+    let available = fs::read_to_string(&available_path).map_err(|source| JailerError::Io {
+        path: available_path.clone(),
+        source,
+    })?;
+    let available_tokens: Vec<&str> = available.split_ascii_whitespace().collect();
+    let missing_from_available: Vec<String> = needed
+        .iter()
+        .filter(|c| !available_tokens.contains(c))
+        .map(|c| (*c).to_owned())
+        .collect();
+    if !missing_from_available.is_empty() {
+        return Err(JailerError::ControllersMissing {
+            parent: delegated.to_path_buf(),
+            missing: missing_from_available,
+        });
+    }
+
+    // Migrate self into the init leaf so `delegated` has no direct
+    // procs owned by us. If other processes (e.g. a sibling jailer
+    // that hasn't migrated yet, or the operator's shell) are still
+    // direct members of `delegated`, the subsequent subtree_control
+    // write will fail with EBUSY and we surface a clear error.
+    let init_leaf = delegated.join(INIT_LEAF);
+    match fs::create_dir(&init_leaf) {
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(source) => {
+            return Err(JailerError::Io {
+                path: init_leaf,
+                source,
+            });
+        }
+    }
+    let init_procs = init_leaf.join("cgroup.procs");
+    let my_pid = std::process::id().to_string();
+    fs::write(&init_procs, &my_pid).map_err(|source| JailerError::Io {
+        path: init_procs,
+        source,
+    })?;
+
+    // Enable each missing controller. Writes are idempotent — the
+    // kernel ignores `+cpu` when cpu is already in subtree_control.
+    // Under parallel callers, a sibling may still be a direct proc
+    // of `delegated` the moment we write (it hasn't migrated into
+    // the init leaf yet), in which case the kernel returns EBUSY.
+    // Retry with a short backoff: the sibling's own migration
+    // completes within milliseconds, and no caller holds a lock we
+    // could wait on. 20 × 25 ms → give up after ~500 ms and surface
+    // the Io error. In production the long-lived control plane
+    // should have taken the fast path, so this loop only matters
+    // for standalone / test configurations.
+    let subtree_path = delegated.join("cgroup.subtree_control");
+    let enabled_now = fs::read_to_string(&subtree_path).map_err(|source| JailerError::Io {
+        path: subtree_path.clone(),
+        source,
+    })?;
+    let enabled_tokens: Vec<&str> = enabled_now.split_ascii_whitespace().collect();
+    for ctl in needed {
+        if enabled_tokens.contains(ctl) {
+            continue;
+        }
+        let token = format!("+{ctl}");
+        let mut last_err: Option<std::io::Error> = None;
+        for _ in 0..20u32 {
+            match fs::write(&subtree_path, &token) {
+                Ok(_) => {
+                    last_err = None;
+                    break;
+                }
+                Err(e) => {
+                    last_err = Some(e);
+                    std::thread::sleep(std::time::Duration::from_millis(25));
+                }
+            }
+        }
+        if let Some(source) = last_err {
+            return Err(JailerError::Io {
+                path: subtree_path.clone(),
+                source,
+            });
+        }
+    }
+
+    // Verify the final state. If the kernel refused one of the
+    // writes (e.g. direct procs remain in `delegated`, or the
+    // controller is unavailable), the `+<name>` call above would
+    // have returned EBUSY/EOPNOTSUPP already — but defend against
+    // a silent partial enable.
+    check_controllers(delegated, needed)
+}
+
 /// Determine which controllers we need delegated based on the
 /// configured caps. `None` for both = empty list (caller can skip
 /// the delegation check entirely, but still needs cgroup.procs).
@@ -317,14 +478,35 @@ pub fn apply_isolation_and_exec(cfg: JailerConfig) -> Result<Infallible, JailerE
     // - `--cgroup-parent /user.slice/foo` (cgroup-relative, the shape
     //   `/proc/self/cgroup` returns) → joined under CGROUP_ROOT.
     // - `cgroup_parent` unset → resolve our own cgroup.
-    let parent = match &cfg.cgroup_parent {
-        Some(p) => normalize_parent(p),
-        None => normalize_parent(Path::new(&own_cgroup_path()?)),
+    let (parent, delegation_is_ours) = match &cfg.cgroup_parent {
+        Some(p) => (normalize_parent(p), false),
+        None => {
+            // If a long-lived process (control plane, test driver,
+            // or earlier jailer) has already set up delegation via
+            // `prepare_delegated_cgroup`, our own cgroup is that
+            // helper's init leaf — a sibling to where the per-VM
+            // cgroups should land. Walk back up every `INIT_LEAF`
+            // segment so the VM cgroup is created at the real
+            // delegated parent, no matter how deeply a buggy
+            // restart might have nested the leaves.
+            let own = normalize_parent(Path::new(&own_cgroup_path()?));
+            (strip_init_leaf_segments(&own), true)
+        }
     };
 
     let needed = required_controllers(&cfg);
     if !needed.is_empty() {
-        check_controllers(&parent, &needed)?;
+        // When the parent is our own cgroup (the default), we own
+        // the delegation and are responsible for self-migrating
+        // into the init leaf so the kernel will let us enable
+        // domain controllers. When the parent is operator-chosen
+        // (`--cgroup-parent`), we trust the operator and only
+        // verify — never touch their cgroup tree.
+        if delegation_is_ours {
+            prepare_delegated_cgroup(&parent, &needed)?;
+        } else {
+            check_controllers(&parent, &needed)?;
+        }
     }
 
     let child = child_cgroup_path(&parent, cfg.vm_id);
@@ -351,6 +533,38 @@ pub fn apply_isolation_and_exec(cfg: JailerConfig) -> Result<Infallible, JailerE
             source,
         })?;
         tracing::debug!(memory_max_bytes = bytes, "applied memory.max");
+
+        // Pin swap to 0 so a memory-hungry guest hits OOM instead of
+        // silently swapping past its cap — on a host with swap
+        // enabled, `memory.max` alone lets a VM burn host I/O and
+        // steal the oncall's quiet by offloading to disk. Best-effort
+        // (ENOENT = kernel built without CONFIG_SWAP, which is fine).
+        //
+        // On an unexpected failure, rmdir the half-configured child
+        // cgroup before returning — otherwise a retry with the same
+        // `vm_id` trips `AlreadyExists` on the next spawn, which
+        // looks like a crashed predecessor to an operator.
+        let swap_path = child.join("memory.swap.max");
+        match fs::write(&swap_path, "0") {
+            Ok(_) => tracing::debug!("applied memory.swap.max=0"),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                tracing::debug!("memory.swap.max not present (no CONFIG_SWAP?); skipping");
+            }
+            Err(source) => {
+                if let Err(e) = fs::remove_dir(&child) {
+                    tracing::warn!(
+                        path = %child.display(),
+                        error = %e,
+                        "post-fail cleanup: could not rmdir child cgroup; \
+                         a retry with the same vm_id may surface AlreadyExists"
+                    );
+                }
+                return Err(JailerError::Io {
+                    path: swap_path,
+                    source,
+                });
+            }
+        }
     }
 
     if let Some(pct) = cfg.cpu_quota_pct {
@@ -640,5 +854,87 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let err = check_controllers(tmp.path(), &["memory"]).unwrap_err();
         assert!(matches!(err, JailerError::Io { .. }));
+    }
+
+    // ---- prepare_delegated_cgroup ----
+    //
+    // The real kernel enforces the "no internal processes" rule and
+    // treats `cgroup.subtree_control` specially (append-only writes
+    // of `+name`/`-name` tokens). We mimic the surface here with a
+    // plain tempdir: a write of `+memory` appends "memory" to a
+    // whitespace-separated token set, and the helper's job is to
+    // leave that set containing every requested controller. These
+    // tests don't claim to prove the kernel-level behaviour — the
+    // integration test in `tests/end_to_end.rs` does that — but they
+    // do pin down the file-level control flow: idempotence, the
+    // early-return fast path, and the ControllersMissing surface
+    // when the host can't expose a controller.
+
+    fn stage_cgroup(dir: &Path, controllers: &str, subtree: &str) {
+        fs::write(dir.join("cgroup.controllers"), format!("{controllers}\n")).unwrap();
+        fs::write(dir.join("cgroup.subtree_control"), format!("{subtree}\n")).unwrap();
+        fs::write(dir.join("cgroup.procs"), "").unwrap();
+    }
+
+    #[test]
+    fn prepare_delegated_cgroup_is_a_noop_when_already_enabled() {
+        let tmp = tempfile::tempdir().unwrap();
+        stage_cgroup(tmp.path(), "cpu memory io pids", "cpu memory");
+        prepare_delegated_cgroup(tmp.path(), &["cpu", "memory"]).unwrap();
+        // No init leaf was created because the fast path returned.
+        assert!(!tmp.path().join(INIT_LEAF).exists());
+    }
+
+    #[test]
+    fn prepare_delegated_cgroup_errors_when_controllers_unavailable() {
+        let tmp = tempfile::tempdir().unwrap();
+        stage_cgroup(tmp.path(), "pids", ""); // no cpu/memory offered
+        let err = prepare_delegated_cgroup(tmp.path(), &["cpu", "memory"]).unwrap_err();
+        match err {
+            JailerError::ControllersMissing { missing, parent } => {
+                assert_eq!(parent, tmp.path());
+                let mut got = missing;
+                got.sort();
+                assert_eq!(got, vec!["cpu".to_owned(), "memory".to_owned()]);
+            }
+            other => panic!("expected ControllersMissing, got {other:?}"),
+        }
+        // We bailed before creating anything.
+        assert!(!tmp.path().join(INIT_LEAF).exists());
+    }
+
+    #[test]
+    fn strip_init_leaf_segments_removes_trailing_init_leaves() {
+        // Single trailing leaf.
+        assert_eq!(
+            strip_init_leaf_segments(Path::new("/foo/bar/nanovm-jailer-init")),
+            PathBuf::from("/foo/bar")
+        );
+        // Nested buggy stack of leaves.
+        assert_eq!(
+            strip_init_leaf_segments(Path::new("/foo/nanovm-jailer-init/nanovm-jailer-init")),
+            PathBuf::from("/foo")
+        );
+        // A path whose last segment just happens to contain the
+        // leaf name but isn't equal to it must be left alone.
+        assert_eq!(
+            strip_init_leaf_segments(Path::new("/foo/nanovm-jailer-init-override")),
+            PathBuf::from("/foo/nanovm-jailer-init-override")
+        );
+        // No match → identity.
+        assert_eq!(
+            strip_init_leaf_segments(Path::new("/foo/bar")),
+            PathBuf::from("/foo/bar")
+        );
+    }
+
+    #[test]
+    fn prepare_delegated_cgroup_empty_needed_is_noop() {
+        let tmp = tempfile::tempdir().unwrap();
+        // Deliberately don't stage anything: an empty needed list
+        // must not touch the filesystem.
+        prepare_delegated_cgroup(tmp.path(), &[]).unwrap();
+        assert!(!tmp.path().join("cgroup.subtree_control").exists());
+        assert!(!tmp.path().join(INIT_LEAF).exists());
     }
 }

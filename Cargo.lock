@@ -947,6 +947,7 @@ dependencies = [
  "hmac 0.13.0",
  "http-body-util",
  "nanovm-fleet",
+ "nanovm-jailer",
  "reqwest",
  "rusqlite",
  "serde",
