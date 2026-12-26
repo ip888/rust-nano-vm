@@ -11,8 +11,9 @@ readonly ROOT
 readonly CACHE="${HERE}/cache"
 readonly IMAGE_TAG="${IMAGE_TAG:-nanovm-headless-chrome-rootfs:dev}"
 readonly DOCKER_BIN="${DOCKER_BIN:-docker}"
-# Chromium ships larger; default a bigger ext4 than the Alpine ones.
-readonly ROOTFS_MB="${ROOTFS_MB:-480}"
+# Chromium + libLLVM push the rootfs past 500 MiB uncompressed;
+# default to 1024 MiB so `mkfs.ext4 -d` has room for metadata too.
+readonly ROOTFS_MB="${ROOTFS_MB:-1024}"
 readonly TARGET_PLATFORM="${TARGET_PLATFORM:-linux/amd64}"
 
 mkdir -p "${CACHE}"
