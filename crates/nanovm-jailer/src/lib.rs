@@ -912,9 +912,7 @@ mod tests {
         );
         // Nested buggy stack of leaves.
         assert_eq!(
-            strip_init_leaf_segments(Path::new(
-                "/foo/nanovm-jailer-init/nanovm-jailer-init"
-            )),
+            strip_init_leaf_segments(Path::new("/foo/nanovm-jailer-init/nanovm-jailer-init")),
             PathBuf::from("/foo")
         );
         // A path whose last segment just happens to contain the
