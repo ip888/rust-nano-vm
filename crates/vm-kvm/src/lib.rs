@@ -1733,6 +1733,20 @@ impl KvmHypervisor {
     /// releases the KVM fds, the vsock `Arc`, and any `PortProxy`
     /// listeners the restore registered — the parameter is
     /// load-bearing, not unused.
+    /// Copy the tail of `runtime.serial_output` into a bounded buffer.
+    /// Called before `shutdown_runtime` on fail-closed paths, so the
+    /// error surface carries whatever the guest managed to print.
+    fn drain_serial_tail(runtime: &KvmVmRuntime, max_bytes: usize) -> Vec<u8> {
+        let Ok(buf) = runtime.serial_output.lock() else {
+            return Vec::new();
+        };
+        if buf.len() <= max_bytes {
+            buf.clone()
+        } else {
+            buf[buf.len() - max_bytes..].to_vec()
+        }
+    }
+
     fn shutdown_runtime(thread: KvmVcpuThread, runtime: KvmVmRuntime, kick_signal: c_int) {
         thread.control.stop.store(true, Ordering::SeqCst);
         thread.control.cvar.notify_all();
@@ -2414,12 +2428,19 @@ impl Hypervisor for KvmHypervisor {
             let fork_id = format!("nanovm-fork-{}", id.0);
             if let Err(e) = post_fork_reseed(&backend, &fork_id) {
                 if config.require_fork_entropy_seal {
-                    // Tear down the vCPU thread + runtime before we
-                    // return; the VM was never inserted into
-                    // `inner.vms` so `destroy()` can't find it.
+                    // Snapshot whatever the forked guest printed to
+                    // serial before we tear it down, so the laptop
+                    // thread (and any post-mortem) has something to
+                    // look at: the VM is never inserted into
+                    // `inner.vms`, so `serial_output(id)` cannot read
+                    // it out after the fact.
+                    let serial_tail = Self::drain_serial_tail(&runtime, 16 * 1024);
                     Self::shutdown_runtime(thread, runtime, self.kick_signal);
                     return Err(VmError::Backend(format!(
-                        "vm-kvm: post-fork entropy seal failed, restore aborted: {e}"
+                        "vm-kvm: post-fork entropy seal failed, restore aborted: {e}\n\
+                         --- guest serial (last {} bytes) ---\n{}--- end guest serial ---",
+                        serial_tail.len(),
+                        String::from_utf8_lossy(&serial_tail),
                     )));
                 }
                 eprintln!("vm-kvm: WARNING post-fork reseed failed (opted out of seal): {e}");
