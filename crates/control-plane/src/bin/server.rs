@@ -459,11 +459,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let runtime_cap = control_plane::vm_runtime_cap::runtime_cap_from_env();
     let reaper_interval = control_plane::vm_runtime_cap::reaper_interval_from_env();
     let reaper_state = state.clone();
+    let snapshot_policy = if control_plane::vm_runtime_cap::snapshot_before_reap_from_env() {
+        let snap_state = state.clone();
+        Some(control_plane::vm_runtime_cap::SnapshotBeforeReap {
+            grace: control_plane::vm_runtime_cap::reap_grace_from_env(),
+            snapshot: Arc::new(move |vm| snap_state.snapshot_from_reaper(vm)),
+        })
+    } else {
+        None
+    };
     let _reaper_handle = control_plane::vm_runtime_cap::spawn_reaper(
         state.vm_age_tracker().clone(),
         runtime_cap,
         reaper_interval,
         move |vm| reaper_state.reap_vm(vm),
+        snapshot_policy,
     );
 
     let app = router()
