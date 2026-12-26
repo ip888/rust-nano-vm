@@ -450,6 +450,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(feature = "billing")]
     let _reporter_handle = spawn_billing_reporter_if_configured(&state);
 
+    // Per-VM wall-clock-age reaper. Off by default. Enabled when
+    // NANOVM_MAX_VM_RUNTIME_SECS is a positive integer. The reaper
+    // scans the age tracker every NANOVM_REAP_INTERVAL_SECS (default
+    // 60 s) and destroys VMs past the cap through the same path the
+    // DELETE /v1/vms/:id handler uses. See
+    // crates/control-plane/src/vm_runtime_cap.rs for slice-2 plans.
+    let runtime_cap = control_plane::vm_runtime_cap::runtime_cap_from_env();
+    let reaper_interval = control_plane::vm_runtime_cap::reaper_interval_from_env();
+    let reaper_state = state.clone();
+    let _reaper_handle = control_plane::vm_runtime_cap::spawn_reaper(
+        state.vm_age_tracker().clone(),
+        runtime_cap,
+        reaper_interval,
+        move |vm| reaper_state.reap_vm(vm),
+    );
+
     let app = router()
         .layer(Extension(tokens))
         .layer(Extension(audit))

@@ -66,6 +66,7 @@ mod sandbox;
 mod snapshot_export;
 pub mod snapshot_store;
 mod time;
+pub mod vm_runtime_cap;
 pub mod warm_pool;
 
 pub use api::{openapi_spec, VmConfigDefaults};
