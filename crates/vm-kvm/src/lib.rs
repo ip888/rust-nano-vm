@@ -143,6 +143,39 @@ struct NetworkSnapshot {
 
 #[cfg(feature = "kvm")]
 const NETWORK_SNAPSHOT_FILE: &str = "network.json";
+
+/// Rewrite a snapshot-sourced `VmConfig` into one safe to start a
+/// fork from.
+///
+/// Called at the top of [`KvmHypervisor::restore`] (and exercised
+/// directly by unit tests, which cannot bring up a real KVM VM).
+///
+/// Three independent concerns:
+///
+/// 1. **Fresh `sandbox_id`.** Each restore creates a new VM. Two
+///    forks of one snapshot must not share the id, otherwise both
+///    would target the same `nvt-<id>` TAP (second attach fails or
+///    both drain one RX queue) and the same nft table — including
+///    its bandwidth and per-tenant connection limits. Regenerated
+///    only when the source carried an id (keeps the non-Tap path
+///    unchanged).
+/// 2. **Policy from the owning customer, not the snapshot.** A
+///    serialized `GuestNetworkPolicy` from the snapshot may be
+///    stale, or (for an import-from-another-tenant case) hostile.
+///    Reset to default-deny here; the control plane re-applies the
+///    customer's current policy to the host nft ruleset on its
+///    side.
+/// 3. **Port forwards get fresh host ports.** Existing behaviour,
+///    kept — zeroing lets the hypervisor allocate.
+pub fn rewrite_config_for_fork_restore(config: &mut vm_core::VmConfig) {
+    for forward in &mut config.port_forwards {
+        forward.host_port = 0;
+    }
+    if config.sandbox_id.is_some() {
+        config.sandbox_id = Some(vm_core::host_netsetup::new_sandbox_id());
+    }
+    config.network_policy = vm_core::GuestNetworkPolicy::default();
+}
 #[cfg(feature = "kvm")]
 const VSOCK_SNAPSHOT_FILE: &str = "vsock.json";
 #[cfg(feature = "kvm")]
@@ -1448,30 +1481,53 @@ impl KvmHypervisor {
                 // requested, the tc qdisc installed) BEFORE this
                 // runtime is built. The control plane holds the
                 // sandbox handle; here we only attach a fd to the
-                // existing interface.
+                // existing interface, by name.
                 //
-                // The expected iface name is `nvt-<sandbox_id>` —
-                // but `VmConfig` does not currently carry the
-                // sandbox id. Until that plumbing lands (one line
-                // in `CreateVmRequest` + `VmConfig`), a `Tap`
-                // selection cannot know which interface to attach
-                // to and falls back to Mock with a loud warning.
-                // Guest networking stays OFF by default until the
-                // laptop acceptance checks in
-                // `docs/network-policy-kvm-validation.md` pass.
-                eprintln!(
-                    "vm-kvm: NetBackendChoice::Tap requested but VmConfig has no \
-                     sandbox_id field to resolve the TAP interface name yet; \
-                     falling back to Mock. The TAP attach primitive \
-                     (`virtio_net::TapDevice::attach`) is in place — once a \
-                     sandbox_id is plumbed through, this arm will call \
-                     `with_tap_backend`. See docs/network-policy-kvm-validation.md."
-                );
-                Some(virtio_net_dev::NetBackend::with_mock_backend(
-                    DEFAULT_MAC,
-                    boot_plan.guest_mem.clone(),
-                    Arc::clone(&vm_fd),
-                ))
+                // Guest networking stays OFF by default: if
+                // `sandbox_id` is `None` (misconfigured caller) or
+                // the TAP attach fails for any reason, we fall
+                // back to `Mock` with a loud warning rather than
+                // boot a guest with a routed path that has not
+                // been validated. See
+                // `docs/network-policy-kvm-validation.md`.
+                let attached = cfg.sandbox_id.as_deref().and_then(|id| {
+                    let iface = format!("nvt-{id}");
+                    match virtio_net::TapDevice::attach(&iface) {
+                        Ok(tap) => Some(tap),
+                        Err(e) => {
+                            eprintln!(
+                                "vm-kvm: NetBackendChoice::Tap: TapDevice::attach(`{iface}`) \
+                                 failed ({e}); falling back to Mock. The host-side \
+                                 NetworkSandbox for this id must exist before the VM \
+                                 runtime is built."
+                            );
+                            None
+                        }
+                    }
+                });
+                match attached {
+                    Some(tap) => Some(virtio_net_dev::NetBackend::with_tap_backend(
+                        DEFAULT_MAC,
+                        tap,
+                        boot_plan.guest_mem.clone(),
+                        Arc::clone(&vm_fd),
+                    )),
+                    None => {
+                        if cfg.sandbox_id.is_none() {
+                            eprintln!(
+                                "vm-kvm: NetBackendChoice::Tap selected but \
+                                 VmConfig.sandbox_id is None; falling back to Mock. \
+                                 The control plane must generate a sandbox_id for \
+                                 every Tap VM — a customer-chosen id is never valid."
+                            );
+                        }
+                        Some(virtio_net_dev::NetBackend::with_mock_backend(
+                            DEFAULT_MAC,
+                            boot_plan.guest_mem.clone(),
+                            Arc::clone(&vm_fd),
+                        ))
+                    }
+                }
             }
         };
 
@@ -2318,9 +2374,7 @@ impl Hypervisor for KvmHypervisor {
         config.vcpus = meta.vcpu_count;
         config.memory_mib = meta.memory_bytes / (1024 * 1024);
         config.cmdline = meta.kernel_cmdline.clone();
-        for forward in &mut config.port_forwards {
-            forward.host_port = 0;
-        }
+        rewrite_config_for_fork_restore(&mut config);
         let vsock_state = Self::read_vsock_snapshot(&dir)?;
         let (runtime, vcpu) =
             self.restore_runtime(&manifest, &dir, &config, network, vsock_state)?;
@@ -3563,6 +3617,78 @@ fn kvm_segment_from_gdt(entry: u64, table_index: u8) -> kvm_segment {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rewrite_config_for_fork_restore_regenerates_sandbox_id() {
+        let mut cfg = vm_core::VmConfig {
+            sandbox_id: Some("inherited_from_snapshot".into()),
+            ..vm_core::VmConfig::default()
+        };
+        let before = cfg.sandbox_id.clone();
+        rewrite_config_for_fork_restore(&mut cfg);
+        let after = cfg.sandbox_id.clone();
+        assert!(after.is_some(), "fork must still have a sandbox_id");
+        assert_ne!(
+            before, after,
+            "fork must get a fresh id, not the snapshot's id"
+        );
+        let mut cfg2 = vm_core::VmConfig {
+            sandbox_id: before.clone(),
+            ..vm_core::VmConfig::default()
+        };
+        rewrite_config_for_fork_restore(&mut cfg2);
+        assert_ne!(
+            after, cfg2.sandbox_id,
+            "two forks of one snapshot must have distinct sandbox_ids"
+        );
+    }
+
+    #[test]
+    fn rewrite_config_for_fork_restore_leaves_none_as_none() {
+        let mut cfg = vm_core::VmConfig {
+            sandbox_id: None,
+            ..vm_core::VmConfig::default()
+        };
+        rewrite_config_for_fork_restore(&mut cfg);
+        assert!(cfg.sandbox_id.is_none());
+    }
+
+    #[test]
+    fn rewrite_config_for_fork_restore_resets_network_policy_to_default() {
+        use std::net::Ipv4Addr;
+        use vm_core::{AllowedDestination, GuestNetworkPolicy};
+        let mut cfg = vm_core::VmConfig {
+            network_policy: GuestNetworkPolicy {
+                allow_destinations: vec![AllowedDestination::Ipv4Cidr {
+                    addr: Ipv4Addr::new(1, 2, 3, 4),
+                    prefix: 32,
+                    ports: vec![],
+                }],
+                blocked_ports: vec![25],
+                ..GuestNetworkPolicy::default()
+            },
+            ..vm_core::VmConfig::default()
+        };
+        rewrite_config_for_fork_restore(&mut cfg);
+        let d = GuestNetworkPolicy::default();
+        assert_eq!(cfg.network_policy.allow_destinations, d.allow_destinations);
+        assert_eq!(cfg.network_policy.blocked_ports, d.blocked_ports);
+    }
+
+    #[test]
+    fn rewrite_config_for_fork_restore_zeroes_host_ports() {
+        use vm_core::PortForward;
+        let mut cfg = vm_core::VmConfig {
+            port_forwards: vec![PortForward {
+                guest_port: 80,
+                host_address: "127.0.0.1".to_owned(),
+                host_port: 42000,
+            }],
+            ..vm_core::VmConfig::default()
+        };
+        rewrite_config_for_fork_restore(&mut cfg);
+        assert_eq!(cfg.port_forwards[0].host_port, 0);
+    }
 
     #[test]
     #[cfg(all(feature = "kvm", unix))]

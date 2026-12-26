@@ -1277,6 +1277,30 @@ async fn snapshot_vm(
     let _snap_slot = state
         .org_limits
         .enforce_snapshot_cap(&state.ownership, &org)?;
+    // Byte-level storage cap. The sum of the caller's existing
+    // snapshot sizes must be below `NANOVM_MAX_BYTES_PER_ORG`
+    // before admitting a new one. The closure is only called when
+    // a cap is configured, so unlimited orgs don't walk the store
+    // on every snapshot.
+    if let Some(store) = state.snapshot_store().cloned() {
+        let ownership = state.ownership.clone();
+        let org_for_bytes = org.clone();
+        state.org_limits.enforce_bytes_cap(|| {
+            let ids = ownership.snapshots_owned_by(&org_for_bytes);
+            let mut total: u64 = 0;
+            for sid in ids {
+                // A missing size (snapshot gone, store transient
+                // error) counts as zero: an admission check should
+                // fail-open on a soft read error, not deny a legit
+                // snapshot. Real cap breaches are caught the next
+                // time the store answers.
+                if let Ok(bytes) = store.size_bytes(sid.0) {
+                    total = total.saturating_add(bytes);
+                }
+            }
+            total
+        })?;
+    }
     // Body is optional. Empty (legacy callers) → default request.
     // Otherwise must parse as SnapshotRequest JSON, mirroring the
     // BadJson envelope shape used by the rest of the API.

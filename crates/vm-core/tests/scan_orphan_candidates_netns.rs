@@ -9,7 +9,8 @@
 use std::process::{Command, Stdio};
 
 use vm_core::host_netsetup::{
-    reap_orphans_from_lists, scan_orphan_candidates, NetworkSandbox, SystemCommandRunner,
+    reap_orphans_from_lists, reap_orphans_from_lists_excluding_live, scan_orphan_candidates,
+    NetworkSandbox, SystemCommandRunner,
 };
 use vm_core::GuestNetworkPolicy;
 
@@ -115,4 +116,66 @@ fn run_inner() {
         .output()
         .unwrap();
     assert!(!out.status.success(), "nft table still present after reap");
+
+    // 5. Live-exclusion: create TWO sandboxes — a1 is a running VM,
+    //    a2 is a crash-orphan from before — and prove the
+    //    `_excluding_live` variant touches only the orphan.
+    let live_id = "scanorph_b1";
+    let orphan_id = "scanorph_b2";
+    let live_sandbox = NetworkSandbox::create(&policy, live_id, Box::new(SystemCommandRunner))
+        .expect("live sandbox");
+    {
+        let orphan = NetworkSandbox::create(&policy, orphan_id, Box::new(SystemCommandRunner))
+            .expect("orphan sandbox");
+        std::mem::forget(orphan);
+    }
+
+    let (ifaces, tables) = scan_orphan_candidates().expect("scan2");
+    assert!(
+        ifaces.iter().any(|n| n == &format!("nvt-{live_id}")),
+        "scan must see live iface too"
+    );
+    assert!(
+        ifaces.iter().any(|n| n == &format!("nvt-{orphan_id}")),
+        "scan must see orphan iface"
+    );
+
+    let removed = reap_orphans_from_lists_excluding_live(
+        &SystemCommandRunner,
+        &ifaces,
+        &tables,
+        &[live_id.to_string()],
+    );
+    assert_eq!(
+        removed, 2,
+        "exactly the orphan's iface + table should be removed"
+    );
+
+    // Live interface + table must still be there.
+    let out = Command::new("ip")
+        .args(["link", "show", &format!("nvt-{live_id}")])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "live VM's iface was deleted by reap_excluding_live — isolation flaw"
+    );
+    let out = Command::new("nft")
+        .args(["list", "table", "inet", &format!("nanovm_{live_id}")])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "live VM's nft table was deleted by reap_excluding_live — isolation flaw"
+    );
+
+    // Orphan is gone.
+    let out = Command::new("ip")
+        .args(["link", "show", &format!("nvt-{orphan_id}")])
+        .output()
+        .unwrap();
+    assert!(!out.status.success(), "orphan iface not removed");
+
+    // Clean up live sandbox at end so the netns teardown is tidy.
+    drop(live_sandbox);
 }
