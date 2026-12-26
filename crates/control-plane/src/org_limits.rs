@@ -111,9 +111,19 @@ pub struct OrgLimits {
     /// Per-org monthly fork counter. Keyed by org id; value is
     /// `(year_month_key, count_so_far)`. Reset on month change.
     monthly_fork_usage: Arc<Mutex<HashMap<String, MonthlyFork>>>,
+    /// Optional on-disk path to persist `monthly_fork_usage`
+    /// across control-plane restarts. `None` = in-memory only
+    /// (counter resets on restart; documented launch gap). When
+    /// set via `NANOVM_MONTHLY_USAGE_PATH`, every successful
+    /// increment is written through as an atomic JSON dump
+    /// (tempfile + rename). Cross-replica coordination is still a
+    /// gap: two replicas pointing at the same file will stomp
+    /// each other; use a shared SQLite / Postgres backing once
+    /// multiple replicas run.
+    monthly_fork_usage_path: Option<std::path::PathBuf>,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
 struct MonthlyFork {
     /// `year * 100 + month` (e.g. 2027_01). Reset trigger: the key
     /// changes.
@@ -249,6 +259,15 @@ impl OrgLimits {
     ///   silently falling back to "unlimited" would turn a tightened
     ///   deployment into an unlimited one without any visible signal.
     pub fn from_env() -> Self {
+        let monthly_fork_usage_path = std::env::var("NANOVM_MONTHLY_USAGE_PATH")
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .map(std::path::PathBuf::from);
+        let monthly_fork_usage = match &monthly_fork_usage_path {
+            Some(path) => load_monthly_fork_usage(path),
+            None => HashMap::new(),
+        };
         Self {
             max_vms_per_org: parse_env_cap("NANOVM_MAX_VMS_PER_ORG"),
             max_snapshots_per_org: parse_env_cap("NANOVM_MAX_SNAPSHOTS_PER_ORG"),
@@ -256,7 +275,8 @@ impl OrgLimits {
             max_bytes_per_org: parse_env_cap_u64("NANOVM_MAX_BYTES_PER_ORG"),
             vm_in_flight: Arc::default(),
             snapshot_in_flight: Arc::default(),
-            monthly_fork_usage: Arc::default(),
+            monthly_fork_usage: Arc::new(Mutex::new(monthly_fork_usage)),
+            monthly_fork_usage_path,
         }
     }
 
@@ -356,6 +376,27 @@ impl OrgLimits {
             });
         }
         entry.count += 1;
+        // Snapshot under the lock so persistence sees a consistent
+        // view, then drop the lock before touching the disk — we
+        // never block another admission on an I/O stall.
+        let snapshot = if self.monthly_fork_usage_path.is_some() {
+            Some(map.clone())
+        } else {
+            None
+        };
+        drop(map);
+        if let (Some(path), Some(snap)) = (self.monthly_fork_usage_path.as_ref(), snapshot) {
+            if let Err(error) = persist_monthly_fork_usage(path, &snap) {
+                // Persistence is best-effort by design: a disk
+                // hiccup must not refuse a legitimate fork. On
+                // restart we'd just undercount by the lost delta.
+                tracing::warn!(
+                    path = %path.display(),
+                    error = %error,
+                    "monthly_fork_usage: write-through failed; counter remains in memory"
+                );
+            }
+        }
         Ok(BudgetToken {
             usage: Arc::clone(&self.monthly_fork_usage),
             org_key: Some(key),
@@ -397,6 +438,64 @@ impl OrgLimits {
             "delete an existing snapshot and retry",
         )
     }
+}
+
+fn load_monthly_fork_usage(path: &std::path::Path) -> HashMap<String, MonthlyFork> {
+    match std::fs::read(path) {
+        Ok(bytes) => match serde_json::from_slice::<HashMap<String, MonthlyFork>>(&bytes) {
+            Ok(map) => {
+                tracing::info!(
+                    path = %path.display(),
+                    orgs = map.len(),
+                    "monthly_fork_usage: loaded from disk"
+                );
+                map
+            }
+            Err(error) => {
+                // Corrupt file. Start fresh rather than refuse to
+                // boot — the file is a convenience, not a source
+                // of truth. A rename-aside keeps the old bytes
+                // around for forensics.
+                let aside = path.with_extension("corrupt");
+                let _ = std::fs::rename(path, &aside);
+                tracing::warn!(
+                    path = %path.display(),
+                    aside = %aside.display(),
+                    error = %error,
+                    "monthly_fork_usage: file was unparseable; renamed aside and starting empty"
+                );
+                HashMap::new()
+            }
+        },
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => HashMap::new(),
+        Err(error) => {
+            tracing::warn!(
+                path = %path.display(),
+                error = %error,
+                "monthly_fork_usage: read failed; starting empty"
+            );
+            HashMap::new()
+        }
+    }
+}
+
+fn persist_monthly_fork_usage(
+    path: &std::path::Path,
+    snapshot: &HashMap<String, MonthlyFork>,
+) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    let bytes = serde_json::to_vec(snapshot)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    // Atomic replace: write to a sibling tempfile then rename.
+    // A crash between write and rename leaves the old file
+    // intact.
+    let tmp = path.with_extension("tmp");
+    std::fs::write(&tmp, &bytes)?;
+    std::fs::rename(&tmp, path)
 }
 
 fn seconds_until_next_utc_month(now_secs: u64) -> u64 {
@@ -710,6 +809,62 @@ mod tests {
             }
             other => panic!("expected TooManyRequests, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn monthly_fork_usage_persists_across_restart() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let n = SEQ.fetch_add(1, Ordering::SeqCst);
+        let path = std::env::temp_dir().join(format!(
+            "rust-nano-vm-monthly-fork-{}-{n}.json",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+
+        // First "process lifetime": record two forks against cap=3.
+        let limits = OrgLimits {
+            max_forks_per_org_per_month: Some(3),
+            monthly_fork_usage_path: Some(path.clone()),
+            ..OrgLimits::default()
+        };
+        let org = OrgId::new("persist-acme");
+        limits
+            .enforce_monthly_fork_budget(&org)
+            .expect("1st")
+            .consume();
+        limits
+            .enforce_monthly_fork_budget(&org)
+            .expect("2nd")
+            .consume();
+
+        // Second "process lifetime": construct a fresh OrgLimits
+        // and have it load the on-disk counter. The third fork
+        // succeeds, the fourth is blocked — proves the counter
+        // survived restart.
+        let loaded = HashMap::from([(
+            "preserved".to_string(),
+            MonthlyFork {
+                year_month: 0,
+                count: 0,
+            },
+        )]);
+        let _ = loaded; // silence unused-var when the assertion below fires
+        let rebooted = OrgLimits {
+            max_forks_per_org_per_month: Some(3),
+            monthly_fork_usage: Arc::new(Mutex::new(load_monthly_fork_usage(&path))),
+            monthly_fork_usage_path: Some(path.clone()),
+            ..OrgLimits::default()
+        };
+        rebooted
+            .enforce_monthly_fork_budget(&org)
+            .expect("3rd after restart")
+            .consume();
+        rebooted
+            .enforce_monthly_fork_budget(&org)
+            .expect_err("4th blocked after restart");
+
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]
