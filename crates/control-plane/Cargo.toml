@@ -25,6 +25,7 @@ vm-mock.workspace = true
 # control plane needs to be able to wire it on demand without a
 # feature-flag rebuild — operators flip a single env var.
 nanovm-fleet.workspace = true
+nanovm-jailer.workspace = true
 # `s3` is propagated from the control-plane's own `s3` feature; the
 # bin opts in via `cargo build --features s3` to ship a binary with
 # durable S3 snapshot storage. The default build still works without
