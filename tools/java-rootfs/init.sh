@@ -83,6 +83,17 @@ ip link set eth0 up
 ip addr add 169.254.0.2/24 dev eth0 2>/dev/null || true
 echo "[init] loopback and eth0 up (169.254.0.2/24)"
 
+# ---- nanovm-agent (post-fork reseed + fork_id) ----------------------
+# The engine requires a vsock-connected guest-agent when the fork
+# entropy seal is on (VmConfig::require_fork_entropy_seal, default
+# true). The agent connects out to the host on AF_VSOCK; the host
+# port is 1024 by default. Running it in the background so it is up
+# by the time the first fork lands.
+mkdir -p /run/nanovm
+NANOVM_AGENT_VSOCK=1 /sbin/nanovm-agent >/dev/kmsg 2>&1 &
+AGENT_PID=$!
+echo "[init] nanovm-agent pid=${AGENT_PID}, vsock port 1024"
+
 # Readiness is a separate, tiny HTTP server so the host can distinguish
 # "Spring accepted a TCP connection" from "the full JIT warmup completed".
 # warmup.sh creates the served file immediately before the ready marker.

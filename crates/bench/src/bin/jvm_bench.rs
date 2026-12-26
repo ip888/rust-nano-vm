@@ -222,14 +222,15 @@ mod inner {
             kernel: Some(args.kernel.clone()),
             initrd: Some(args.initramfs.clone()),
             cmdline: "console=ttyS0,115200 panic=-1 rdinit=/sbin/init".into(),
-            // Lab harness: this bench measures raw restore + HTTP
-            // latency on rootfs images that do not carry
-            // `nanovm-agent`, so the post-fork entropy seal cannot
-            // be delivered. Explicitly opt out so the engine does
-            // not refuse the restore. Do NOT copy this pattern into
-            // production code paths: forks without the seal keep
-            // the parent snapshot's `/dev/urandom` state.
-            require_fork_entropy_seal: false,
+            // The Java rootfs now carries `nanovm-agent`, so the
+            // engine's post-fork entropy seal (default on) can be
+            // delivered on every fork. Setting `vsock_cid` here is
+            // what makes the engine actually run `ReseedEntropy` +
+            // `NotifyFork` on the restored guest; leaving it None
+            // would now be refused by the engine (PR #429). CID 3
+            // is the first guest CID; the agent connects out to
+            // host CID 2 on port 1024.
+            vsock_cid: Some(3),
             ..VmConfig::default()
         };
         let golden = hv.create_vm(&cfg).context("create golden VM")?;

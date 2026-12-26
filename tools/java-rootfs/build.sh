@@ -72,6 +72,31 @@ mkdir -p "${CACHE_DIR}"
 # ---- 1. fetch Oracle JDK --------------------------------------------
 "${SCRIPT_DIR}/fetch.sh" "${CACHE_DIR}"
 
+# ---- 1b. build nanovm-agent (static musl) ---------------------------
+# The agent drives the host-side post-fork reseed over AF_VSOCK. The
+# engine's `require_fork_entropy_seal` default refuses a restore
+# without an agent on the other end, so the Java rootfs must carry
+# one. We build on the host rather than inside the Docker context so
+# the Dockerfile stays small and so the workspace doesn't need to be
+# copied into the image.
+AGENT_TARGET="x86_64-unknown-linux-musl"
+WORKSPACE_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
+AGENT_SRC_BIN="${WORKSPACE_ROOT}/target/${AGENT_TARGET}/release/nanovm-agent"
+if [[ "${SKIP_AGENT_BUILD:-0}" != "1" ]]; then
+    echo "➜ building nanovm-agent (${AGENT_TARGET}, release)"
+    ( cd "${WORKSPACE_ROOT}" \
+      && rustup target add "${AGENT_TARGET}" >/dev/null 2>&1 || true
+      cargo build --manifest-path "${WORKSPACE_ROOT}/Cargo.toml" \
+            --release -p guest-agent --target "${AGENT_TARGET}" )
+fi
+if [[ ! -x "${AGENT_SRC_BIN}" ]]; then
+    echo "✗ nanovm-agent binary not found at ${AGENT_SRC_BIN}" >&2
+    echo "  set SKIP_AGENT_BUILD=0 (default) to build it, or pre-place it there." >&2
+    exit 2
+fi
+install -m 0755 "${AGENT_SRC_BIN}" "${CACHE_DIR}/nanovm-agent"
+echo "✓ ${CACHE_DIR}/nanovm-agent ($(du -h "${CACHE_DIR}/nanovm-agent" | awk '{print $1}'))"
+
 # ---- 2. multi-stage build -------------------------------------------
 BUILD_ARGS=()
 if [[ -n "${PETCLINIC_REF:-}" ]]; then
