@@ -18,7 +18,12 @@ multi-tenant quotas) is optional for this path.
   (only to build the guest kernel and rootfs once).
 - JDK 17+ on the host to build your application, plus whatever JDK your
   application is packaged with for the guest.
-- About 4 GiB of free disk for kernel + rootfs build caches.
+- About 4 GiB of free disk for kernel + rootfs build caches, and another
+  2–4 GiB free under `$HOME/.local/state/nanovm/` for snapshot files.
+  Snapshots default to that path (XDG state dir); override with
+  `NANOVM_SNAPSHOT_DIR=/path/to/dir`. The old `/tmp/nanovm-snapshots`
+  default was dropped — a tmpfs-backed `/tmp` fills up writing a 2 GiB VM
+  memory snapshot.
 
 A fresh checkout on a 2015-era laptop runs the reference flow end-to-end in
 under 15 minutes; subsequent runs reuse cached artefacts.

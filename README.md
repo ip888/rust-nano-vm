@@ -2,16 +2,22 @@
 
 > Sub-second cold-start and fork for enterprise Java workloads.
 > KVM-based microVM snapshot/restore + MAP_PRIVATE fork-many.
-> **Spring Petclinic warm restore: 3 ms (p50) raw `restore()` wall-clock
-> — 20 000× faster than a fresh 67 s boot of the same workload. End-to-end
-> "fork → first authenticated response" on a safety-first configuration
-> (entropy reseed + Java fork hook + port proxy) is tens to hundreds of
-> milliseconds, not 3 ms. 172 KiB host RSS per idle fork (0.17 MiB),
-> growing to ~10 MiB for an active request path, via copy-on-write.
-> Independent of your database, your JDK vendor, and your cloud.**
+> **Spring Petclinic warm restore on commodity hardware: `hv.restore()` in
+> ~3–4 ms (p50), time-to-`/vets.html` HTTP-200 in ~200 ms (p50). A fresh
+> boot of the same workload is 67 s on the same host; the warm restore is
+> the end-to-end path. ~0.7 MiB PSS per idle fork (`nanovm-fork-bench`,
+> 128 MiB agent VM, 20 forks alive). Any JDK, any Linux + KVM host,
+> independent of your database and your cloud.**
 > ([measured benchmarks](BENCHMARKS.md) ·
 > [Java quickstart](docs/java-cold-start-quickstart.md) ·
 > [vs CRaC / SnapStart / Leyden / GraalVM](docs/java-vs-crac-snapstart-leyden.md))
+>
+> _Numbers above are from a 2026-12-26 laptop run on `izula` (Intel Core
+> i5-5250U @ 1.60 GHz, 4 CPUs, 7.7 GiB RAM, Linux 7.2.11-arch1-1). Small
+> sample sizes (3 forks for the HTTP path, 10 for restore-only, 20 alive
+> for memory); treat them as a reproducible floor on commodity hardware,
+> not a p99 guarantee. Reproduce on your own hardware before quoting
+> anything publicly — see [BENCHMARKS.md §Caveats](BENCHMARKS.md)._
 
 [![License: Apache-2.0 OR MIT](https://img.shields.io/badge/license-Apache--2.0_OR_MIT-blue.svg)](#license)
 [![Rust](https://img.shields.io/badge/rust-1.94+-orange.svg)](rust-toolchain.toml)
