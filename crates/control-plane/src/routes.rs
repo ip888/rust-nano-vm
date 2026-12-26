@@ -272,7 +272,23 @@ impl AppState {
     /// failure and does not panic — the reaper retries on its next
     /// tick. `UnknownVm` is treated as success (the backend already
     /// forgot the VM; we just drop our bookkeeping).
+    ///
+    /// Serialises with every other mutating handler through the
+    /// per-VM `lifecycle_operation` mutex that `DELETE /v1/vms/:id`,
+    /// `snapshot_vm`, `stop_vm` and restart-recovery hold. If the
+    /// lock is contended (a handler is mid-snapshot / mid-restore),
+    /// the reaper defers to its next tick rather than block the
+    /// runtime — that keeps a long-running operation from being
+    /// torn down mid-flight.
     pub fn reap_vm(&self, vm: VmId) {
+        let lifecycle = self.lifecycle_operation(vm);
+        let Ok(_guard) = lifecycle.try_lock_owned() else {
+            tracing::debug!(
+                vm = vm.0,
+                "vm_runtime_cap: lifecycle operation in flight, deferring reap"
+            );
+            return;
+        };
         match self.hypervisor.destroy(vm) {
             Ok(()) => self.forget_endpoint_state(vm),
             Err(vm_core::VmError::UnknownVm(_)) => self.forget_endpoint_state(vm),
@@ -312,6 +328,14 @@ impl AppState {
         }
     }
 
+    /// Drop every piece of control-plane bookkeeping for `id`. The
+    /// hypervisor-side destroy must have run first (or be about to
+    /// — the caller holds `lifecycle_operation(id)`).
+    ///
+    /// **Destroy-only.** Do not use this for transient deactivation
+    /// (stop-without-destroy, failover) — it clears the age tracker
+    /// entry, which would silently reset the per-VM runtime cap on
+    /// re-landing.
     pub(crate) fn forget_endpoint_state(&self, id: VmId) {
         self.vm_endpoints
             .lock()
