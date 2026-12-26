@@ -33,6 +33,9 @@
 #   SKIP_EXT4=1         Skip the ext4 pack (needs root for the loopback
 #                       mount); useful in CI or non-root environments.
 #                       initramfs.cpio.gz always builds — no root needed.
+#   SKIP_AGENT_BUILD=1  Skip the `cargo build -p guest-agent` step (step 1b).
+#                       Only honour this when `cache/nanovm-agent` is
+#                       pre-placed — the script fails loudly otherwise.
 #   TARGET_PLATFORM     Docker platform for the build (default
 #                       linux/amd64). Oracle JDK ships x86-64 binaries;
 #                       on Apple Silicon (M-series) hosts the buildx
@@ -84,10 +87,16 @@ WORKSPACE_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 AGENT_SRC_BIN="${WORKSPACE_ROOT}/target/${AGENT_TARGET}/release/nanovm-agent"
 if [[ "${SKIP_AGENT_BUILD:-0}" != "1" ]]; then
     echo "➜ building nanovm-agent (${AGENT_TARGET}, release)"
-    ( cd "${WORKSPACE_ROOT}" \
-      && rustup target add "${AGENT_TARGET}" >/dev/null 2>&1 || true
-      cargo build --manifest-path "${WORKSPACE_ROOT}/Cargo.toml" \
-            --release -p guest-agent --target "${AGENT_TARGET}" )
+    (
+        cd "${WORKSPACE_ROOT}"
+        # `rustup target add` writes under $CARGO_HOME / $RUSTUP_HOME
+        # and does not need sudo. A failure here is non-fatal because
+        # the target may already be installed; cargo will surface a
+        # real "target not found" below anyway.
+        rustup target add "${AGENT_TARGET}" >/dev/null 2>&1 || true
+        cargo build --manifest-path "${WORKSPACE_ROOT}/Cargo.toml" \
+              --release -p guest-agent --target "${AGENT_TARGET}"
+    )
 fi
 if [[ ! -x "${AGENT_SRC_BIN}" ]]; then
     echo "✗ nanovm-agent binary not found at ${AGENT_SRC_BIN}" >&2

@@ -90,9 +90,23 @@ echo "[init] loopback and eth0 up (169.254.0.2/24)"
 # port is 1024 by default. Running it in the background so it is up
 # by the time the first fork lands.
 mkdir -p /run/nanovm
-NANOVM_AGENT_VSOCK=1 /sbin/nanovm-agent >/dev/kmsg 2>&1 &
+# Redirect to a file instead of /dev/kmsg so the agent's output is
+# clearly separable from the kernel + init log stream, and so kmsg
+# rate-limiting cannot silently drop agent lines. `cat` the tail
+# below if the agent doesn't survive the sanity check.
+NANOVM_AGENT_VSOCK=1 /sbin/nanovm-agent >/run/nanovm/agent.log 2>&1 &
 AGENT_PID=$!
 echo "[init] nanovm-agent pid=${AGENT_PID}, vsock port 1024"
+# Short gate so a mis-exec surfaces here rather than as an opaque
+# "post-fork entropy seal failed" when the first fork lands. Matches
+# the JVM-alive check below.
+$BB sleep 1
+if ! $BB kill -0 "$AGENT_PID" 2>/dev/null; then
+    echo "[init] FATAL: nanovm-agent died within 1s. Agent log tail:"
+    $BB cat /run/nanovm/agent.log 2>&1 || echo "[init]   (no log)"
+    exit 1
+fi
+echo "[init] nanovm-agent alive after 1s"
 
 # Readiness is a separate, tiny HTTP server so the host can distinguish
 # "Spring accepted a TCP connection" from "the full JIT warmup completed".
