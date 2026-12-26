@@ -123,6 +123,12 @@ fi
 # (1:5) are required the moment the agent spawns a child: Rust's
 # `Command` opens /dev/null for any null stdio (e.g. `Stdio::null()`),
 # and a missing node makes the spawn fail with ENOENT.
+#
+# /dev/random (1:8) and /dev/urandom (1:9) are needed by the post-
+# fork reseed path: the agent opens them to mix in the host-supplied
+# seed and to call RNDRESEEDCRNG. Without them, ReseedEntropy fails
+# with ENOENT and the G4 seal aborts the restore — the correct
+# failure mode but it keeps the warm-fork path from passing.
 CPIO_LIST="${CACHE}/${VARIANT}.list"
 cat > "${CPIO_LIST}" <<EOF
 dir /dev 0755 0 0
@@ -130,6 +136,8 @@ nod /dev/console 0600 0 0 c 5 1
 nod /dev/kmsg 0644 0 0 c 1 11
 nod /dev/null 0666 0 0 c 1 3
 nod /dev/zero 0666 0 0 c 1 5
+nod /dev/random 0666 0 0 c 1 8
+nod /dev/urandom 0666 0 0 c 1 9
 file /init ${INIT_BIN} 0755 0 0
 EOF
 

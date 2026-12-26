@@ -109,6 +109,14 @@ fn main() {
         kmsg_log(&format!("nanovm-agent: PANIC: {info}\n"));
     }));
 
+    // Defence in depth: the post-fork reseed path opens /dev/urandom
+    // and /dev/random. A minimal initramfs may ship without those
+    // nodes — build-initramfs.sh now creates them, but other rootfs
+    // builders (tenant images, demo scripts) can miss them. Create
+    // them best-effort at startup; a real open-failure on reseed
+    // still aborts the restore (fail-closed) as before.
+    ensure_random_dev_nodes();
+
     // Tick mode: a busy-spin loop that periodically logs a monotonically
     // increasing counter. Used by the snapshot/restore test as a guest that
     // (a) stays runnable (never HLT-idles, so the VM doesn't stop) and
@@ -736,6 +744,41 @@ fn fork_id_path() -> String {
 
 fn handle_reseed_entropy(seed: Vec<u8>) -> Result<ResponseBody, RpcError> {
     reseed_entropy_at(&urandom_path(), seed)
+}
+
+/// Best-effort creation of `/dev/random` and `/dev/urandom` as
+/// character device nodes (major 1, minors 8 and 9). Called from
+/// `main` before any reseed can fire. Does nothing when the nodes
+/// already exist, when the agent lacks `CAP_MKNOD`, or when `mknod`
+/// otherwise fails: the post-fork reseed path will then surface the
+/// real reason on its own as an `Err` and the G4 seal aborts the
+/// restore, which is the correct fail-closed behaviour.
+fn ensure_random_dev_nodes() {
+    // (path, major, minor)
+    for (path, major, minor) in [
+        ("/dev/random\0", 1u32, 8u32),
+        ("/dev/urandom\0", 1u32, 9u32),
+    ] {
+        if std::path::Path::new(path.trim_end_matches('\0')).exists() {
+            continue;
+        }
+        let mode = libc::S_IFCHR | 0o666;
+        let dev = libc::makedev(major, minor);
+        // SAFETY: path is a NUL-terminated C string literal; `mode`
+        // and `dev` are POD. `mknod` returns 0 on success and sets
+        // errno otherwise; we discard the return because this is
+        // best-effort and the reseed path will fail loudly if the
+        // node truly cannot be opened.
+        #[allow(unsafe_code)]
+        let ret = unsafe { libc::mknod(path.as_ptr() as *const _, mode, dev) };
+        if ret != 0 {
+            let err = std::io::Error::last_os_error();
+            kmsg_log(&format!(
+                "nanovm-agent: ensure {} skipped: {err}\n",
+                path.trim_end_matches('\0')
+            ));
+        }
+    }
 }
 
 /// Linux RNDRESEEDCRNG ioctl: `_IO('R', 7)`. Forces the kernel
