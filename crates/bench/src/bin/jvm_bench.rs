@@ -177,6 +177,15 @@ mod inner {
         /// verifier later greps. Left unset, the bench dumps nothing.
         #[arg(long)]
         pub serial_dump_dir: Option<PathBuf>,
+
+        /// Keep each fork alive for this many seconds after it has
+        /// reached `READY_MARKER`, instead of tearing it down right
+        /// after the latency measurement. Lets the G4 verifier reach
+        /// the fork's probe HTTP endpoint from the host before the
+        /// guest is destroyed. 0 (default) keeps the previous
+        /// tear-down-immediately behaviour.
+        #[arg(long, default_value_t = 0)]
+        pub hold_fork_secs: u64,
     }
 
     pub(crate) fn run() -> Result<()> {
@@ -307,6 +316,7 @@ mod inner {
                 args.warmup_secs,
                 /* wait_ready_in_fork */ true,
                 serial_dump_dir,
+                args.hold_fork_secs,
             )?)
         } else {
             None
@@ -323,6 +333,7 @@ mod inner {
                 args.warmup_secs,
                 /* wait_ready_in_fork */ false,
                 serial_dump_dir,
+                args.hold_fork_secs,
             )?)
         } else {
             None
@@ -386,6 +397,7 @@ mod inner {
         wait_ready_secs: u64,
         wait_ready_in_fork: bool,
         serial_dump_dir: Option<&Path>,
+        hold_fork_secs: u64,
     ) -> Result<PhasePair> {
         println!("\n=== {label} phase: {forks} measured forks (+{warmup} warmup) ===",);
 
@@ -417,6 +429,13 @@ mod inner {
                 if let Err(e) = dump_serial(hv, fork.id, dir, label, i) {
                     eprintln!("  {label} fork #{i} serial dump failed: {e:#}");
                 }
+            }
+            if hold_fork_secs > 0 {
+                // Hold this fork alive long enough for the G4 verifier
+                // (an external process on the host) to hit its probe
+                // HTTP endpoint and record `/dev/urandom` + fork_id
+                // before we destroy the VM.
+                std::thread::sleep(Duration::from_secs(hold_fork_secs));
             }
             finalize(hv, fork.id);
 

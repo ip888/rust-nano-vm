@@ -131,6 +131,64 @@ jobs:
           diff -ru deploy/operator/crds /tmp/nanovm-crds
       # The `kvm` feature is NOT exercised in CI — GitHub runners don't
       # expose /dev/kvm. M1+ will wire up a self-hosted KVM runner.
+      # See the `kvm-probe` job below for the empirical check.
+
+  kvm-probe:
+    # Runs on every PR to answer the empirical question "does the
+    # GitHub-hosted runner expose /dev/kvm?". If it does, run the
+    # G4 fork-entropy seal tests end-to-end on CI. If it does not,
+    # record the fact in the step log so the next session doesn't
+    # have to guess. This job is `continue-on-error: true` so a
+    # missing /dev/kvm never blocks a merge; only a *present*
+    # /dev/kvm that then fails the tests does.
+    name: /dev/kvm probe (informational)
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: Probe /dev/kvm
+        id: probe
+        run: |
+          set +e
+          echo "runner: $RUNNER_OS / $(lsb_release -ds 2>/dev/null || uname -a)"
+          ls -l /dev/kvm 2>&1 | tee /tmp/kvm-ls.log
+          rc=$?
+          if [ "$rc" -ne 0 ]; then
+            echo "KVM_AVAILABLE=false" >>"$GITHUB_OUTPUT"
+            echo "no /dev/kvm on this runner — G4 CI probe will stop here."
+            exit 0
+          fi
+          # Try to actually open the device read/write; the ls above
+          # can lie if the runner masks the node with 000 permissions.
+          python3 -c 'open("/dev/kvm","rb+").close()' 2>&1 | tee -a /tmp/kvm-ls.log
+          orc=$?
+          if [ "$orc" -ne 0 ]; then
+            echo "KVM_AVAILABLE=false" >>"$GITHUB_OUTPUT"
+            echo "/dev/kvm exists but cannot be opened by this user."
+            exit 0
+          fi
+          echo "KVM_AVAILABLE=true" >>"$GITHUB_OUTPUT"
+      - name: Upload probe log
+        if: always()
+        uses: actions/upload-artifact@50769540e7f4bd5e21e526ee35c689e35e0d6874 # v4
+        with:
+          name: kvm-probe-log
+          path: /tmp/kvm-ls.log
+          if-no-files-found: ignore
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        if: steps.probe.outputs.KVM_AVAILABLE == 'true'
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-kvm-probe-${{ hashFiles('**/Cargo.lock', 'rust-toolchain.toml') }}
+      - name: Run G4 seal tests (only if /dev/kvm opens)
+        if: steps.probe.outputs.KVM_AVAILABLE == 'true'
+        run: |
+          cargo test --release -p vm-kvm --features kvm \
+            --test g4_fork_entropy_seal_boot \
+            -- --nocapture
 
   soak-failure:
     name: soak and failure gate
