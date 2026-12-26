@@ -739,7 +739,7 @@ fn reseed_crng_now(fd: std::os::unix::io::RawFd) -> std::io::Result<bool> {
     // null pointer (via no vararg) is the kernel's expected calling
     // convention. The call does not read or write user memory.
     #[allow(unsafe_code)]
-    let ret = unsafe { libc::ioctl(fd, RNDRESEEDCRNG) };
+    let ret = unsafe { libc::ioctl(fd, RNDRESEEDCRNG as _) };
     if ret == 0 {
         return Ok(true);
     }
