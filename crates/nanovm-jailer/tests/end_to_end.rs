@@ -65,6 +65,30 @@ fn host_supports_test() -> Option<PathBuf> {
     } else {
         PathBuf::from(CGROUP_ROOT).join(path.trim_start_matches('/'))
     };
+    // If a previous test invocation migrated us into `_jailer-init`,
+    // walk back up one level so every test targets the same
+    // top-level delegated parent (and cgroup.procs stays coherent
+    // across repeated host_supports_test calls).
+    let parent = if parent.file_name().and_then(|n| n.to_str())
+        == Some(nanovm_jailer::INIT_LEAF)
+    {
+        parent.parent().map(Path::to_path_buf).unwrap_or(parent)
+    } else {
+        parent
+    };
+    // Try to set up delegation ourselves (the same path the jailer
+    // takes). If this succeeds, the parent cgroup now has memory+cpu
+    // in its subtree_control and we can run the real test. If it
+    // fails — e.g. a sibling process still occupies the cgroup, or
+    // the host doesn't expose cpu/memory controllers — skip with
+    // the kernel-level reason.
+    if let Err(e) = nanovm_jailer::prepare_delegated_cgroup(&parent, &["memory", "cpu"]) {
+        eprintln!(
+            "SKIP: cannot enable memory+cpu in {} subtree_control: {e}",
+            parent.display()
+        );
+        return None;
+    }
     let subtree = parent.join("cgroup.subtree_control");
     let enabled = match fs::read_to_string(&subtree) {
         Ok(s) => s,
@@ -295,4 +319,91 @@ fn jailer_memory_cap_contains_worker_oom_and_leaves_cgroup_cleanable() {
     assert!(oom_kill > 0, "worker exit was not a cgroup OOM: {events}");
 
     fs::remove_dir(&cgroup_dir).expect("empty cgroup is removable after OOM");
+}
+
+/// Spawn N jailers concurrently against the same delegated parent
+/// and verify every one of them ends up with the requested caps
+/// readable from the kernel. This exercises the parallel-safety
+/// contract of `prepare_delegated_cgroup`: when the delegation setup
+/// path runs multiple times at once, no process must race itself
+/// into failure, and every per-VM cgroup must land with the right
+/// `memory.max` / `cpu.max`.
+#[test]
+fn jailer_runs_in_parallel_under_one_delegated_parent() {
+    let Some(parent) = host_supports_test() else {
+        return;
+    };
+
+    const N: usize = 3;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let base = (std::process::id() as u64) * 1_000_000;
+
+    let mut handles: Vec<std::thread::JoinHandle<_>> = Vec::with_capacity(N);
+    for i in 0..N {
+        let parent = parent.clone();
+        let dir = dir.path().to_path_buf();
+        handles.push(std::thread::spawn(move || {
+            // Each thread needs its own stub script path: `make_worker_stub`
+            // always writes `worker.sh`, so concurrent callers to the same
+            // `dir` would clobber each other and every jailer would end up
+            // exec'ing a stub with the last writer's signal path.
+            let stub_dir = dir.join(format!("worker-{i}"));
+            fs::create_dir(&stub_dir).expect("per-thread stub dir");
+            let signal = stub_dir.join("worker-signal");
+            let worker = make_worker_stub(&stub_dir, &signal);
+            let vm_id = base + 500 + i as u64;
+            let cgroup_dir = parent.join(format!("nanovm-vm-{vm_id}"));
+            let _ = fs::remove_dir(&cgroup_dir);
+            let socket = dir.join(format!("vm-{i}.sock"));
+            let memory_mib = 32u64 + i as u64;
+            let cpu_quota_pct = 20u32 + (i as u32) * 10;
+            let child = Command::new(jailer_binary())
+                .arg("--vm-id")
+                .arg(vm_id.to_string())
+                .arg("--memory-limit-mib")
+                .arg(memory_mib.to_string())
+                .arg("--cpu-quota-pct")
+                .arg(cpu_quota_pct.to_string())
+                .arg("--vmm-child-binary")
+                .arg(&worker)
+                .arg("--socket")
+                .arg(&socket)
+                .stdout(Stdio::null())
+                .stderr(Stdio::inherit())
+                .spawn()
+                .expect("spawn jailer");
+            let ready = signal.with_extension("ready");
+            let ok = wait_for(&ready, Duration::from_secs(10));
+            (vm_id, cgroup_dir, memory_mib, cpu_quota_pct, child, ok)
+        }));
+    }
+
+    let mut results = Vec::with_capacity(N);
+    for h in handles {
+        results.push(h.join().expect("jailer thread panicked"));
+    }
+
+    for (vm_id, cgroup_dir, memory_mib, cpu_quota_pct, mut child, ok) in results {
+        assert!(ok, "vm {vm_id}: worker stub never signalled ready");
+        let mem = fs::read_to_string(cgroup_dir.join("memory.max")).expect("read memory.max");
+        let cpu = fs::read_to_string(cgroup_dir.join("cpu.max")).expect("read cpu.max");
+        assert_eq!(
+            mem.trim(),
+            (memory_mib * 1024 * 1024).to_string(),
+            "vm {vm_id}: memory.max mismatch"
+        );
+        let want_quota_us = (u64::from(cpu_quota_pct) * 100_000) / 100;
+        assert_eq!(
+            cpu.trim(),
+            format!("{want_quota_us} 100000"),
+            "vm {vm_id}: cpu.max mismatch"
+        );
+        let _ = child.kill();
+        let _ = child.wait();
+        let mut tries = 0;
+        while tries < 40 && fs::remove_dir(&cgroup_dir).is_err() {
+            std::thread::sleep(Duration::from_millis(50));
+            tries += 1;
+        }
+    }
 }
