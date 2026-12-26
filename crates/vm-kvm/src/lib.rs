@@ -2413,6 +2413,11 @@ impl Hypervisor for KvmHypervisor {
         config.cmdline = meta.kernel_cmdline.clone();
         rewrite_config_for_fork_restore(&mut config);
         let vsock_state = Self::read_vsock_snapshot(&dir)?;
+        // `runtime` is mutated below only under `virtio-net-smoltcp`
+        // (post-reseed `runtime.port_proxies = …`); without the feature
+        // the `mut` would read as unused, which CI's `-D warnings`
+        // treats as a hard error.
+        #[allow(unused_mut)]
         let (mut runtime, vcpu) =
             self.restore_runtime(&manifest, &dir, &config, network, vsock_state)?;
         // If the snapshot carried a pending vsock transport-reset
