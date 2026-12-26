@@ -65,17 +65,11 @@ fn host_supports_test() -> Option<PathBuf> {
     } else {
         PathBuf::from(CGROUP_ROOT).join(path.trim_start_matches('/'))
     };
-    // If a previous test invocation migrated us into `_jailer-init`,
-    // walk back up one level so every test targets the same
-    // top-level delegated parent (and cgroup.procs stays coherent
-    // across repeated host_supports_test calls).
-    let parent = if parent.file_name().and_then(|n| n.to_str())
-        == Some(nanovm_jailer::INIT_LEAF)
-    {
-        parent.parent().map(Path::to_path_buf).unwrap_or(parent)
-    } else {
-        parent
-    };
+    // If a previous test invocation migrated us into the init leaf
+    // (or, defensively, into a nested leaf), walk back up so every
+    // test targets the same top-level delegated parent and
+    // cgroup.procs stays coherent across repeated calls.
+    let parent = nanovm_jailer::strip_init_leaf_segments(&parent);
     // Try to set up delegation ourselves (the same path the jailer
     // takes). If this succeeds, the parent cgroup now has memory+cpu
     // in its subtree_control and we can run the real test. If it

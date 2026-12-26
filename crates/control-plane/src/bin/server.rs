@@ -661,6 +661,14 @@ fn fleet_config_from_env() -> Result<nanovm_fleet::FleetConfig, String> {
 /// by us and the kernel refuses to enable `+cpu` / `+memory`. The
 /// EBUSY retry loop then times out and every capped VM spawn fails.
 ///
+/// This must run before the tokio runtime starts spawning worker
+/// threads and before any long-lived fd under the original cgroup
+/// directory is opened: writing our TGID to `cgroup.procs` migrates
+/// every thread of the process, and any downstream code that treats
+/// `/proc/self/cgroup` as stable would read a different path after
+/// this call. The `build_hypervisor` call site is that point —
+/// after env parsing, before the server starts accepting traffic.
+///
 /// Running this once at startup eliminates that race entirely:
 /// we self-migrate into `_jailer-init`, enable the controllers,
 /// and every subsequent jailer spawn hits the helper's fast path.
@@ -680,7 +688,7 @@ fn fleet_config_from_env() -> Result<nanovm_fleet::FleetConfig, String> {
 fn prepare_cgroup_for_fleet(
     cfg: &nanovm_fleet::FleetConfig,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    use std::path::{Path, PathBuf};
+    use std::path::PathBuf;
     let mut needed: Vec<&'static str> = Vec::new();
     if cfg.default_memory_limit_mib.is_some() {
         needed.push("memory");
@@ -713,15 +721,11 @@ fn prepare_cgroup_for_fleet(
     } else {
         PathBuf::from("/sys/fs/cgroup").join(own_rel.trim_start_matches('/'))
     };
-    // If we've already been nested inside `_jailer-init` by an earlier
-    // startup, walk up one level so we target the same delegated
-    // parent every time (idempotent across restarts under the same
-    // systemd unit).
-    let delegated = if own.file_name().and_then(|n| n.to_str()) == Some(nanovm_jailer::INIT_LEAF) {
-        own.parent().map(Path::to_path_buf).unwrap_or(own)
-    } else {
-        own
-    };
+    // If an earlier startup under the same systemd unit (or a
+    // buggy nested restart) left us inside the init leaf, walk
+    // back up to the real delegated parent so every restart
+    // converges on the same cgroup.
+    let delegated = nanovm_jailer::strip_init_leaf_segments(&own);
     match nanovm_jailer::prepare_delegated_cgroup(&delegated, &needed) {
         Ok(_) => {
             info!(

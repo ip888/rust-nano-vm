@@ -234,6 +234,26 @@ pub fn child_cgroup_path(parent: &Path, vm_id: u64) -> PathBuf {
     base.join(format!("nanovm-vm-{vm_id}"))
 }
 
+/// Walk back up every trailing `INIT_LEAF` segment in `p`.
+/// The `/proc/self/cgroup` result may legitimately end in
+/// `.../nanovm-jailer-init` when a long-lived parent called
+/// `prepare_delegated_cgroup` earlier; it may even end in
+/// `.../nanovm-jailer-init/nanovm-jailer-init` if a buggy restart
+/// re-migrated. Stripping every such segment gives the real
+/// delegated parent — the cgroup the per-VM leaves should sit
+/// beside, not inside. If `p` is a single-segment path whose name
+/// is `INIT_LEAF` (no parent), returns `p` unchanged.
+pub fn strip_init_leaf_segments(p: &Path) -> PathBuf {
+    let mut cur = p.to_path_buf();
+    while cur.file_name().and_then(|n| n.to_str()) == Some(INIT_LEAF) {
+        match cur.parent() {
+            Some(parent) if parent != Path::new("") => cur = parent.to_path_buf(),
+            _ => break,
+        }
+    }
+    cur
+}
+
 /// Treat `parent` as an absolute cgroupfs path if it already lives
 /// under [`CGROUP_ROOT`]; otherwise treat it as a cgroup-relative
 /// path (the shape returned by `/proc/self/cgroup`) and join it
@@ -286,7 +306,11 @@ pub fn check_controllers(parent: &Path, needed: &[&str]) -> Result<(), JailerErr
 /// (the kernel's "no internal processes" rule), so the long-lived
 /// process that owns the delegation must migrate itself into a
 /// dedicated sub-cgroup before enabling controllers.
-pub const INIT_LEAF: &str = "_jailer-init";
+///
+/// The name is deliberately long and project-specific so the
+/// walk-up heuristic in `apply_isolation_and_exec` can't collide
+/// with an unrelated operator-chosen cgroup name.
+pub const INIT_LEAF: &str = "nanovm-jailer-init";
 
 /// Make `delegated` ready to host per-VM cgroups by enabling every
 /// controller in `needed` in its `cgroup.subtree_control`.
@@ -372,7 +396,10 @@ pub fn prepare_delegated_cgroup(delegated: &Path, needed: &[&str]) -> Result<(),
     // the init leaf yet), in which case the kernel returns EBUSY.
     // Retry with a short backoff: the sibling's own migration
     // completes within milliseconds, and no caller holds a lock we
-    // could wait on. Give up after ~1 s and surface the Io error.
+    // could wait on. 20 × 25 ms → give up after ~500 ms and surface
+    // the Io error. In production the long-lived control plane
+    // should have taken the fast path, so this loop only matters
+    // for standalone / test configurations.
     let subtree_path = delegated.join("cgroup.subtree_control");
     let enabled_now = fs::read_to_string(&subtree_path).map_err(|source| JailerError::Io {
         path: subtree_path.clone(),
@@ -457,17 +484,13 @@ pub fn apply_isolation_and_exec(cfg: JailerConfig) -> Result<Infallible, JailerE
             // If a long-lived process (control plane, test driver,
             // or earlier jailer) has already set up delegation via
             // `prepare_delegated_cgroup`, our own cgroup is that
-            // helper's `_jailer-init` leaf — a sibling to where the
-            // per-VM cgroups should land. Walk up one level so the
-            // VM cgroup is created next to `_jailer-init`, not
-            // underneath it. Otherwise use our own cgroup directly.
+            // helper's init leaf — a sibling to where the per-VM
+            // cgroups should land. Walk back up every `INIT_LEAF`
+            // segment so the VM cgroup is created at the real
+            // delegated parent, no matter how deeply a buggy
+            // restart might have nested the leaves.
             let own = normalize_parent(Path::new(&own_cgroup_path()?));
-            let parent = if own.file_name().and_then(|n| n.to_str()) == Some(INIT_LEAF) {
-                own.parent().map(Path::to_path_buf).unwrap_or(own)
-            } else {
-                own
-            };
-            (parent, true)
+            (strip_init_leaf_segments(&own), true)
         }
     };
 
@@ -516,6 +539,11 @@ pub fn apply_isolation_and_exec(cfg: JailerConfig) -> Result<Infallible, JailerE
         // enabled, `memory.max` alone lets a VM burn host I/O and
         // steal the oncall's quiet by offloading to disk. Best-effort
         // (ENOENT = kernel built without CONFIG_SWAP, which is fine).
+        //
+        // On an unexpected failure, rmdir the half-configured child
+        // cgroup before returning — otherwise a retry with the same
+        // `vm_id` trips `AlreadyExists` on the next spawn, which
+        // looks like a crashed predecessor to an operator.
         let swap_path = child.join("memory.swap.max");
         match fs::write(&swap_path, "0") {
             Ok(_) => tracing::debug!("applied memory.swap.max=0"),
@@ -523,6 +551,14 @@ pub fn apply_isolation_and_exec(cfg: JailerConfig) -> Result<Infallible, JailerE
                 tracing::debug!("memory.swap.max not present (no CONFIG_SWAP?); skipping");
             }
             Err(source) => {
+                if let Err(e) = fs::remove_dir(&child) {
+                    tracing::warn!(
+                        path = %child.display(),
+                        error = %e,
+                        "post-fail cleanup: could not rmdir child cgroup; \
+                         a retry with the same vm_id may surface AlreadyExists"
+                    );
+                }
                 return Err(JailerError::Io {
                     path: swap_path,
                     source,
@@ -865,6 +901,33 @@ mod tests {
         }
         // We bailed before creating anything.
         assert!(!tmp.path().join(INIT_LEAF).exists());
+    }
+
+    #[test]
+    fn strip_init_leaf_segments_removes_trailing_init_leaves() {
+        // Single trailing leaf.
+        assert_eq!(
+            strip_init_leaf_segments(Path::new("/foo/bar/nanovm-jailer-init")),
+            PathBuf::from("/foo/bar")
+        );
+        // Nested buggy stack of leaves.
+        assert_eq!(
+            strip_init_leaf_segments(Path::new(
+                "/foo/nanovm-jailer-init/nanovm-jailer-init"
+            )),
+            PathBuf::from("/foo")
+        );
+        // A path whose last segment just happens to contain the
+        // leaf name but isn't equal to it must be left alone.
+        assert_eq!(
+            strip_init_leaf_segments(Path::new("/foo/nanovm-jailer-init-override")),
+            PathBuf::from("/foo/nanovm-jailer-init-override")
+        );
+        // No match → identity.
+        assert_eq!(
+            strip_init_leaf_segments(Path::new("/foo/bar")),
+            PathBuf::from("/foo/bar")
+        );
     }
 
     #[test]
