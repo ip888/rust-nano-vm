@@ -313,6 +313,23 @@ fn restore_fails_closed_when_vsock_is_not_configured() {
          (before={before} after={after})"
     );
 
+    // A second restore attempt must return the same error — proves
+    // the shutdown path on the first attempt didn't leave state
+    // behind that changes the second attempt's outcome.
+    let err2 = hv
+        .restore(snap)
+        .err()
+        .expect("second restore must also fail closed");
+    assert!(
+        err2.to_string().contains("vsock_cid"),
+        "g4 fail-closed (no-vsock): second restore returned a non-seal error: {err2}"
+    );
+    assert_eq!(
+        vm_count(&hv),
+        before,
+        "g4 fail-closed (no-vsock): second aborted restore left state behind"
+    );
+
     let _ = hv.stop(source.id);
     let _ = hv.destroy(source.id);
     hv.delete_snapshot(snap)

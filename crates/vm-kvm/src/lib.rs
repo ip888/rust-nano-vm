@@ -2519,6 +2519,33 @@ impl Hypervisor for KvmHypervisor {
                 }
             }
         }
+        // Fail-closed preflight (PR 429): if the G4 seal is required
+        // but the VM has no vsock channel to the guest-agent, refuse
+        // the restore before the vCPU is spawned. Before PR 429 the
+        // reseed was silently skipped in this configuration, even
+        // though `require_fork_entropy_seal` defaulted to `true`, so
+        // a fork briefly ran tenant code with the snapshot's stale
+        // `/dev/urandom` bytes and stale `fork_id`. Doing this check
+        // before `spawn_vcpu_thread` (rather than after it alongside
+        // the reseed-RPC failure path) means no guest code runs at
+        // all when the config is incoherent with the seal. The
+        // `require_fork_entropy_seal = false` opt-out exists for lab
+        // harnesses (unit tests, benches) that explicitly accept
+        // running tenant code without a fresh CRNG.
+        if runtime.vsock.is_none() && config.require_fork_entropy_seal {
+            return Err(VmError::Backend(
+                "vm-kvm: post-fork entropy seal required, but this \
+                 snapshot/VM has no vsock channel to the guest-agent \
+                 (VmConfig::vsock_cid is None). Set VmConfig::vsock_cid \
+                 to a non-zero CID so the host can reach the guest-agent \
+                 over vsock and swap /dev/urandom + fork_id on every \
+                 fork, or set VmConfig::require_fork_entropy_seal = false \
+                 to explicitly accept running tenant code without a fresh \
+                 CRNG (lab harnesses only; this is unsafe for \
+                 multi-tenant production)."
+                    .into(),
+            ));
+        }
         let id = VmId::next();
         let thread = self.spawn_vcpu_thread(id, vcpu, &runtime);
         // G4 post-fork entropy and fork-id announcement, after the
@@ -2529,33 +2556,9 @@ impl Hypervisor for KvmHypervisor {
         // every tenant VM), a reseed failure is fatal: we tear down
         // the half-started VM and surface the error, so no fork can
         // run tenant code with stale `/dev/urandom` bytes or a stale
-        // `fork_id`. Before PR 429 the seal was silently a no-op if
-        // the snapshot carried no vsock state (`runtime.vsock` is
-        // None) — the default promised something it did not deliver.
-        // Now the absence of a vsock backend when the seal is required
-        // is itself a hard failure: there is no way to reach the
-        // guest-agent to swap entropy, so the fork is refused. The
-        // opt-out path (`require_fork_entropy_seal = false`) exists
-        // only for lab harnesses (unit tests, benchmarks) that
-        // explicitly accept running tenant code without a fresh CRNG.
-        if runtime.vsock.is_none() && config.require_fork_entropy_seal {
-            let serial_tail = Self::drain_serial_tail(&runtime, 16 * 1024);
-            Self::shutdown_runtime(thread, runtime, self.kick_signal);
-            return Err(VmError::Backend(format!(
-                "vm-kvm: post-fork entropy seal required, but this \
-                 snapshot/VM has no vsock channel to the guest-agent \
-                 (VmConfig::vsock_cid is None). Set VmConfig::vsock_cid \
-                 to a non-zero CID so the host can reach the guest-agent \
-                 over vsock and swap /dev/urandom + fork_id on every \
-                 fork, or set VmConfig::require_fork_entropy_seal = false \
-                 to explicitly accept running tenant code without a fresh \
-                 CRNG (lab harnesses only; this is unsafe for \
-                 multi-tenant production).\n\
-                 --- guest serial (last {serial_len} bytes) ---\n{serial}--- end guest serial ---",
-                serial_len = serial_tail.len(),
-                serial = String::from_utf8_lossy(&serial_tail),
-            )));
-        }
+        // `fork_id`. The opt-out path exists only for lab harnesses
+        // (unit tests, benchmarks) that explicitly accept that
+        // trade-off.
         if let Some(backend) = runtime.vsock.clone() {
             let fork_id = format!("nanovm-fork-{}", id.0);
             if let Err(e) = post_fork_reseed(&backend, &fork_id) {

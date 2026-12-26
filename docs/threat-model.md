@@ -491,7 +491,9 @@ block; "Low" is hygiene.
   RPCs land. Narrowing that window is the job of the planned
   VMGenID virtio-mmio device (zero-RTT kernel-CRNG reseed) and
   of the `java-fork-hook` for userspace PRNGs. The opt-out
-  (`false`) is for lab harnesses only and is logged loudly.
+  (`false`) is for lab harnesses only and is logged loudly. See
+  **No-vsock case** below for the second fail-closed arm added in
+  PR #429.
 
   **No-vsock case (PR #429).** Before PR #429 the seal was
   silently a no-op when the VM config carried no `vsock_cid`:
