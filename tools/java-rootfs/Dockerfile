@@ -82,6 +82,11 @@ RUN apt-get update \
 RUN ls -la /bin/busybox /usr/bin/busybox 2>&1 | tee /dev/null
 COPY --from=jdk-extract         /opt/jdk-21     /opt/jdk-21
 COPY --from=petclinic-builder   /petclinic.jar  /opt/petclinic.jar
+# nanovm-agent is built on the host by `build.sh` (static musl), and
+# runs in parallel with the JVM. It drives the host-side fork-entropy
+# reseed over virtio-vsock; without it the engine refuses the restore
+# (see docs/threat-model.md G4).
+COPY cache/nanovm-agent /sbin/nanovm-agent
 COPY init.sh    /sbin/init
 COPY warmup.sh  /warmup.sh
 # `/sbin/init` is what Linux expects to exec when the kernel command
@@ -89,7 +94,7 @@ COPY warmup.sh  /warmup.sh
 # with no override. A `/init` symlink covers the alternative style
 # (some KVM boot recipes pass `init=/init`) so the same rootfs works
 # either way.
-RUN chmod +x /sbin/init /warmup.sh \
+RUN chmod +x /sbin/init /warmup.sh /sbin/nanovm-agent \
  && ln -s /sbin/init /init
 # Docker export drops the runtime /dev bind-mount, so the layer would
 # otherwise ship with no device nodes at all. Linux wires PID 1's
