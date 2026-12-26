@@ -109,6 +109,11 @@ fn snapshot_then_fork_many_times_each_emits_ticks() {
         kernel: Some(kernel),
         initrd: Some(initrd),
         cmdline: "console=ttyS0,115200 panic=-1 rdinit=/init NANOVM_AGENT_TICK=1".into(),
+        // Lab harness: this soak boots without vsock_cid, so the
+        // engine-level fork entropy seal cannot be delivered.
+        // Explicitly opt out so `restore()` does not refuse the
+        // snapshot fork (PR 429).
+        require_fork_entropy_seal: false,
         ..VmConfig::default()
     };
 

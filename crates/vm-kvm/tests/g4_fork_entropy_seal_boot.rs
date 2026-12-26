@@ -237,6 +237,141 @@ fn restore_fails_closed_when_post_fork_reseed_cannot_land() {
     eprintln!("g4 fail-closed: restore aborted as expected ({err_str})");
 }
 
+/// Fail-closed when the VmConfig has NO vsock channel at all.
+///
+/// Before PR 429 the engine silently skipped the reseed when
+/// `runtime.vsock` was None, even though `require_fork_entropy_seal`
+/// defaulted to true — the default promised a reseed that never ran.
+/// After PR 429 this must return a clear `VmError::Backend` naming
+/// `vsock_cid` and the opt-out, and must not leave a half-started VM
+/// behind.
+#[test]
+fn restore_fails_closed_when_vsock_is_not_configured() {
+    let Some((kernel, initrd)) = fixtures() else {
+        eprintln!(
+            "g4 fail-closed (no-vsock): skipping — run tools/kernel/build-tiny-kernel.sh and \
+             NANOVM_INIT=agent tools/initramfs/build-initramfs.sh first."
+        );
+        return;
+    };
+    let Some(hv) = open_hv() else {
+        return;
+    };
+
+    // Deliberately no `vsock_cid` and the default (strict) seal.
+    let cfg = VmConfig {
+        vcpus: 1,
+        memory_mib: SMALL_MEM_MIB,
+        kernel: Some(kernel),
+        initrd: Some(initrd),
+        cmdline: "console=ttyS0,115200 panic=-1 rdinit=/init NANOVM_AGENT_TICK=1".into(),
+        require_fork_entropy_seal: true,
+        ..VmConfig::default()
+    };
+
+    let source = hv.create_vm(&cfg).expect("create_vm");
+    hv.start(source.id).expect("start");
+    let serial = wait_for_serial(&hv, source.id, "nanovm-tick", Duration::from_secs(40));
+    assert!(
+        serial.contains("nanovm-tick"),
+        "guest never reached tick mode.\n  serial:\n{serial}"
+    );
+
+    let snap = hv
+        .snapshot(source.id)
+        .expect("snapshot of a no-vsock VM is supported");
+
+    let before = vm_count(&hv);
+    let err = match hv.restore(snap) {
+        Err(e) => e,
+        Ok(handle) => {
+            let _ = hv.stop(handle.id);
+            let _ = hv.destroy(handle.id);
+            let _ = hv.stop(source.id);
+            let _ = hv.destroy(source.id);
+            let _ = hv.delete_snapshot(snap);
+            panic!(
+                "g4 fail-closed (no-vsock): restore() succeeded without a vsock \
+                 channel — the default seal is NOT fail-closed."
+            );
+        }
+    };
+    let after = vm_count(&hv);
+    let err_str = err.to_string();
+    assert!(
+        err_str.contains("vsock_cid"),
+        "g4 fail-closed (no-vsock): error does not name `vsock_cid`: {err_str}"
+    );
+    assert!(
+        err_str.contains("require_fork_entropy_seal"),
+        "g4 fail-closed (no-vsock): error does not name the opt-out \
+         `require_fork_entropy_seal`: {err_str}"
+    );
+    assert_eq!(
+        after, before,
+        "g4 fail-closed (no-vsock): restore() left a half-started VM behind \
+         (before={before} after={after})"
+    );
+
+    let _ = hv.stop(source.id);
+    let _ = hv.destroy(source.id);
+    hv.delete_snapshot(snap)
+        .expect("snapshot is still known after the aborted restore");
+
+    eprintln!("g4 fail-closed (no-vsock): restore aborted as expected ({err_str})");
+}
+
+/// Opt-out: when `require_fork_entropy_seal` is explicitly false and
+/// there is no vsock channel, `restore()` must succeed. This is the
+/// lab-harness path (`nanovm-jvm-bench`, `nanovm-java-demo`,
+/// `snapshot_restore_boot`) and must keep working.
+#[test]
+fn restore_succeeds_without_vsock_when_seal_is_opted_out() {
+    let Some((kernel, initrd)) = fixtures() else {
+        eprintln!(
+            "g4 opt-out: skipping — run tools/kernel/build-tiny-kernel.sh and \
+             NANOVM_INIT=agent tools/initramfs/build-initramfs.sh first."
+        );
+        return;
+    };
+    let Some(hv) = open_hv() else {
+        return;
+    };
+
+    let cfg = VmConfig {
+        vcpus: 1,
+        memory_mib: SMALL_MEM_MIB,
+        kernel: Some(kernel),
+        initrd: Some(initrd),
+        cmdline: "console=ttyS0,115200 panic=-1 rdinit=/init NANOVM_AGENT_TICK=1".into(),
+        require_fork_entropy_seal: false,
+        ..VmConfig::default()
+    };
+
+    let source = hv.create_vm(&cfg).expect("create_vm");
+    hv.start(source.id).expect("start");
+    let serial = wait_for_serial(&hv, source.id, "nanovm-tick", Duration::from_secs(40));
+    assert!(
+        serial.contains("nanovm-tick"),
+        "guest never reached tick mode.\n  serial:\n{serial}"
+    );
+
+    let snap = hv
+        .snapshot(source.id)
+        .expect("snapshot of a no-vsock VM is supported");
+    let fork = hv
+        .restore(snap)
+        .expect("restore must succeed when the seal is explicitly opted out");
+
+    let _ = hv.stop(fork.id);
+    let _ = hv.destroy(fork.id);
+    let _ = hv.stop(source.id);
+    let _ = hv.destroy(source.id);
+    let _ = hv.delete_snapshot(snap);
+
+    eprintln!("g4 opt-out: restore succeeded without vsock as designed.");
+}
+
 /// Happy-path: two forks of the same snapshot must observe
 /// different `/dev/urandom` bytes.
 ///
