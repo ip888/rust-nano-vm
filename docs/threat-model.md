@@ -491,7 +491,29 @@ block; "Low" is hygiene.
   RPCs land. Narrowing that window is the job of the planned
   VMGenID virtio-mmio device (zero-RTT kernel-CRNG reseed) and
   of the `java-fork-hook` for userspace PRNGs. The opt-out
-  (`false`) is for lab harnesses only and is logged loudly.
+  (`false`) is for lab harnesses only and is logged loudly. See
+  **No-vsock case** below for the second fail-closed arm added in
+  PR #429.
+
+  **No-vsock case (PR #429).** Before PR #429 the seal was
+  silently a no-op when the VM config carried no `vsock_cid`:
+  `runtime.vsock` was `None`, the `post_fork_reseed` call was
+  gated behind `if let Some(backend) = runtime.vsock.clone()`
+  and skipped, and `restore()` happily returned a running fork
+  whose `/dev/urandom` and `fork_id` still held the snapshot's
+  state. The default `require_fork_entropy_seal = true` therefore
+  promised something the engine did not deliver. Since PR #429
+  the engine refuses this configuration: if the seal is required
+  and no vsock channel is configured, `restore()` returns a
+  `VmError::Backend` naming `vsock_cid` and the opt-out, and no
+  VM is inserted into `inner.vms`. The regression is covered by
+  `restore_fails_closed_when_vsock_is_not_configured` and the
+  opt-out path by `restore_succeeds_without_vsock_when_seal_is_opted_out`
+  in `crates/vm-kvm/tests/g4_fork_entropy_seal_boot.rs`. The
+  control-plane `POST /v1/vms/:id/snapshots/:snap/restore` still
+  accepts `vsock_cid` as optional but keeps
+  `require_fork_entropy_seal: true`, so a request that omits the
+  CID is refused by the engine rather than silently reseed-less.
 
   **What is proven and what is unproven.** The fail-closed half
   of the seal is exercised by `crates/vm-kvm/tests/g4_fork_entropy_seal_boot.rs`

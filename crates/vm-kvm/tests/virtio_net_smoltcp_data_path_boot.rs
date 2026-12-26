@@ -201,6 +201,10 @@ fn host_to_guest_tcp_round_trip() {
             host_port: 0,
         }],
         cmdline: "console=ttyS0,115200 panic=-1 rdinit=/init".into(),
+        // Lab harness: no vsock_cid, so the engine-level fork entropy
+        // seal cannot be delivered. Explicitly opt out so `restore()`
+        // does not refuse the snapshot (PR 429).
+        require_fork_entropy_seal: false,
         ..VmConfig::default()
     };
 

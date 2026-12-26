@@ -2519,14 +2519,38 @@ impl Hypervisor for KvmHypervisor {
                 }
             }
         }
+        // Fail-closed preflight (PR 429): if the G4 seal is required
+        // but the VM has no vsock channel to the guest-agent, refuse
+        // the restore before the vCPU is spawned. Before PR 429 the
+        // reseed was silently skipped in this configuration, even
+        // though `require_fork_entropy_seal` defaulted to `true`, so
+        // a fork briefly ran tenant code with the snapshot's stale
+        // `/dev/urandom` bytes and stale `fork_id`. Doing this check
+        // before `spawn_vcpu_thread` (rather than after it alongside
+        // the reseed-RPC failure path) means no guest code runs at
+        // all when the config is incoherent with the seal. The
+        // `require_fork_entropy_seal = false` opt-out exists for lab
+        // harnesses (unit tests, benches) that explicitly accept
+        // running tenant code without a fresh CRNG.
+        if runtime.vsock.is_none() && config.require_fork_entropy_seal {
+            return Err(VmError::Backend(
+                "vm-kvm: post-fork entropy seal required, but this \
+                 snapshot/VM has no vsock channel to the guest-agent \
+                 (VmConfig::vsock_cid is None). Set VmConfig::vsock_cid \
+                 to a non-zero CID so the host can reach the guest-agent \
+                 over vsock and swap /dev/urandom + fork_id on every \
+                 fork, or set VmConfig::require_fork_entropy_seal = false \
+                 to explicitly accept running tenant code without a fresh \
+                 CRNG (lab harnesses only; this is unsafe for \
+                 multi-tenant production)."
+                    .into(),
+            ));
+        }
         let id = VmId::next();
         let thread = self.spawn_vcpu_thread(id, vcpu, &runtime);
         // G4 post-fork entropy and fork-id announcement, after the
         // vCPU thread is spawned so the guest-agent has a chance to
-        // boot and connect out over vsock. Only runs on restored
-        // snapshots that carried vsock state; a snapshot without
-        // vsock leaves `runtime.vsock` None and the reseed is a
-        // no-op.
+        // boot and connect out over vsock.
         //
         // When `require_fork_entropy_seal` is set (the default for
         // every tenant VM), a reseed failure is fatal: we tear down

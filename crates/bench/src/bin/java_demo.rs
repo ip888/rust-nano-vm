@@ -256,6 +256,15 @@ mod inner {
                     host_port: 0,
                 },
             ],
+            // Lab harness: this demo uses the stock `java-rootfs`
+            // image which does not carry `nanovm-agent`, so the
+            // post-fork entropy seal cannot be delivered. Explicitly
+            // opt out so the engine does not refuse the restore. Do
+            // NOT copy this pattern into production code paths: forks
+            // without the seal keep the parent snapshot's
+            // `/dev/urandom` state. Production callers must ship an
+            // agent-bearing image and set `vsock_cid` instead.
+            require_fork_entropy_seal: false,
             ..VmConfig::default()
         };
 
