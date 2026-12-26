@@ -60,9 +60,9 @@ jobs:
       - name: Build and test Spring Boot starter
         working-directory: clients/java-fork-hook-spring-boot-starter
         run: mvn -B -DskipITs install
-      - name: Build entropy-probe fat-jar
+      - name: Build and test entropy-probe fat-jar
         working-directory: clients/java-fork-hook-entropy-probe
-        run: mvn -B -DskipTests package
+        run: mvn -B verify
       - name: Upload entropy-probe fat-jar
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:

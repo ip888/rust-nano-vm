@@ -53,8 +53,7 @@ final class ForkIdWatcherTest {
     }
 
     @Test
-    void absentFileIsNotAnErrorAndFirstSightDoesNotFireListener(@TempDir Path tmp)
-            throws Exception {
+    void absentFileIsNotAnErrorAndFirstSightFiresListener(@TempDir Path tmp) throws Exception {
         Path target = tmp.resolve("fork_id");
         List<String> seen = new CopyOnWriteArrayList<>();
         CountDownLatch firstFire = new CountDownLatch(1);
@@ -68,17 +67,15 @@ final class ForkIdWatcherTest {
             w.start();
             assertNull(w.currentForkId());
 
-            // The first time the file appears is the pre-fork read — no fire.
+            // Pre-2026-12-26 this transition was treated as "pre-fork state"
+            // and did NOT fire, which meant the first fork of every snapshot
+            // never reseeded (the guest-agent writes fork_id only in
+            // response to NotifyFork; the golden VM never writes it, so
+            // every fork starts with last == null and sees the NotifyFork
+            // write as a null -> value transition). Fire on this transition.
             atomicRewrite(target, "fork-0");
-            assertTrue(
-                    !firstFire.await(300, TimeUnit.MILLISECONDS) || !seen.contains("fork-0"),
-                    "the first observed id is the pre-fork state and must not fire");
-            seen.clear();
-
-            // A subsequent change does fire.
-            atomicRewrite(target, "fork-1");
-            assertTrue(firstFire.await(5, TimeUnit.SECONDS), "fork-1 must fire");
-            assertEquals(List.of("fork-1"), new ArrayList<>(seen));
+            assertTrue(firstFire.await(5, TimeUnit.SECONDS), "fork-0 must fire");
+            assertEquals(List.of("fork-0"), new ArrayList<>(seen));
         }
     }
 

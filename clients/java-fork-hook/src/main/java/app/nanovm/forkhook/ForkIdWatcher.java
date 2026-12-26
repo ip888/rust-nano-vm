@@ -141,7 +141,15 @@ public final class ForkIdWatcher implements AutoCloseable {
             String current = readOrNull(path);
             if (current != null) {
                 String prev = last.getAndUpdate(p -> current);
-                if (prev != null && !prev.equals(current)) {
+                // Fire on any observed change, including null -> value. The
+                // golden VM has no fork_id on disk (the agent only writes it
+                // in response to NotifyFork); every restored fork starts with
+                // last == null and observes its first fork_id as a null ->
+                // value transition. Pre-2026-12-26 this branch required
+                // prev != null, which meant the very first fork of every
+                // snapshot was never reseeded (G4 regression caught by the
+                // entropy-probe integration test).
+                if (!current.equals(prev)) {
                     fire(new ForkEvent(current));
                 }
             }

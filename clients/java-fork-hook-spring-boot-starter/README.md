@@ -52,6 +52,23 @@ helper.
 | `nanovm.fork-hook.poll-interval` | `50ms` | Watcher poll interval. Shorter = tighter post-fork window, one extra `stat(2)` per interval. |
 | `nanovm.fork-hook.auto-register-secure-random-beans` | `true` | Scan the context for `SecureRandom` beans and register them with the reseeder. |
 
+## Non-web applications
+
+The watcher thread is a **daemon thread**. A Spring Boot application with
+no non-daemon work (no embedded web server, no `@Scheduled` with a
+non-daemon executor, no long-lived application code holding
+`main`) exits ~0.2 s after `SpringApplication.run` returns — the starter
+alone does not keep the JVM alive. This matters for:
+
+- Batch / CLI style Spring Boot applications that `exit(0)` after `run`.
+- Micronaut or Quarkus applications using the core library directly
+  (same shape).
+
+Keep the JVM alive by the usual means (an embedded web server, a
+`@Scheduled` task with a non-daemon executor, or a user-thread `latch.await()`).
+The entropy probe (`clients/java-fork-hook-entropy-probe`) depends on
+`spring-boot-starter-web` for exactly this reason.
+
 ## Running outside a nanovm guest
 
 If `/run/nanovm/fork_id` does not exist (local development, unit tests on a

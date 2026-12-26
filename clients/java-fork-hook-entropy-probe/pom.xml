@@ -8,7 +8,7 @@
   <artifactId>nanovm-fork-hook-entropy-probe</artifactId>
   <version>0.0.3</version>
   <name>NanoVM fork-hook entropy probe</name>
-  <description>Spring Boot probe application that logs SHA1PRNG and default SecureRandom samples on each fork event. Used by the real-KVM G4 verification procedure.</description>
+  <description>Spring Boot web application that logs SHA1PRNG and default SecureRandom samples on each fork event. Used by the real-KVM G4 verification procedure in docs/java-fork-entropy-verify.md and by the CI integration test in clients/java-fork-hook-entropy-probe/README.md.</description>
 
   <licenses>
     <license>
@@ -38,12 +38,21 @@
   <dependencies>
     <dependency>
       <groupId>org.springframework.boot</groupId>
-      <artifactId>spring-boot-starter</artifactId>
+      <artifactId>spring-boot-starter-web</artifactId>
+    </dependency>
+    <dependency>
+      <groupId>org.springframework.boot</groupId>
+      <artifactId>spring-boot-starter-actuator</artifactId>
     </dependency>
     <dependency>
       <groupId>app.nanovm</groupId>
       <artifactId>nanovm-fork-hook-spring-boot-starter</artifactId>
       <version>0.0.3</version>
+    </dependency>
+    <dependency>
+      <groupId>org.springframework.boot</groupId>
+      <artifactId>spring-boot-starter-test</artifactId>
+      <scope>test</scope>
     </dependency>
   </dependencies>
 
