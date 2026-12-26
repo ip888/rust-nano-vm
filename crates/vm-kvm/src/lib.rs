@@ -1772,11 +1772,14 @@ impl KvmHypervisor {
     /// `$NANOVM_SNAPSHOT_DIR` wins when set (the control plane sets it
     /// explicitly through `nanovm-fleet`). Otherwise the default is
     /// `$XDG_STATE_HOME/nanovm/snapshots` falling back to
-    /// `$HOME/.local/state/nanovm/snapshots`. The old `/tmp/nanovm-snapshots`
-    /// default is kept only when neither `$XDG_STATE_HOME` nor `$HOME` is
-    /// set: on modern Linux `/tmp` is usually tmpfs and blows its RAM-backed
-    /// quota writing a multi-GiB VM memory snapshot (see the 2026-12-26
-    /// laptop run of `nanovm-jvm-bench --memory-mib 2048`).
+    /// `$HOME/.local/state/nanovm/snapshots`. When neither `$XDG_STATE_HOME`
+    /// nor `$HOME` is set, falls back to
+    /// `std::env::temp_dir()/nanovm/snapshots` (usually
+    /// `/tmp/nanovm/snapshots`). The old `/tmp/nanovm-snapshots` single
+    /// shared directory was dropped: on modern Linux `/tmp` is usually
+    /// tmpfs and blows its RAM-backed quota writing a multi-GiB VM memory
+    /// snapshot (see the 2026-12-26 laptop run of
+    /// `nanovm-jvm-bench --memory-mib 2048`).
     fn snapshot_dir(&self, id: SnapshotId) -> PathBuf {
         if let Some(dir) = std::env::var_os("NANOVM_SNAPSHOT_DIR") {
             return PathBuf::from(dir).join(id.0.to_string());

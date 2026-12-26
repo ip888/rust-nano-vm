@@ -4,7 +4,8 @@
 > KVM-based microVM snapshot/restore + MAP_PRIVATE fork-many.
 > **Spring Petclinic warm restore on commodity hardware: `hv.restore()` in
 > ~3–4 ms (p50), time-to-`/vets.html` HTTP-200 in ~200 ms (p50). A fresh
-> boot of the same workload is 67 s on the same host; the warm restore is
+> boot of the same workload is ~67-71 s on the same class of host (67 s in
+> BENCHMARKS §4, 70.9 s on izula in §5); the warm restore is
 > the end-to-end path. ~0.7 MiB PSS per idle fork (`nanovm-fork-bench`,
 > 128 MiB agent VM, 20 forks alive). Any JDK, any Linux + KVM host,
 > independent of your database and your cloud.**

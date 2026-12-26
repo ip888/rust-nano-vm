@@ -51,10 +51,19 @@ manually. No JDK install, no Maven, no network beyond GitHub.
 
 ### 2. Build a probe rootfs
 
-Copy `tools/java-rootfs/` to a scratch directory. In `fetch.sh`, replace the
-Petclinic jar URL/sha with a local-file reference to the probe jar you just
-downloaded (the script's cache lookup accepts a local file). In `warmup.sh`,
-reduce the warmup to a single `sleep 2` — the probe does not need JIT.
+Copy `tools/java-rootfs/` to a scratch directory, then make two edits:
+
+- In `Dockerfile`, the Petclinic jar is built by the `petclinic-builder`
+  stage and copied as `/petclinic.jar` into the final image. Replace that
+  stage's content (or edit the `COPY --from=petclinic-builder` line in the
+  final stage) to drop the downloaded probe jar in place of `/petclinic.jar`.
+  The simplest patch: delete the `petclinic-builder` stage, add
+  `COPY nanovm-entropy-probe.jar /petclinic.jar` directly in the final
+  stage, and copy the downloaded jar into `tools/java-rootfs/` (next to
+  `Dockerfile`) before building.
+- In `warmup.sh`, replace the warmup loop with `sleep 2` — the probe does
+  not need JIT.
+
 Rebuild:
 
 ```sh
@@ -68,20 +77,24 @@ tools/java-rootfs/build.sh
 `--snapshot-at warm --forks 2` is enough:
 
 ```sh
+mkdir -p /tmp/entropy-logs
 cargo run --release --features kvm --bin nanovm-jvm-bench -- \
     --kernel tools/kvm-images/cache/vmlinux \
     --initramfs tools/java-rootfs/cache/initramfs.cpio.gz \
     --snapshot-at warm \
     --forks 2 \
     --warmup 0 \
-    --memory-mib 1024
+    --memory-mib 1024 \
+    --serial-dump-dir /tmp/entropy-logs
 ```
 
-Set `NANOVM_SNAPSHOT_DIR=$HOME/.local/state/nanovm/snapshots-entropy` to
-override the default and keep this run isolated from other benches.
+`--serial-dump-dir` writes one serial transcript per fork as
+`<phase>-<idx>.log` (here, `warm-0.log` and `warm-1.log`). Set
+`NANOVM_SNAPSHOT_DIR=$HOME/.local/state/nanovm/snapshots-entropy` to
+override the snapshot dir default and keep this run isolated from other
+benches.
 
-The bench collects each fork's serial-console output under its log
-directory. Each per-fork log contains two lines per lifecycle event:
+Each per-fork log contains two lines per lifecycle event:
 
 ```
 NANOVM_ENTROPY_PROBE tag=initial  provider=default  hex=...
@@ -95,7 +108,7 @@ NANOVM_ENTROPY_PROBE tag=fork=<uuid> provider=sha1prng hex=...
 Extract the four hex strings:
 
 ```sh
-grep NANOVM_ENTROPY_PROBE <bench-log-dir>/fork-0.log <bench-log-dir>/fork-1.log
+grep NANOVM_ENTROPY_PROBE /tmp/entropy-logs/warm-0.log /tmp/entropy-logs/warm-1.log
 ```
 
 Pass criteria (all three must hold):

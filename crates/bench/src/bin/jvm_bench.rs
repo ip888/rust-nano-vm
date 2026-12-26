@@ -72,7 +72,7 @@ fn main() {
 
 #[cfg(feature = "kvm")]
 mod inner {
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
     use std::sync::Arc;
     use std::time::{Duration, Instant};
 
@@ -169,6 +169,14 @@ mod inner {
         /// Print every Nth fork's latency for visibility.
         #[arg(long, default_value_t = 5)]
         pub progress_every: usize,
+
+        /// Optional directory that receives one serial-console dump per
+        /// forked guest (`<phase>-<idx>.log`). Intended for the real-KVM
+        /// G4 verification procedure (`docs/java-fork-entropy-verify.md`)
+        /// where the probe application prints bytes to stdout that the
+        /// verifier later greps. Left unset, the bench dumps nothing.
+        #[arg(long)]
+        pub serial_dump_dir: Option<PathBuf>,
     }
 
     pub(crate) fn run() -> Result<()> {
@@ -274,6 +282,12 @@ mod inner {
             None
         };
 
+        let serial_dump_dir = args.serial_dump_dir.as_deref();
+        if let Some(dir) = serial_dump_dir {
+            std::fs::create_dir_all(dir)
+                .with_context(|| format!("create serial-dump dir {}", dir.display()))?;
+        }
+
         let cold_stats = if let Some(snap) = cold_snap {
             Some(bench_snapshot(
                 hv,
@@ -284,6 +298,7 @@ mod inner {
                 args.progress_every,
                 args.warmup_secs,
                 /* wait_ready_in_fork */ true,
+                serial_dump_dir,
             )?)
         } else {
             None
@@ -299,6 +314,7 @@ mod inner {
                 args.progress_every,
                 args.warmup_secs,
                 /* wait_ready_in_fork */ false,
+                serial_dump_dir,
             )?)
         } else {
             None
@@ -361,6 +377,7 @@ mod inner {
         progress_every: usize,
         wait_ready_secs: u64,
         wait_ready_in_fork: bool,
+        serial_dump_dir: Option<&Path>,
     ) -> Result<PhasePair> {
         println!("\n=== {label} phase: {forks} measured forks (+{warmup} warmup) ===",);
 
@@ -387,6 +404,11 @@ mod inner {
             if i >= warmup {
                 restore_samples.push(restore_lat);
                 total_samples.push(total_lat);
+            }
+            if let Some(dir) = serial_dump_dir {
+                if let Err(e) = dump_serial(hv, fork.id, dir, label, i) {
+                    eprintln!("  {label} fork #{i} serial dump failed: {e:#}");
+                }
             }
             finalize(hv, fork.id);
 
@@ -429,6 +451,26 @@ mod inner {
     pub(crate) struct PhasePair {
         restore: PhaseStats,
         total: PhaseStats,
+    }
+
+    /// Write the current serial transcript of `vm` to
+    /// `<dir>/<label>-<idx>.log`. Best-effort: used only by the real-KVM
+    /// G4 verification procedure and silently skipped if the serial
+    /// backend returns an error.
+    fn dump_serial(
+        hv: &KvmHypervisor,
+        vm: VmId,
+        dir: &Path,
+        label: &str,
+        idx: usize,
+    ) -> Result<()> {
+        let bytes = hv
+            .serial_output(vm)
+            .with_context(|| format!("read serial output for vm {}", vm.0))?;
+        let path = dir.join(format!("{}-{idx}.log", label.to_ascii_lowercase()));
+        std::fs::write(&path, bytes)
+            .with_context(|| format!("write serial dump {}", path.display()))?;
+        Ok(())
     }
 
     /// Poll the guest's serial output until `marker` appears or the

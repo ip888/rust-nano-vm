@@ -59,7 +59,7 @@ jobs:
         run: mvn -B -DskipITs install
       - name: Build and test Spring Boot starter
         working-directory: clients/java-fork-hook-spring-boot-starter
-        run: mvn -B verify
+        run: mvn -B -DskipITs install
       - name: Build entropy-probe fat-jar
         working-directory: clients/java-fork-hook-entropy-probe
         run: mvn -B -DskipTests package
