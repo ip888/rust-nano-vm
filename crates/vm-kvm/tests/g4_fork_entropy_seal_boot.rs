@@ -81,6 +81,20 @@ fn fixtures() -> Option<(PathBuf, PathBuf)> {
     Some((kernel, initrd))
 }
 
+/// Fixtures for the happy-path test, which reads `/dev/urandom` from
+/// inside the forked guest through the agent's exec RPC. The default
+/// `agent` image has no shell, so we use the `agent-fork-test` variant
+/// that also ships `/urandom-hex`, a tiny static helper that prints
+/// 64 random bytes as hex.
+fn fork_test_fixtures() -> Option<(PathBuf, PathBuf)> {
+    let kernel = resolve("NANOVM_TEST_KERNEL", "tools/kernel/cache/bzImage")?;
+    let initrd = resolve(
+        "NANOVM_TEST_AGENT_FORK_TEST_INITRAMFS",
+        "tools/initramfs/cache/initramfs-agent-fork-test.cpio",
+    )?;
+    Some((kernel, initrd))
+}
+
 fn open_hv() -> Option<KvmHypervisor> {
     if !PathBuf::from("/dev/kvm").exists() {
         eprintln!("g4_fork_entropy_seal_boot: skipping — /dev/kvm is unavailable.");
@@ -234,10 +248,10 @@ fn restore_fails_closed_when_post_fork_reseed_cannot_land() {
 /// connection.
 #[test]
 fn two_forks_see_different_urandom_bytes() {
-    let Some((kernel, initrd)) = fixtures() else {
+    let Some((kernel, initrd)) = fork_test_fixtures() else {
         eprintln!(
             "g4 happy-path: skipping — run tools/kernel/build-tiny-kernel.sh and \
-             NANOVM_INIT=agent tools/initramfs/build-initramfs.sh first."
+             NANOVM_INIT=agent-fork-test tools/initramfs/build-initramfs.sh first."
         );
         return;
     };
@@ -317,25 +331,26 @@ fn two_forks_see_different_urandom_bytes() {
 /// improbable (2^-512); the short output keeps the response frame
 /// small.
 fn read_urandom_hex(hv: &KvmHypervisor, id: VmId) -> String {
+    // `/urandom-hex` is a tiny static helper shipped by the
+    // `agent-fork-test` initramfs variant. It reads 64 bytes from
+    // `/dev/urandom` and writes 128 lowercase hex chars to stdout
+    // (no newline), so the agent image doesn't need a shell.
     let exec = hv
         .exec_in_guest(
             id,
             GuestExecRequest {
-                program: "/bin/sh".into(),
-                args: vec![
-                    "-c".into(),
-                    "head -c 64 /dev/urandom | od -An -tx1 -w64 | tr -d ' \\n'".into(),
-                ],
+                program: "/urandom-hex".into(),
+                args: vec![],
                 cwd: None,
                 env: vec![],
                 timeout_ms: Some(10_000),
             },
         )
-        .expect("exec /dev/urandom reader");
+        .expect("exec /urandom-hex");
     assert_eq!(
         exec.exit_code,
         Some(0),
-        "urandom reader did not exit 0: exit_code={:?} stderr={}",
+        "urandom-hex did not exit 0: exit_code={:?} stderr={}",
         exec.exit_code,
         String::from_utf8_lossy(&exec.stderr),
     );
