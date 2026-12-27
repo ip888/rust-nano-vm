@@ -167,6 +167,32 @@ const NETWORK_SNAPSHOT_FILE: &str = "network.json";
 ///    side.
 /// 3. **Port forwards get fresh host ports.** Existing behaviour,
 ///    kept — zeroing lets the hypervisor allocate.
+/// G4 preflight (PR 429): refuses a fork restore when the caller
+/// asks for the entropy seal (`VmConfig::require_fork_entropy_seal
+/// = true`, the default) but the VM has no vsock channel to the
+/// guest-agent. Pure function, `/dev/kvm`-free so the rule is
+/// unit-testable; `restore()` applies it before spawning the vCPU.
+pub fn require_fork_entropy_seal_preflight(
+    seal_required: bool,
+    vsock_present: bool,
+) -> vm_core::VmResult<()> {
+    if seal_required && !vsock_present {
+        return Err(vm_core::VmError::Backend(
+            "vm-kvm: post-fork entropy seal required, but this \
+             snapshot/VM has no vsock channel to the guest-agent \
+             (VmConfig::vsock_cid is None). Set VmConfig::vsock_cid \
+             to a non-zero CID so the host can reach the guest-agent \
+             over vsock and swap /dev/urandom + fork_id on every \
+             fork, or set VmConfig::require_fork_entropy_seal = false \
+             to explicitly accept running tenant code without a fresh \
+             CRNG (lab harnesses only; this is unsafe for \
+             multi-tenant production)."
+                .into(),
+        ));
+    }
+    Ok(())
+}
+
 pub fn rewrite_config_for_fork_restore(config: &mut vm_core::VmConfig) {
     for forward in &mut config.port_forwards {
         forward.host_port = 0;
@@ -2532,20 +2558,10 @@ impl Hypervisor for KvmHypervisor {
         // `require_fork_entropy_seal = false` opt-out exists for lab
         // harnesses (unit tests, benches) that explicitly accept
         // running tenant code without a fresh CRNG.
-        if runtime.vsock.is_none() && config.require_fork_entropy_seal {
-            return Err(VmError::Backend(
-                "vm-kvm: post-fork entropy seal required, but this \
-                 snapshot/VM has no vsock channel to the guest-agent \
-                 (VmConfig::vsock_cid is None). Set VmConfig::vsock_cid \
-                 to a non-zero CID so the host can reach the guest-agent \
-                 over vsock and swap /dev/urandom + fork_id on every \
-                 fork, or set VmConfig::require_fork_entropy_seal = false \
-                 to explicitly accept running tenant code without a fresh \
-                 CRNG (lab harnesses only; this is unsafe for \
-                 multi-tenant production)."
-                    .into(),
-            ));
-        }
+        require_fork_entropy_seal_preflight(
+            config.require_fork_entropy_seal,
+            runtime.vsock.is_some(),
+        )?;
         let id = VmId::next();
         let thread = self.spawn_vcpu_thread(id, vcpu, &runtime);
         // G4 post-fork entropy and fork-id announcement, after the
@@ -3827,6 +3843,44 @@ fn kvm_segment_from_gdt(entry: u64, table_index: u8) -> kvm_segment {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preflight_refuses_seal_without_vsock() {
+        // Mirrors the config nanovm-fork-bench and any `VmConfig::default()`
+        // caller gets today: seal required, no vsock. Regression guard
+        // for the PR 429 hole the "Verify real KVM on the laptop"
+        // thread reported on main 1538c83.
+        let err = require_fork_entropy_seal_preflight(true, false)
+            .err()
+            .expect("seal=true, vsock=absent must fail");
+        let s = err.to_string();
+        assert!(s.contains("vsock_cid"), "error must name vsock_cid: {s}");
+        assert!(
+            s.contains("require_fork_entropy_seal"),
+            "error must name the opt-out: {s}"
+        );
+    }
+
+    #[test]
+    fn preflight_allows_seal_with_vsock() {
+        require_fork_entropy_seal_preflight(true, true)
+            .expect("seal=true, vsock=present must succeed");
+    }
+
+    #[test]
+    fn preflight_allows_opt_out_without_vsock() {
+        // Lab-harness opt-out — keeps nanovm-jvm-bench, snapshot
+        // boot tests etc green when they deliberately set
+        // `require_fork_entropy_seal = false`.
+        require_fork_entropy_seal_preflight(false, false)
+            .expect("seal=false, vsock=absent must succeed (lab opt-out)");
+    }
+
+    #[test]
+    fn preflight_allows_opt_out_with_vsock() {
+        require_fork_entropy_seal_preflight(false, true)
+            .expect("seal=false, vsock=present must succeed");
+    }
 
     #[test]
     fn rewrite_config_for_fork_restore_regenerates_sandbox_id() {
