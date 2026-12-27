@@ -278,6 +278,32 @@ restore-only, 20 alive for memory) so these are a floor, not p99 claims.
 | | per-fork RSS (20 alive) | 3.92 MiB (4010 KiB) |
 | | per-fork PSS (20 alive) | 0.68 MiB (694 KiB) |
 
+### Safe vs unsafe fork — Java warm snapshot (2026-12-27, izula, main `5b62eab`)
+
+Same host, same 2048 MiB warm snapshot, back-to-back runs.
+`--fork-mode safe` wires a vsock channel to the guest agent and
+keeps the G4 post-fork entropy seal required (production path).
+`--fork-mode unsafe-fast` opts the seal out (lab-only, raw
+`restore()` cost). Both used 3 warmup forks + 20 measured; the
+earlier §4 run had no warmup, so do not compare maxes across
+sections.
+
+| step | metric | value |
+|---|---|---|
+| `nanovm-jvm-bench --snapshot-at warm --forks 23 --warmup 3 --memory-mib 2048 --fork-mode safe` | restore p50 | **16.9 ms** |
+| | p95 / max | 94.4 / 94.4 ms |
+| | first measured fork (warmup #1) | 892 ms |
+| | G4 seal verifier exit code | 0 (sha1prng differs in every fork) |
+| `nanovm-jvm-bench … --fork-mode unsafe-fast` (same hw / snapshot) | restore p50 | 2.8 ms |
+| | restore max | 5.3 ms |
+
+First-HTTP-200 on the safe route is not in this table yet:
+`nanovm-jvm-bench` has no virtio-net or port-forward wiring, so a
+forked guest's HTTP endpoint is unreachable from the host. Adding
+a minimal port-proxy probe is tracked separately; without it the
+end-to-end "fork → first authenticated response" number cannot
+come from the production path.
+
 Per-fork PSS at 694 KiB is ~4× the 172 KiB headline from §3a. Suspected
 causes to investigate before republishing 172 KiB as the floor: agent
 initramfs size drift since §3a, kernel 7.2 vs the kernel §3a was run on,
