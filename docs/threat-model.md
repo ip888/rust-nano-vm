@@ -577,34 +577,65 @@ block; "Low" is hygiene.
   the probe's `tag=fork` lines arrive **150-300 ms after**
   `fork_id updated`. That is the window during which:
 
-  - `java.security.SecureRandom` instances backed by `NativePRNG`
-    are already safe — `NativePRNG` reads `/dev/urandom` on
-    every `nextBytes()` call, so the fresh kernel bytes carry
-    through immediately.
-  - `SHA1PRNG` and `DRBG` instances still hold the parent's
-    in-memory state until the ForkListener fires. Two forks
-    with the same provider therefore share RNG state for up to
-    ~300 ms, and if the application serves an HTTP request in
-    that window and derives a token or session ID from
-    `SHA1PRNG`/`DRBG`, two forks can produce identical outputs.
+  - **`NativePRNG` is not safe inside this window.** OpenJDK's
+    `sun.security.provider.NativePRNG` (same code path in JDK 11,
+    17, 21, 23) does **not** read `/dev/urandom` on every
+    `nextBytes()` call. It keeps a `nextBuffer` of
+    already-drawn bytes with `MAX_BUFFER_TIME = 100` ms (see
+    `NativePRNG.RandomIO.ensureBufferValid`, [OpenJDK
+    jdk21u/src/java.base/unix/classes/sun/security/provider/NativePRNG.java](https://github.com/openjdk/jdk21u/blob/master/src/java.base/unix/classes/sun/security/provider/NativePRNG.java)),
+    and each call XORs those buffered bytes with the output of
+    an internal SHA1PRNG `mixRandom` seeded once at init. A
+    snapshot taken while that buffer still has bytes gives every
+    fork the same buffer *and* the same `mixRandom` state, so the
+    first `nextBytes()` call in two forks within ~100 ms of the
+    last parent call returns **identical** output. After
+    `ensureBufferValid()` next re-reads `/dev/urandom` the bytes
+    diverge (kernel is reseeded), but the mixer stays shared
+    until the hook runs.
+  - `SHA1PRNG` and `DRBG` are no better: they hold the parent's
+    in-memory state until the ForkListener fires. Two forks with
+    the same provider share RNG state for up to ~300 ms.
+
+  Net effect: for the first few hundred ms post-fork, **any**
+  Java `SecureRandom` on this engine can emit duplicates between
+  forks if the application serves a request and derives a secret
+  from it. The reseeder's own `setSeed(fresh)` call fixes
+  NativePRNG's `mixRandom` via `getMixRandom().engineSetSeed`,
+  but that fix only lands after the hook runs.
+
+  **Outgoing work without a port.** The port-proxy gate below
+  only covers inbound HTTP. A scheduled task that runs during
+  the window (e.g. a `@Scheduled` cron that mints an API token
+  and pushes it to a queue, a `CommandLineRunner` that refreshes
+  a credential, a dependency's startup hook that generates a
+  pairing secret) also sits inside the window and is **not**
+  gated by the port. Applications that emit secrets to the
+  outside before `ApplicationReadyEvent` + the `ForkListener`
+  has run must handle that themselves — either register a
+  `ForkListener` that blocks the outgoing call on reseed
+  completion, or choose a reseed-gated code path.
 
   **Mitigation guidance for application authors** (mirrored in
   `clients/java-fork-hook-spring-boot-starter/README.md`):
-  prefer `NativePRNG` for anything on the hot path that feeds
-  an outbound response; for `SHA1PRNG`/`DRBG` consumers, register
-  an application `ForkListener` that gates request handling on
-  reseed completion, or shorten
-  `nanovm.fork-hook.poll-interval` for a tighter (but
-  non-zero) window.
+  until the port-proxy gate ships, register an application
+  `ForkListener` that holds request handling until
+  `SecureRandomReseeder` has run; the starter's
+  `nanovm.fork-hook.poll-interval` can also be shortened for a
+  tighter (but non-zero) window. Choosing a specific provider
+  is **not** a mitigation here — see the NativePRNG note above.
 
-  **Planned closure.** The honest fix is to gate the host-side
-  port-forward bind on a guest-side "hook done" RPC, so port
-  proxies only come up after the Java hook (or the guest-agent
-  equivalent for non-JVM workloads) confirms userspace
-  reseeding completed. Tracked as a follow-up under
-  `docs/fork-entropy-design.md`. The VMGenID virtio-mmio
-  follow-up remains planned for the kernel half as
-  defence-in-depth.
+  **Planned closure (release blocker).** The honest fix is to
+  gate the host-side port-forward bind on a guest-side
+  `FORK_HOOK_DONE` RPC (new), so port proxies only come up after
+  the Java hook (or the guest-agent equivalent for non-JVM
+  workloads) confirms userspace reseeding completed, with a
+  fail-closed timeout. `VmConfig` grows an `expect_fork_hook`
+  flag: `true` is the default for tenants that have a hook
+  (ports wait + fail closed on timeout); `false` lets a workload
+  without a hook still start (ports open after the kernel
+  reseed, as today). The VMGenID virtio-mmio follow-up remains
+  planned for the kernel half as defence-in-depth.
 
   **Deferred proofs.** First-HTTP-200 latency on the safe-fork
   route is still unmeasured: `nanovm-jvm-bench` has no virtio-net

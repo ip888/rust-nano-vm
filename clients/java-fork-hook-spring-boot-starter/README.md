@@ -85,35 +85,50 @@ and only then calls `SecureRandomReseeder`. Real-KVM measurement
 on 2026-12-27 showed the reseed completing 150–300 ms after
 `fork_id` updated.
 
-That window matters if your application can serve an HTTP request
-during those few hundred milliseconds **and** derives a secret
-(session ID, JWT, pairing token, CSRF nonce) from a `SecureRandom`:
+That window matters if your application can serve an HTTP
+request — or run a `@Scheduled` task, `CommandLineRunner`, or any
+other startup hook — during those few hundred milliseconds **and**
+derives a secret (session ID, JWT, pairing token, CSRF nonce) from
+a `SecureRandom`. Picking a specific provider is **not** enough:
 
-- `NativePRNG` reads `/dev/urandom` on every `nextBytes()` call,
-  so the fresh kernel bytes carry through immediately — this
-  provider is safe inside the window.
-- `SHA1PRNG` and `DRBG` keep in-memory state until the reseed
-  runs. Two forks that both serve a request before the watcher
+- `SHA1PRNG` and in-memory `DRBG` keep the parent's state until
+  the reseeder runs. Two forks that both draw before the hook
   fires can emit the same token.
+- `NativePRNG` (the JVM default on Linux) looks safe but is
+  **not** inside this window. OpenJDK's `NativePRNG` keeps a
+  `nextBuffer` of `/dev/urandom` bytes with a `MAX_BUFFER_TIME =
+  100 ms` reuse horizon, and XORs that buffer with an internal
+  SHA1PRNG `mixRandom` seeded once. A snapshot taken mid-buffer
+  gives every fork the same buffered bytes and the same mixer,
+  so the first `nextBytes()` call in two forks within ~100 ms of
+  the parent's last call can return **identical** output. The
+  reseeder's `setSeed()` call does fix NativePRNG's mixer, but
+  only once it runs.
 
 **Mitigations, strongest first:**
 
-1. Ensure any `SecureRandom` on the response path is `NativePRNG`
-   (the JVM default on Linux). Do not explicitly request
-   `SHA1PRNG` or an in-memory `DRBG` for request-serving code.
-2. Register an application `ForkListener` that flips a readiness
-   flag when `SecureRandomReseeder` runs, and have your request
-   filter wait on that flag for a bounded time (e.g. 500 ms)
-   before admitting traffic on freshly-forked instances.
-3. Shorten `nanovm.fork-hook.poll-interval` (e.g. `10ms`) if the
+1. Register an application `ForkListener` that flips a readiness
+   flag when it runs (your listener is invoked **after**
+   `SecureRandomReseeder` has reseeded every registered
+   `SecureRandom`). Have your request filter — and any
+   scheduled task that mints secrets — wait on that flag for a
+   bounded time (e.g. 500 ms) before admitting traffic or
+   emitting outbound work. This is the one mitigation that
+   covers both inbound HTTP and outbound jobs.
+2. Shorten `nanovm.fork-hook.poll-interval` (e.g. `10ms`) if the
    extra `stat(2)` per poll is acceptable — closes most of the
-   gap but does not eliminate it.
+   gap but does not eliminate it, and does not cover outbound
+   work that races the listener.
+3. Once the engine-side gate ships (below), the inbound HTTP
+   half is handled for you; the listener-based readiness gate
+   is still required for scheduled / startup-time work that
+   doesn't come through the port.
 
-The engine-side plan is to gate the host port proxy on a
-guest-agent "hook done" RPC so port proxies only bind after the
-starter confirms the reseed. That change sits outside this
-starter; tracked in `docs/threat-model.md` G4 and
-`docs/fork-entropy-design.md`.
+The engine-side plan is to gate the host port-forward bind on a
+guest-agent `FORK_HOOK_DONE` RPC so port proxies only bind after
+the starter confirms the reseed, with a fail-closed timeout.
+That change sits outside this starter; tracked in
+`docs/threat-model.md` G4 and `docs/fork-entropy-design.md`.
 
 ## What this starter does not do
 
