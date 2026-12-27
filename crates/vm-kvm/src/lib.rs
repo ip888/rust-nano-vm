@@ -3795,6 +3795,30 @@ fn dump_memory(guest_mem: &GuestMemoryMmap, mem_bytes: u64, path: &Path) -> VmRe
             .map_err(|e| VmError::Backend(format!("vm-kvm: write memory image: {e}")))?;
         off += n as u64;
     }
+    // Flush the backing file's data to disk before snapshot() returns.
+    //
+    // Without this, writeback happens asynchronously via the kernel's
+    // flusher thread. When a `restore()` runs seconds after the
+    // snapshot is "done", the first fork's MAP_PRIVATE page faults
+    // compete with that in-flight writeback for disk I/O — which
+    // dominated the first-fork reseed_rpc latency on the laptop
+    // (440–780 ms, dropping to ~115 ms when the bench slept 30 s
+    // between snapshot and restore; see PR #449 diagnostics).
+    //
+    // `sync_data` (fdatasync(2)) flushes data pages only, not file
+    // metadata — faster than `sync_all` and enough here because the
+    // file's size and inode are already committed by `File::create`'s
+    // containing directory, and restore() doesn't care about the
+    // mtime.
+    let t_sync = std::time::Instant::now();
+    file.sync_data()
+        .map_err(|e| VmError::Backend(format!("vm-kvm: sync memory image: {e}")))?;
+    if timing::enabled() {
+        eprintln!(
+            "nanovm-timing: span=snapshot phase=sync_data t_us={} mem_bytes={mem_bytes}",
+            t_sync.elapsed().as_micros(),
+        );
+    }
     Ok(())
 }
 
