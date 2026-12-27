@@ -422,11 +422,12 @@ poll is still worth doing; it just doesn't replace the gate.
 
 ### Three details that are easy to get wrong
 
-**a. Default on the Java path, opt-in in the engine.**
+**a. Opt-in in the engine; on by default at every Java-facing
+entry point (phase 4).**
 `VmConfig::expect_fork_hook` defaults to `false` so a
 `VmConfig::default()` call still works for lab harnesses
-(nanovm-fork-bench unsafe-fast, existing boot tests). Every
-Java-facing entry point flips it to `true`:
+(nanovm-fork-bench unsafe-fast, existing boot tests). In phase 4
+every Java-facing entry point will override to `true`:
 - `nanovm-jvm-bench`, `nanovm-java-demo`
 - `docs/java-cold-start-quickstart.md` worked examples
 - the control-plane producer in `crates/control-plane/src/api.rs`
@@ -441,11 +442,11 @@ Without binding the ack to a fork id, a `/run/nanovm/fork_hook_done`
 file that happens to live in the parent snapshot's
 `/run` tmpfs could fire as soon as the Java hook's watcher
 reads it in the fork, before the hook actually re-seeded in
-the fork. The ack file's content is the string
-`nanovm-fork-<vm-id>` for the current fork (the same id the
-host writes into `/run/nanovm/fork_id` through
-`post_fork_reseed`); the engine side verifies the
-`NotifyForkHookDone.fork_id` matches the id it just set, and
+the fork. The ack file's content is the current `fork_id` —
+the string `nanovm-fork-<vm-id>` that the host already writes
+into `/run/nanovm/fork_id` through `post_fork_reseed`. The
+engine side verifies that the arriving
+`NotifyForkHookDone.fork_id` matches the id it just set and
 rejects (keeps waiting) any that do not. The starter also
 removes any stale `fork_hook_done` on startup for defence in
 depth.

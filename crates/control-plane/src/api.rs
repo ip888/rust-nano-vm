@@ -169,7 +169,7 @@ impl TryFrom<CreateVmRequest> for VmConfig {
             // flip this to `true` together with the wait loop so
             // tenants get the safe route by default.
             expect_fork_hook: false,
-            fork_hook_timeout: core::time::Duration::from_secs(2),
+            fork_hook_timeout: vm_core::DEFAULT_FORK_HOOK_TIMEOUT,
         })
     }
 }
