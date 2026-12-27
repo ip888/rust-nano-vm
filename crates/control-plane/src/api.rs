@@ -162,6 +162,14 @@ impl TryFrom<CreateVmRequest> for VmConfig {
             network_policy: vm_core::GuestNetworkPolicy::default(),
             sandbox_id,
             require_fork_entropy_seal: true,
+            // Scaffolded for the FORK_HOOK_DONE gate (see
+            // docs/fork-entropy-design.md §7). The wait loop lands
+            // in a follow-up PR; until it does, `false` keeps
+            // current behaviour. The control-plane producer will
+            // flip this to `true` together with the wait loop so
+            // tenants get the safe route by default.
+            expect_fork_hook: false,
+            fork_hook_timeout: vm_core::DEFAULT_FORK_HOOK_TIMEOUT,
         })
     }
 }

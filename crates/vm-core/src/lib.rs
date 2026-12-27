@@ -163,11 +163,50 @@ pub struct VmConfig {
         serde(default = "default_require_fork_entropy_seal")
     )]
     pub require_fork_entropy_seal: bool,
+
+    /// Wait, after the kernel-side post-fork reseed, for a
+    /// guest-initiated `NotifyForkHookDone` RPC carrying the current
+    /// fork_id, and only open port-forward listeners after that ack
+    /// (or fail-closed on timeout). Default `false` so existing lab
+    /// harnesses keep working; Java-facing entry points
+    /// (`nanovm-jvm-bench`, `nanovm-java-demo`, the control-plane
+    /// VM producer) **will** flip it to `true` in phase 4 of
+    /// `docs/fork-entropy-design.md` §7 so a new user gets the safe
+    /// route by default. Today this flag only reserves the field;
+    /// the engine does not yet wait.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub expect_fork_hook: bool,
+
+    /// Fail-closed deadline for the `expect_fork_hook` wait. Ignored
+    /// when `expect_fork_hook == false`. Default is
+    /// `DEFAULT_FORK_HOOK_TIMEOUT` (2 seconds): ~20× the measured
+    /// 150-300 ms reseed completion window and well under
+    /// `restore()`'s own startup budget.
+    ///
+    /// **Serialized shape.** Serde's default `Duration` impl writes
+    /// `{"secs": <u64>, "nanos": <u32>}`. There is no human-readable
+    /// shorthand today; a JSON payload must therefore spell the
+    /// value as `{"secs": 2, "nanos": 0}`, not `"2s"`. This will be
+    /// revisited together with the control-plane HTTP surface in
+    /// phase 4; SDK consumers that need `"2s"`-style input should
+    /// translate at the SDK boundary for now.
+    #[cfg_attr(feature = "serde", serde(default = "default_fork_hook_timeout"))]
+    pub fork_hook_timeout: core::time::Duration,
 }
+
+/// Single source of truth for the `fork_hook_timeout` default so
+/// the serde-missing-field path and the Rust `::default()` path
+/// cannot drift.
+pub const DEFAULT_FORK_HOOK_TIMEOUT: core::time::Duration = core::time::Duration::from_secs(2);
 
 #[cfg(feature = "serde")]
 fn default_require_fork_entropy_seal() -> bool {
     true
+}
+
+#[cfg(feature = "serde")]
+fn default_fork_hook_timeout() -> core::time::Duration {
+    DEFAULT_FORK_HOOK_TIMEOUT
 }
 
 /// A guest TCP port requested by the VM configuration.
@@ -270,6 +309,8 @@ impl Default for VmConfig {
             network_policy: GuestNetworkPolicy::default(),
             sandbox_id: None,
             require_fork_entropy_seal: true,
+            expect_fork_hook: false,
+            fork_hook_timeout: DEFAULT_FORK_HOOK_TIMEOUT,
         }
     }
 }
@@ -695,6 +736,39 @@ mod tests {
         let cfg: VmConfig = serde_json::from_str(minimal)
             .expect("legacy VmConfig payload should still deserialize");
         assert!(cfg.require_fork_entropy_seal);
+        // FORK_HOOK_DONE gate scaffolding (phase 1): a legacy
+        // payload that predates the fields must default to the safe
+        // shape — gate off, so an upgrade does not silently turn a
+        // never-sent ack into a `restore()` timeout, and the timeout
+        // matches the constant that the Rust `::default()` path uses.
+        assert!(!cfg.expect_fork_hook);
+        assert_eq!(cfg.fork_hook_timeout, DEFAULT_FORK_HOOK_TIMEOUT);
+    }
+
+    #[cfg(feature = "serde")]
+    #[test]
+    fn vm_config_serde_fork_hook_fields_round_trip() {
+        // Pins the ugly `{secs,nanos}` serialized shape — if a
+        // future change adds a human-readable `"2s"` form, this
+        // test must be updated in lockstep so SDK authors know
+        // which shape is accepted.
+        let payload = r#"{
+            "vcpus": 1,
+            "memory_mib": 128,
+            "kernel": null,
+            "flat_binary": null,
+            "initrd": null,
+            "rootfs": null,
+            "cmdline": "",
+            "vsock_cid": null,
+            "snapshot_dir": null,
+            "net_backend": "Mock",
+            "expect_fork_hook": true,
+            "fork_hook_timeout": {"secs": 5, "nanos": 0}
+        }"#;
+        let cfg: VmConfig = serde_json::from_str(payload).unwrap();
+        assert!(cfg.expect_fork_hook);
+        assert_eq!(cfg.fork_hook_timeout, core::time::Duration::from_secs(5));
     }
 
     #[cfg(feature = "serde")]
