@@ -76,6 +76,45 @@ developer laptop), the watcher runs harmlessly and never fires — the file is
 simply never present, so no fork event is observed. The starter never errors
 out on that case.
 
+## Post-fork SecureRandom reseed window
+
+The engine opens the fork's port-forward listeners as soon as
+`/dev/urandom` and `/run/nanovm/fork_id` are fresh. The watcher
+observes the file change asynchronously — by default every 50 ms —
+and only then calls `SecureRandomReseeder`. Real-KVM measurement
+on 2026-12-27 showed the reseed completing 150–300 ms after
+`fork_id` updated.
+
+That window matters if your application can serve an HTTP request
+during those few hundred milliseconds **and** derives a secret
+(session ID, JWT, pairing token, CSRF nonce) from a `SecureRandom`:
+
+- `NativePRNG` reads `/dev/urandom` on every `nextBytes()` call,
+  so the fresh kernel bytes carry through immediately — this
+  provider is safe inside the window.
+- `SHA1PRNG` and `DRBG` keep in-memory state until the reseed
+  runs. Two forks that both serve a request before the watcher
+  fires can emit the same token.
+
+**Mitigations, strongest first:**
+
+1. Ensure any `SecureRandom` on the response path is `NativePRNG`
+   (the JVM default on Linux). Do not explicitly request
+   `SHA1PRNG` or an in-memory `DRBG` for request-serving code.
+2. Register an application `ForkListener` that flips a readiness
+   flag when `SecureRandomReseeder` runs, and have your request
+   filter wait on that flag for a bounded time (e.g. 500 ms)
+   before admitting traffic on freshly-forked instances.
+3. Shorten `nanovm.fork-hook.poll-interval` (e.g. `10ms`) if the
+   extra `stat(2)` per poll is acceptable — closes most of the
+   gap but does not eliminate it.
+
+The engine-side plan is to gate the host port proxy on a
+guest-agent "hook done" RPC so port proxies only bind after the
+starter confirms the reseed. That change sits outside this
+starter; tracked in `docs/threat-model.md` G4 and
+`docs/fork-entropy-design.md`.
+
 ## What this starter does not do
 
 - It does not touch `java.util.Random` / `ThreadLocalRandom` — those are not

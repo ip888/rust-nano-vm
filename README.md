@@ -2,23 +2,29 @@
 
 > Sub-second cold-start and fork for enterprise Java workloads.
 > KVM-based microVM snapshot/restore + MAP_PRIVATE fork-many.
-> **Spring Petclinic warm restore on commodity hardware: `hv.restore()` in
-> ~3–4 ms (p50), time-to-`/vets.html` HTTP-200 in ~200 ms (p50). A fresh
-> boot of the same workload is ~67-71 s on the same class of host (67 s in
-> BENCHMARKS §4, 70.9 s on izula in §5); the warm restore is
-> the end-to-end path. ~0.7 MiB PSS per idle fork (`nanovm-fork-bench`,
-> 128 MiB agent VM, 20 forks alive). Any JDK, any Linux + KVM host,
-> independent of your database and your cloud.**
+> **Spring Petclinic warm restore on commodity hardware: safe fork
+> (G4 entropy seal held, production path) `hv.restore()` in
+> **~17 ms (p50)** / max 94 ms on `nanovm-jvm-bench`, 2048 MiB,
+> 20 forks after 3 warmups. Lab unsafe-fast baseline (seal off) is
+> 2.8 ms (p50) — same snapshot — kept honest for engine-level
+> comparison only. A fresh boot of the same workload is ~67-71 s on
+> the same class of host, so the warm restore shows the real win.
+> ~0.7 MiB PSS per idle fork (`nanovm-fork-bench`, 128 MiB agent
+> VM, 20 forks alive). Any JDK, any Linux + KVM host, independent
+> of your database and your cloud.**
 > ([measured benchmarks](BENCHMARKS.md) ·
 > [Java quickstart](docs/java-cold-start-quickstart.md) ·
 > [vs CRaC / SnapStart / Leyden / GraalVM](docs/java-vs-crac-snapstart-leyden.md))
 >
-> _Numbers above are from a 2026-12-26 laptop run on `izula` (Intel Core
-> i5-5250U @ 1.60 GHz, 4 CPUs, 7.7 GiB RAM, Linux 7.2.11-arch1-1). Small
-> sample sizes (3 forks for the HTTP path, 10 for restore-only, 20 alive
-> for memory); treat them as a reproducible floor on commodity hardware,
-> not a p99 guarantee. Reproduce on your own hardware before quoting
-> anything publicly — see [BENCHMARKS.md §Caveats](BENCHMARKS.md)._
+> _Latest safe-fork numbers from a 2026-12-27 laptop run on `izula`
+> (Intel Core i5-5250U @ 1.60 GHz, 4 CPUs, 7.7 GiB RAM, Linux
+> 7.2.11-arch1-1) on main `5b62eab`. First measured fork after the
+> snapshot still costs ~892 ms (JIT + de-mmap warmup), hence the 3
+> warmup forks before the reported p50. First-HTTP-200 on the safe
+> route is unmeasured until the bench gets a port-forward probe (it
+> runs on vsock today). Reproduce on your own hardware before
+> quoting anything publicly — see
+> [BENCHMARKS.md §Caveats](BENCHMARKS.md)._
 
 [![License: Apache-2.0 OR MIT](https://img.shields.io/badge/license-Apache--2.0_OR_MIT-blue.svg)](#license)
 [![Rust](https://img.shields.io/badge/rust-1.94+-orange.svg)](rust-toolchain.toml)
@@ -33,9 +39,13 @@ copies from it in milliseconds using MAP_PRIVATE copy-on-write memory.
 The primitives are DB-agnostic and framework-agnostic. The current
 enterprise product line targets **JVM cold-start**:
 
-- **Spring Boot cold-start: 67 s → 3 ms** — measured on Spring
-  Petclinic (section 4 of BENCHMARKS.md). Snapshot a warmed
-  ApplicationContext after JIT, fork on demand.
+- **Spring Boot cold-start: 67 s → ~17 ms on the safe-fork
+  path** — measured on Spring Petclinic (section 5 of
+  BENCHMARKS.md, 2026-12-27). Snapshot a warmed
+  ApplicationContext after JIT, fork on demand with the G4
+  post-fork entropy seal held. The lab-only unsafe-fast mode is
+  faster (~3 ms) but ships no entropy guarantee; the production
+  path is the ~17 ms number.
 - **CI integration-test boot: 10–60 s per test class → ~200 ms** — fork the
   warmed context per `@SpringBootTest` class.
 - **Kubernetes HPA scale-out** (Horizontal Pod Autoscaler): sub-second

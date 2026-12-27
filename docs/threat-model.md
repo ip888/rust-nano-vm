@@ -466,7 +466,8 @@ block; "Low" is hygiene.
   wrong-filter kill in production. The flip will come in a
   follow-up PR once the self-hosted KVM runner is in place.
 - **G4 — No post-fork entropy injection and no post-fork
-  secret-rotation hook.** _Status: **partially mitigated** (moves
+  secret-rotation hook.** _Status: **kernel randomness mitigated;
+  userspace SecureRandom reseed window documented below** (moves
   to Medium)._ The mechanism landed in [PR #352](https://github.com/ip888/rust-nano-vm/pull/352):
   vsock RPCs `ReseedEntropy` + `NotifyFork`; guest-agent writes
   host-sourced entropy into `/dev/urandom` and forces a CRNG
@@ -554,13 +555,65 @@ block; "Low" is hygiene.
   for the full design. Section 6.4 remains the tenant contract
   until both land and are verified on real KVM.
 
-  **What slice 2 still needs real KVM to prove.** The design
-  and the unit tests cover the host-side state machine, but the
-  end-to-end proof — that `two_forks_see_different_urandom_bytes`
-  passes on a warm snapshot, and that the agent reconnects after
-  the TRANSPORT_RESET event — must run on Ihor's laptop (no
-  `/dev/kvm` in the sandbox container or CI). That hand-off is
-  tracked in the thread "Verify real KVM on the laptop".
+  **Real-KVM proof (2026-12-27).** The verifier
+  `tools/java-rootfs-entropy-probe-verify.sh` on main `5b62eab`
+  returned exit 0 against the entropy-probe initramfs. sha1prng
+  first 16 hex digits: initial `4f56e1b930b46fe2`, fork 2
+  `275f8b0b52ecb385`, fork 3 `7bbadddbe338d92a`; the default
+  (NativePRNG) provider also differs in each fork. All 23 forks
+  of the timing run were reseeded without error. The kernel
+  half of G4 (fresh `/dev/urandom` + fresh `fork_id` per fork,
+  fail-closed when absent) is verified end-to-end.
+
+  **Userspace SecureRandom reseed window (open).** The engine
+  opens port-forward listeners **immediately after**
+  `post_fork_reseed` succeeds (`vm-kvm/src/lib.rs:2738-2747`),
+  i.e. once `/dev/urandom` is fresh and `/run/nanovm/fork_id`
+  has been updated. The Java hook (`clients/java-fork-hook`) is
+  guest-side and polls `/run/nanovm/fork_id` every 50 ms (the
+  starter's default, `nanovm.fork-hook.poll-interval`), then
+  runs `SecureRandomReseeder` across every registered
+  `SecureRandom` bean. Real-KVM measurement on 2026-12-27 showed
+  the probe's `tag=fork` lines arrive **150-300 ms after**
+  `fork_id updated`. That is the window during which:
+
+  - `java.security.SecureRandom` instances backed by `NativePRNG`
+    are already safe — `NativePRNG` reads `/dev/urandom` on
+    every `nextBytes()` call, so the fresh kernel bytes carry
+    through immediately.
+  - `SHA1PRNG` and `DRBG` instances still hold the parent's
+    in-memory state until the ForkListener fires. Two forks
+    with the same provider therefore share RNG state for up to
+    ~300 ms, and if the application serves an HTTP request in
+    that window and derives a token or session ID from
+    `SHA1PRNG`/`DRBG`, two forks can produce identical outputs.
+
+  **Mitigation guidance for application authors** (mirrored in
+  `clients/java-fork-hook-spring-boot-starter/README.md`):
+  prefer `NativePRNG` for anything on the hot path that feeds
+  an outbound response; for `SHA1PRNG`/`DRBG` consumers, register
+  an application `ForkListener` that gates request handling on
+  reseed completion, or shorten
+  `nanovm.fork-hook.poll-interval` for a tighter (but
+  non-zero) window.
+
+  **Planned closure.** The honest fix is to gate the host-side
+  port-forward bind on a guest-side "hook done" RPC, so port
+  proxies only come up after the Java hook (or the guest-agent
+  equivalent for non-JVM workloads) confirms userspace
+  reseeding completed. Tracked as a follow-up under
+  `docs/fork-entropy-design.md`. The VMGenID virtio-mmio
+  follow-up remains planned for the kernel half as
+  defence-in-depth.
+
+  **Deferred proofs.** First-HTTP-200 latency on the safe-fork
+  route is still unmeasured: `nanovm-jvm-bench` has no virtio-net
+  or port-forward wiring today. Adding a minimal HTTP probe
+  through the port proxy is tracked separately so the measurement
+  comes from the production path, not a synthetic agent-only
+  loop. See "Verify real KVM on the laptop" for the standing
+  laptop checks (the agent reconnect after TRANSPORT_RESET is
+  also covered there).
 - **G15 — Auth-off mode grants anonymous callers `Admin`.**
   _Status: **RESOLVED** by [PR #351](https://github.com/ip888/rust-nano-vm/pull/351) (merged 2026-12-23)._
   When `NANOVM_API_TOKENS` is empty (common for local dev, and the
