@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: Apache-2.0 OR MIT */
 package app.nanovm.forkhook.springboot;
 
+import app.nanovm.forkhook.ForkHookDoneWriter;
 import app.nanovm.forkhook.ForkIdWatcher;
 import app.nanovm.forkhook.SecureRandomReseeder;
 import java.time.Duration;
@@ -45,6 +46,17 @@ public class NanoVmForkHookProperties {
      */
     private boolean autoRegisterSecureRandomBeans = true;
 
+    /**
+     * Path of the ack file written by {@link ForkHookDoneWriter} after every earlier {@link
+     * app.nanovm.forkhook.ForkListener} has returned. Defaults to {@link
+     * ForkHookDoneWriter#DEFAULT_PATH} ({@code /run/nanovm/fork_hook_done}). The {@code
+     * -Dnanovm.forkHookDonePath} system property, when set, wins over this value and over anything
+     * in {@code application.properties} / {@code application.yml}; setting both is confusing, so
+     * pick one. The host-side engine polls this file as part of the {@code WaitForForkHookDone} RPC
+     * (see {@code docs/fork-entropy-design.md} §7).
+     */
+    private String forkHookDonePath;
+
     public boolean isEnabled() {
         return enabled;
     }
@@ -75,5 +87,13 @@ public class NanoVmForkHookProperties {
 
     public void setAutoRegisterSecureRandomBeans(boolean autoRegisterSecureRandomBeans) {
         this.autoRegisterSecureRandomBeans = autoRegisterSecureRandomBeans;
+    }
+
+    public String getForkHookDonePath() {
+        return forkHookDonePath;
+    }
+
+    public void setForkHookDonePath(String forkHookDonePath) {
+        this.forkHookDonePath = forkHookDonePath;
     }
 }

@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: Apache-2.0 OR MIT */
 package app.nanovm.forkhook.springboot;
 
+import app.nanovm.forkhook.ForkHookDoneWriter;
 import app.nanovm.forkhook.ForkIdWatcher;
 import app.nanovm.forkhook.ForkListener;
 import app.nanovm.forkhook.SecureRandomReseeder;
@@ -48,20 +49,49 @@ public class NanoVmForkHookAutoConfiguration {
         return reseeder;
     }
 
+    @Bean
+    @ConditionalOnMissingBean
+    public ForkHookDoneWriter nanoVmForkHookDoneWriter(NanoVmForkHookProperties props) {
+        Path ackPath;
+        String override = System.getProperty("nanovm.forkHookDonePath");
+        if (override != null) {
+            ackPath = Path.of(override);
+        } else if (props.getForkHookDonePath() != null && !props.getForkHookDonePath().isBlank()) {
+            ackPath = Path.of(props.getForkHookDonePath());
+        } else {
+            ackPath = Path.of(ForkHookDoneWriter.DEFAULT_PATH);
+        }
+        ForkHookDoneWriter writer = new ForkHookDoneWriter(ackPath);
+        // Clear any ack that already sits in /run/nanovm/ when this JVM starts.
+        // Runs once in the parent JVM before the first snapshot; the guest-agent
+        // handler's per-fork_id match is the real guard against stale acks on
+        // the child side.
+        writer.removeStaleAck();
+        return writer;
+    }
+
     @Bean(destroyMethod = "close")
     @ConditionalOnMissingBean
     public ForkIdWatcher nanoVmForkIdWatcher(
             NanoVmForkHookProperties props,
             SecureRandomReseeder reseeder,
+            ForkHookDoneWriter doneWriter,
             ObjectProvider<ForkListener> listeners) {
         ForkIdWatcher watcher = buildWatcher(props);
+        // Order matters: reseeder first (actually refreshes SecureRandom),
+        // user-declared listeners next (they may depend on the reseeded PRNG),
+        // ForkHookDoneWriter LAST so the host-side gate only opens once every
+        // earlier listener has returned. See `docs/fork-entropy-design.md` §7.
         watcher.addListener(reseeder);
-        // SecureRandomReseeder implements ForkListener and is itself a bean in
-        // this auto-configuration, so the ObjectProvider stream below will
-        // return it alongside any user-declared ForkListener beans. Filter it
-        // out to avoid registering the reseeder twice and firing every reseed
-        // a second time per fork.
-        listeners.orderedStream().filter(l -> l != reseeder).forEach(watcher::addListener);
+        // SecureRandomReseeder and ForkHookDoneWriter both implement ForkListener
+        // and are themselves beans in this auto-configuration, so the
+        // ObjectProvider stream below returns them alongside any user-declared
+        // ForkListener beans. Filter them out to avoid registering them twice.
+        listeners
+                .orderedStream()
+                .filter(l -> l != reseeder && l != doneWriter)
+                .forEach(watcher::addListener);
+        watcher.addListener(doneWriter);
         return watcher;
     }
 
