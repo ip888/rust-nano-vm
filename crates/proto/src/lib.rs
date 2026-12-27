@@ -204,10 +204,13 @@ pub enum RequestBody {
         /// `fork_hook_done` file left in the parent's `/run` tmpfs
         /// cannot open the port.
         fork_id: String,
-        /// Fail-closed deadline, in milliseconds. The agent's own
-        /// deadline sits a few hundred ms inside this so the host-side
-        /// response arrives before the host's `fork_hook_timeout`
-        /// expires.
+        /// Fail-closed deadline, in milliseconds. The host should
+        /// set this a few hundred ms inside its own
+        /// `fork_hook_timeout` so the agent's reply (or its own
+        /// timeout error) arrives before the host-side deadline
+        /// fires. Capped at 60_000 ms by the agent to defeat a
+        /// client bug pinning a thread; phase-4 timeouts sit around
+        /// a couple of seconds.
         timeout_ms: u64,
     },
 }
