@@ -32,11 +32,37 @@ fi
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 BASE_DIR="${SCRIPT_DIR}/java-rootfs"
+WORKSPACE_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 WORK_DIR="$(mktemp -d)"
 trap 'rm -rf "${WORK_DIR}"' EXIT
 
+# Build nanovm-agent against the REAL workspace root here, BEFORE
+# we copy the rootfs tree into WORK_DIR. The copied build.sh would
+# resolve WORKSPACE_ROOT from its own location inside /tmp/tmp.XXXX
+# and `cargo build` would fail with "no Cargo.toml at /". Building
+# it here, then handing build.sh a pre-placed cache/nanovm-agent
+# with SKIP_AGENT_BUILD=1, keeps the probe rootfs on the same safe
+# path as the production rootfs (PR 431).
+AGENT_TARGET="x86_64-unknown-linux-musl"
+AGENT_TARGET_DIR="${CARGO_TARGET_DIR:-${WORKSPACE_ROOT}/target}"
+AGENT_BIN="${AGENT_TARGET_DIR}/${AGENT_TARGET}/release/nanovm-agent"
+echo "➜ [probe] building nanovm-agent (${AGENT_TARGET}, release)"
+(
+    cd "${WORKSPACE_ROOT}"
+    rustup target add "${AGENT_TARGET}" >/dev/null 2>&1 || true
+    cargo build --release -p guest-agent --target "${AGENT_TARGET}"
+)
+if [[ ! -x "${AGENT_BIN}" ]]; then
+    echo "✗ nanovm-agent binary not found at ${AGENT_BIN}" >&2
+    exit 2
+fi
+
 echo "➜ staging entropy-probe build in ${WORK_DIR}"
 cp -R "${BASE_DIR}/." "${WORK_DIR}/"
+# Hand the pre-built agent to the copied build.sh, which will keep
+# its hands off step 1b because of SKIP_AGENT_BUILD below.
+mkdir -p "${WORK_DIR}/cache"
+install -m 0755 "${AGENT_BIN}" "${WORK_DIR}/cache/nanovm-agent"
 # Drop the probe jar into the build context under the name the
 # generated Dockerfile expects.
 cp "${PROBE_JAR_IN}" "${WORK_DIR}/app.jar"
@@ -73,6 +99,9 @@ PY
 # Keep the build cache dir separate so a Petclinic cache still works
 # alongside this.
 export SKIP_EXT4="${SKIP_EXT4:-1}"
+# Agent is already staged; skip the cargo build that build.sh would
+# otherwise try from inside /tmp/tmp.XXXX (where no Cargo.toml lives).
+export SKIP_AGENT_BUILD=1
 mkdir -p "${BASE_DIR}/cache-entropy-probe"
 pushd "${WORK_DIR}" > /dev/null
 ./build.sh
