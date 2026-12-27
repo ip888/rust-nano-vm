@@ -184,11 +184,14 @@ pub fn rewrite_config_for_fork_restore(config: &mut vm_core::VmConfig) {
 /// Refuses a fork restore when the caller asks for the post-fork
 /// entropy seal (`VmConfig::require_fork_entropy_seal = true`, the
 /// default) but the VM has no vsock channel to the guest-agent.
-/// Pure function, `/dev/kvm`-free so the rule is unit-testable;
-/// `restore()` applies it before spawning the vCPU.
+/// Same check for the userspace fork-hook gate
+/// (`VmConfig::expect_fork_hook = true`), which also runs its wait
+/// over vsock. Pure function, `/dev/kvm`-free so the rule is
+/// unit-testable; `restore()` applies it before spawning the vCPU.
 #[cfg(any(feature = "kvm", test))]
 pub(crate) fn require_fork_entropy_seal_preflight(
     seal_required: bool,
+    expect_fork_hook: bool,
     vsock_present: bool,
 ) -> vm_core::VmResult<()> {
     if seal_required && !vsock_present {
@@ -202,6 +205,20 @@ pub(crate) fn require_fork_entropy_seal_preflight(
              to explicitly accept running tenant code without a fresh \
              CRNG (lab harnesses only; this is unsafe for \
              multi-tenant production)."
+                .into(),
+        ));
+    }
+    if expect_fork_hook && !vsock_present {
+        return Err(vm_core::VmError::Backend(
+            "vm-kvm: userspace fork-hook gate requested \
+             (VmConfig::expect_fork_hook = true), but this snapshot/VM \
+             has no vsock channel to the guest-agent \
+             (VmConfig::vsock_cid is None). The gate's \
+             WaitForForkHookDone RPC cannot be delivered without a \
+             vsock backend. Set VmConfig::vsock_cid to a non-zero CID, \
+             or set VmConfig::expect_fork_hook = false to explicitly \
+             accept running tenant code without a userspace PRNG \
+             reseed confirmation."
                 .into(),
         ));
     }
@@ -848,6 +865,52 @@ fn post_fork_reseed(backend: &VsockBackend, fork_id: &str) -> VmResult<u64> {
         }
         other => Err(VmError::Backend(format!(
             "vm-kvm: unexpected notify_fork response: {other:?}"
+        ))),
+    }
+}
+
+/// Block on the guest-agent until the userspace fork hook has
+/// written its "reseed done" ack for `fork_id`, or until
+/// `timeout` elapses. Returns the number of bytes in the reply
+/// payload (zero for `ForkHookDone`, kept for symmetry with
+/// [`post_fork_reseed`]).
+///
+/// See `docs/fork-entropy-design.md` §7 for the full gate design
+/// and `RequestBody::WaitForForkHookDone` for the on-wire shape.
+/// The host passes `timeout` as the agent's `timeout_ms` and waits
+/// an extra 500 ms on its own RPC read, so the agent's reply
+/// (success or `Timeout` RpcError) arrives before the host-side
+/// deadline fires. The agent caps `timeout_ms` at 60 s internally,
+/// so for very long host timeouts the agent's own timeout fires
+/// first, surfaces here, and `restore()` fails closed.
+#[cfg(feature = "kvm")]
+fn wait_for_fork_hook(
+    backend: &VsockBackend,
+    fork_id: &str,
+    timeout: std::time::Duration,
+) -> VmResult<()> {
+    use std::time::Duration;
+
+    // Host-side RPC timeout sits a little past the agent's
+    // deadline, so the agent's own reply (success or Timeout
+    // RpcError) arrives before the host-side read deadline
+    // fires. `saturating_add` to defeat a pathological
+    // Duration::MAX in `fork_hook_timeout`.
+    let host_timeout = timeout.saturating_add(Duration::from_millis(500));
+    let timeout_ms = u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX);
+
+    let body = rpc_oneshot(
+        backend,
+        proto::RequestBody::WaitForForkHookDone {
+            fork_id: fork_id.to_string(),
+            timeout_ms,
+        },
+        host_timeout,
+    )?;
+    match body {
+        proto::ResponseBody::ForkHookDone => Ok(()),
+        other => Err(VmError::Backend(format!(
+            "vm-kvm: unexpected wait_for_fork_hook_done response: {other:?}"
         ))),
     }
 }
@@ -2667,6 +2730,7 @@ impl Hypervisor for KvmHypervisor {
         // running tenant code without a fresh CRNG.
         require_fork_entropy_seal_preflight(
             config.require_fork_entropy_seal,
+            config.expect_fork_hook,
             runtime.vsock.is_some(),
         )?;
         let id = VmId::next();
@@ -2728,13 +2792,56 @@ impl Hypervisor for KvmHypervisor {
         } else {
             timing.mark("reseed_skipped");
         }
-        // Reseed has succeeded (or has been explicitly opted out of).
-        // Only now do we bind the port-forward listeners: a tenant
-        // service in the fork becomes externally reachable strictly
-        // after its `/dev/urandom` has been re-seeded, closing the
-        // window where a TLS or token service could answer with
-        // keys derived from a stale CRNG. (Reapply of PR #392
-        // follow-up that was dropped by the squash.)
+        // After the kernel-side reseed (above), optionally wait for
+        // the guest's userspace fork hook to confirm it has
+        // refreshed any in-process entropy pools (e.g. the JVM's
+        // `SecureRandom`). The kernel reseed closes the CRNG
+        // window; the userspace reseed closes the window where a
+        // language-level PRNG can serve pre-snapshot bytes.
+        //
+        // Gated on `cfg.expect_fork_hook`: a guest that carries
+        // no fork hook would time out on every fork. Templates
+        // and bench binaries that ship a hook flip this on at the
+        // entry point. See `docs/fork-entropy-design.md` §7.
+        if config.expect_fork_hook {
+            if let Some(backend) = runtime.vsock.clone() {
+                let fork_id = format!("nanovm-fork-{}", id.0);
+                if let Err(e) = wait_for_fork_hook(&backend, &fork_id, config.fork_hook_timeout) {
+                    let serial_tail = Self::drain_serial_tail(&runtime, 16 * 1024);
+                    Self::shutdown_runtime(thread, runtime, self.kick_signal);
+                    return Err(VmError::Backend(format!(
+                        "vm-kvm: fork-hook gate failed, restore aborted: {e}\n\
+                         expect_fork_hook=true fork_hook_timeout={:?} fork_id={fork_id}\n\
+                         --- guest serial (last {serial_len} bytes) ---\n{serial}--- end guest serial ---",
+                        config.fork_hook_timeout,
+                        serial_len = serial_tail.len(),
+                        serial = String::from_utf8_lossy(&serial_tail),
+                    )));
+                }
+                timing.mark("fork_hook_done");
+            } else {
+                // expect_fork_hook=true with no vsock is a
+                // producer-side bug: the guest cannot possibly
+                // ack. Fail closed rather than silently opening
+                // port-forward on stale userspace entropy.
+                Self::shutdown_runtime(thread, runtime, self.kick_signal);
+                return Err(VmError::Backend(
+                    "vm-kvm: expect_fork_hook=true but runtime.vsock is None; \
+                     a userspace fork hook cannot ack without a vsock backend"
+                        .into(),
+                ));
+            }
+        }
+        // Reseed (and, where requested, the userspace hook) has
+        // succeeded, or has been explicitly opted out of. Only
+        // now do we bind the port-forward listeners: a tenant
+        // service in the fork becomes externally reachable
+        // strictly after its `/dev/urandom` has been re-seeded
+        // and any in-process PRNG hook has refreshed, closing
+        // the window where a TLS or token service could answer
+        // with keys derived from a stale CRNG or stale
+        // `SecureRandom`. (Reapply of PR #392 follow-up that
+        // was dropped by the squash.)
         #[cfg(feature = "virtio-net-smoltcp")]
         {
             match Self::build_port_proxies(&config, &runtime.net_smoltcp) {
@@ -3962,7 +4069,7 @@ mod tests {
         // caller gets today: seal required, no vsock. Regression guard
         // for the PR 429 hole the "Verify real KVM on the laptop"
         // thread reported on main 1538c83.
-        let err = require_fork_entropy_seal_preflight(true, false)
+        let err = require_fork_entropy_seal_preflight(true, false, false)
             .expect_err("seal=true, vsock=absent must fail");
         assert!(
             matches!(err, vm_core::VmError::Backend(_)),
@@ -3979,7 +4086,7 @@ mod tests {
 
     #[test]
     fn preflight_allows_seal_with_vsock() {
-        require_fork_entropy_seal_preflight(true, true)
+        require_fork_entropy_seal_preflight(true, false, true)
             .expect("seal=true, vsock=present must succeed");
     }
 
@@ -3988,14 +4095,39 @@ mod tests {
         // Lab-harness opt-out — keeps nanovm-jvm-bench, snapshot
         // boot tests etc green when they deliberately set
         // `require_fork_entropy_seal = false`.
-        require_fork_entropy_seal_preflight(false, false)
+        require_fork_entropy_seal_preflight(false, false, false)
             .expect("seal=false, vsock=absent must succeed (lab opt-out)");
     }
 
     #[test]
     fn preflight_allows_opt_out_with_vsock() {
-        require_fork_entropy_seal_preflight(false, true)
+        require_fork_entropy_seal_preflight(false, false, true)
             .expect("seal=false, vsock=present must succeed");
+    }
+
+    #[test]
+    fn preflight_refuses_fork_hook_without_vsock() {
+        // The WaitForForkHookDone RPC is delivered over vsock; a
+        // producer that asks for the gate but ships no vsock
+        // backend is a config bug. Must fail closed at create_vm /
+        // restore time, not open the port-forward on stale
+        // userspace entropy.
+        let err = require_fork_entropy_seal_preflight(false, true, false)
+            .expect_err("expect_fork_hook=true, vsock=absent must fail");
+        assert!(matches!(err, vm_core::VmError::Backend(_)));
+        let s = err.to_string();
+        assert!(s.contains("fork-hook"), "error must name fork-hook: {s}");
+        assert!(s.contains("vsock_cid"), "error must name vsock_cid: {s}");
+        assert!(
+            s.contains("expect_fork_hook"),
+            "error must name the opt-out field: {s}"
+        );
+    }
+
+    #[test]
+    fn preflight_allows_fork_hook_with_vsock() {
+        require_fork_entropy_seal_preflight(true, true, true)
+            .expect("seal=true, expect_fork_hook=true, vsock=present must succeed");
     }
 
     #[test]

@@ -162,12 +162,15 @@ impl TryFrom<CreateVmRequest> for VmConfig {
             network_policy: vm_core::GuestNetworkPolicy::default(),
             sandbox_id,
             require_fork_entropy_seal: true,
-            // Scaffolded for the FORK_HOOK_DONE gate (see
-            // docs/fork-entropy-design.md §7). The wait loop lands
-            // in a follow-up PR; until it does, `false` keeps
-            // current behaviour. The control-plane producer will
-            // flip this to `true` together with the wait loop so
-            // tenants get the safe route by default.
+            // The FORK_HOOK_DONE gate (see
+            // docs/fork-entropy-design.md §7) is per-image, not
+            // universal: a guest without the userspace hook would
+            // time out on every fork. The control-plane producer
+            // is DB-/JDK-agnostic and serves arbitrary tenant
+            // images, so it stays `false` here. Images that carry
+            // the hook (Java entry points, templates with a
+            // `has_fork_hook` marker — follow-up PR) flip it on
+            // at the call site.
             expect_fork_hook: false,
             fork_hook_timeout: vm_core::DEFAULT_FORK_HOOK_TIMEOUT,
         })

@@ -261,6 +261,12 @@ mod inner {
             // `NotifyFork` to it on every fork (PR #429 refuses
             // without it when the seal is required).
             vsock_cid: Some(3),
+            // `expect_fork_hook` stays off here until phase 3
+            // lands the Spring Boot starter / Petclinic rootfs
+            // side that writes `/run/nanovm/fork_hook_done`.
+            // Flipping it on without the writer would time out
+            // every restore. See `docs/fork-entropy-design.md`
+            // §7 and PR #448's ordering note.
             ..VmConfig::default()
         };
 

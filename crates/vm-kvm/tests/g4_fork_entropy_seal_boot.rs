@@ -318,8 +318,7 @@ fn restore_fails_closed_when_vsock_is_not_configured() {
     // behind that changes the second attempt's outcome.
     let err2 = hv
         .restore(snap)
-        .err()
-        .expect("second restore must also fail closed");
+        .expect_err("second restore must also fail closed");
     assert!(
         err2.to_string().contains("vsock_cid"),
         "g4 fail-closed (no-vsock): second restore returned a non-seal error: {err2}"
