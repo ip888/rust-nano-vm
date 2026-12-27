@@ -172,7 +172,7 @@ const NETWORK_SNAPSHOT_FILE: &str = "network.json";
 /// = true`, the default) but the VM has no vsock channel to the
 /// guest-agent. Pure function, `/dev/kvm`-free so the rule is
 /// unit-testable; `restore()` applies it before spawning the vCPU.
-pub fn require_fork_entropy_seal_preflight(
+pub(crate) fn require_fork_entropy_seal_preflight(
     seal_required: bool,
     vsock_present: bool,
 ) -> vm_core::VmResult<()> {
@@ -3853,6 +3853,11 @@ mod tests {
         let err = require_fork_entropy_seal_preflight(true, false)
             .err()
             .expect("seal=true, vsock=absent must fail");
+        assert!(
+            matches!(err, vm_core::VmError::Backend(_)),
+            "error must be VmError::Backend to keep the Err arm of \
+             g4_fork_entropy_seal_boot.rs matching; got {err:?}"
+        );
         let s = err.to_string();
         assert!(s.contains("vsock_cid"), "error must name vsock_cid: {s}");
         assert!(
