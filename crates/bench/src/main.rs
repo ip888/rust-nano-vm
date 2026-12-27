@@ -17,8 +17,8 @@
 //!   raw `restore()` syscall path; the forked VM inherits the parent's
 //!   `/dev/urandom` state. **Not safe for multi-tenant production**;
 //!   use it for engine-level fork-latency numbers only.
-//! * `safe` — sets `vsock_cid: Some(3)` and keeps the seal required,
-//!   so the host-side agent reseeds `/dev/urandom` and bumps the
+//! * `safe` — wires a vsock channel and keeps the seal required, so
+//!   the host-side agent reseeds `/dev/urandom` and bumps the
 //!   fork-id over vsock before the fork serves tenant code. Needs an
 //!   initramfs that carries `nanovm-agent` (see `nanovm-jvm-bench`).
 //!
@@ -260,7 +260,13 @@ fn main() -> Result<()> {
     let rss_after_kib = rss_kib();
 
     // 4) Latency report.
-    print_results(&latencies, total, rss_before_kib, rss_after_kib);
+    print_results(
+        &latencies,
+        total,
+        rss_before_kib,
+        rss_after_kib,
+        args.fork_mode,
+    );
 
     // 5) Density phase: spin up `--alive N` forks, keep them alive, sample.
     if args.alive > 0 {
@@ -595,6 +601,7 @@ fn print_results(
     total: Duration,
     rss_before_kib: Option<u64>,
     rss_after_kib: Option<u64>,
+    fork_mode: ForkMode,
 ) {
     let n = latencies.len();
     let mut sorted = latencies.to_vec();
@@ -616,8 +623,20 @@ fn print_results(
         0.0
     };
 
+    let (mode_label, mode_caveat) = match fork_mode {
+        ForkMode::UnsafeFast => (
+            "unsafe-fast (post-fork entropy seal DISABLED)",
+            Some("[UNSAFE] not a production fork number; see --fork-mode safe"),
+        ),
+        ForkMode::Safe => ("safe (post-fork entropy seal required)", None),
+    };
+
     println!();
     println!("=== nanovm-fork-bench results ===");
+    println!("fork mode:       {mode_label}");
+    if let Some(c) = mode_caveat {
+        println!("                 {c}");
+    }
     println!("forks:           {n}");
     println!("total wall time: {total:?}");
     println!("throughput:      {throughput:.1} forks/sec");

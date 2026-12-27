@@ -30,6 +30,9 @@ Bins under `crates/bench/`:
 - `nanovm-fork-bench` — the sequential snapshot/fork data plane.
   Defaults to `--fork-mode unsafe-fast` (seal off, raw `restore()`
   latency); pass `--fork-mode safe` for production-path numbers.
+  Safe mode needs an initramfs that carries `nanovm-agent` (the
+  bench's own `agent-initramfs.cpio.gz` is enough); without it the
+  fork hangs waiting for the entropy reseed.
 - `nanovm-parallel-fork-bench` — N concurrent restores from one warm
   snapshot via `std::thread::spawn`.
 - `nanovm-jvm-bench` — Petclinic snapshot/fork (warm, cold, or both).
