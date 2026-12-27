@@ -58,7 +58,7 @@
 
 use std::collections::HashMap;
 use std::io::{self, BufRead, Read, Write};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use proto::{ErrorCode, Request, RequestId, Response, ResponseBody, RpcError, PROTOCOL_VERSION};
 
@@ -635,6 +635,10 @@ fn dispatch_oneshot(body: proto::RequestBody) -> Result<ResponseBody, RpcError> 
         RequestBody::Ping => Ok(ResponseBody::Pong),
         RequestBody::ReseedEntropy { seed } => handle_reseed_entropy(seed),
         RequestBody::NotifyFork { fork_id } => handle_notify_fork(fork_id),
+        RequestBody::WaitForForkHookDone {
+            fork_id,
+            timeout_ms,
+        } => handle_wait_for_fork_hook_done(fork_id, timeout_ms),
         RequestBody::Exec {
             program,
             args,
@@ -753,6 +757,13 @@ fn urandom_path() -> String {
 /// tests via `NANOVM_AGENT_FORK_ID_PATH`.
 fn fork_id_path() -> String {
     std::env::var("NANOVM_AGENT_FORK_ID_PATH").unwrap_or_else(|_| "/run/nanovm/fork_id".to_string())
+}
+
+/// Path the fork hook writes its "reseed done" ack file to.
+/// Overridable for tests via `NANOVM_AGENT_FORK_HOOK_DONE_PATH`.
+fn fork_hook_done_path() -> String {
+    std::env::var("NANOVM_AGENT_FORK_HOOK_DONE_PATH")
+        .unwrap_or_else(|_| "/run/nanovm/fork_hook_done".to_string())
 }
 
 fn handle_reseed_entropy(seed: Vec<u8>) -> Result<ResponseBody, RpcError> {
@@ -997,6 +1008,83 @@ fn notify_fork_at(path: &str, fork_id: String) -> Result<ResponseBody, RpcError>
     // /dev/kmsg is readable to any process with CAP_SYSLOG.
     kmsg_log("nanovm-agent: fork_id updated\n");
     Ok(ResponseBody::ForkNotified)
+}
+
+fn handle_wait_for_fork_hook_done(
+    fork_id: String,
+    timeout_ms: u64,
+) -> Result<ResponseBody, RpcError> {
+    wait_for_fork_hook_done_at(&fork_hook_done_path(), fork_id, timeout_ms)
+}
+
+/// Poll `path` until its trimmed content equals `fork_id`, or until
+/// `timeout_ms` has elapsed. Returns [`ResponseBody::ForkHookDone`]
+/// on match. Returns [`ErrorCode::Timeout`] on deadline reached.
+/// A pre-existing file whose content does NOT match the requested
+/// `fork_id` is ignored (it is a stale ack from the parent snapshot),
+/// and the poll continues; the `java-fork-hook` library is expected
+/// to rewrite the file with the new fork's id after its own
+/// `SecureRandomReseeder.onFork` has returned.
+///
+/// Splitting this out from the public handler lets the tests drive
+/// a synthetic path without root or a real `/run/nanovm` tmpfs.
+fn wait_for_fork_hook_done_at(
+    path: &str,
+    fork_id: String,
+    timeout_ms: u64,
+) -> Result<ResponseBody, RpcError> {
+    const MAX_FORK_ID_BYTES: usize = 256;
+    if fork_id.is_empty() {
+        return Err(RpcError {
+            code: ErrorCode::BadRequest,
+            message: "wait_for_fork_hook_done: fork_id must be non-empty".into(),
+        });
+    }
+    if fork_id.len() > MAX_FORK_ID_BYTES {
+        return Err(RpcError {
+            code: ErrorCode::BadRequest,
+            message: format!(
+                "wait_for_fork_hook_done: fork_id length {} exceeds max {}",
+                fork_id.len(),
+                MAX_FORK_ID_BYTES
+            ),
+        });
+    }
+    // 10 ms poll: cheap, bounds the host-visible gap, and the Java
+    // hook's own poll of /run/nanovm/fork_id already sets the
+    // minimum round-trip at 50 ms by default.
+    const POLL_INTERVAL: Duration = Duration::from_millis(10);
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+    loop {
+        match std::fs::read_to_string(path) {
+            Ok(content) if content.trim() == fork_id => {
+                return Ok(ResponseBody::ForkHookDone);
+            }
+            Ok(_) => {
+                // Stale ack (parent's fork_id in a snapshot's tmpfs),
+                // or a half-written file. Keep polling.
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                // Hook has not written the ack yet.
+            }
+            Err(e) => {
+                return Err(RpcError {
+                    code: ErrorCode::Io,
+                    message: format!("wait_for_fork_hook_done: read {path}: {e}"),
+                });
+            }
+        }
+        if Instant::now() >= deadline {
+            return Err(RpcError {
+                code: ErrorCode::Timeout,
+                message: format!(
+                    "wait_for_fork_hook_done: no matching ack for fork_id={fork_id} \
+                     within {timeout_ms} ms (path={path})"
+                ),
+            });
+        }
+        std::thread::sleep(POLL_INTERVAL);
+    }
 }
 
 fn handle_stat(path: String) -> Result<ResponseBody, RpcError> {
@@ -1481,5 +1569,66 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn wait_for_fork_hook_done_matches_when_file_has_expected_fork_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("fork_hook_done");
+        std::fs::write(&path, "abc-123\n").unwrap();
+        let resp =
+            wait_for_fork_hook_done_at(path.to_str().unwrap(), "abc-123".to_string(), 200).unwrap();
+        assert!(matches!(resp, ResponseBody::ForkHookDone));
+    }
+
+    #[test]
+    fn wait_for_fork_hook_done_matches_after_delayed_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("fork_hook_done");
+        let writer_path = path.clone();
+        let handle = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(60));
+            std::fs::write(&writer_path, "late-id").unwrap();
+        });
+        let resp =
+            wait_for_fork_hook_done_at(path.to_str().unwrap(), "late-id".to_string(), 1_000)
+                .unwrap();
+        handle.join().unwrap();
+        assert!(matches!(resp, ResponseBody::ForkHookDone));
+    }
+
+    #[test]
+    fn wait_for_fork_hook_done_ignores_stale_fork_id_and_times_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("fork_hook_done");
+        // Simulate a stale ack left in a parent's snapshot tmpfs.
+        std::fs::write(&path, "parent-fork-id").unwrap();
+        let err = wait_for_fork_hook_done_at(path.to_str().unwrap(), "child-fork-id".to_string(), 80)
+            .expect_err("stale ack must not satisfy the wait");
+        assert_eq!(err.code, ErrorCode::Timeout);
+    }
+
+    #[test]
+    fn wait_for_fork_hook_done_times_out_when_file_never_appears() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("fork_hook_done");
+        let err = wait_for_fork_hook_done_at(path.to_str().unwrap(), "anything".to_string(), 50)
+            .expect_err("missing file must time out, not succeed");
+        assert_eq!(err.code, ErrorCode::Timeout);
+    }
+
+    #[test]
+    fn wait_for_fork_hook_done_rejects_empty_fork_id() {
+        let err = wait_for_fork_hook_done_at("/tmp/ignored", String::new(), 10)
+            .expect_err("empty fork_id is a client bug");
+        assert_eq!(err.code, ErrorCode::BadRequest);
+    }
+
+    #[test]
+    fn wait_for_fork_hook_done_rejects_oversized_fork_id() {
+        let huge = "x".repeat(257);
+        let err = wait_for_fork_hook_done_at("/tmp/ignored", huge, 10)
+            .expect_err("oversized fork_id is a client bug");
+        assert_eq!(err.code, ErrorCode::BadRequest);
     }
 }

@@ -186,6 +186,30 @@ pub enum RequestBody {
         /// equality-comparable token.
         fork_id: String,
     },
+    /// Block until the guest-side fork hook has confirmed its userspace
+    /// reseed for `fork_id`, or until `timeout_ms` elapses. The agent
+    /// polls `/run/nanovm/fork_hook_done` (the ack file the
+    /// `nanovm-fork-hook` Java library writes after
+    /// `SecureRandomReseeder.onFork` has returned on every registered
+    /// `SecureRandom`), and completes with [`ResponseBody::ForkHookDone`]
+    /// only when that file's trimmed content equals `fork_id` — the
+    /// same value the host wrote into `/run/nanovm/fork_id` through
+    /// [`RequestBody::NotifyFork`]. On timeout the agent returns an
+    /// [`RpcError`] with [`ErrorCode::Timeout`] so the host-side
+    /// `restore()` can fail closed. See `docs/fork-entropy-design.md`
+    /// §7 for the full gate design.
+    WaitForForkHookDone {
+        /// The fork id the host just advertised through `NotifyFork`.
+        /// Bound to the ack explicitly so that a stale
+        /// `fork_hook_done` file left in the parent's `/run` tmpfs
+        /// cannot open the port.
+        fork_id: String,
+        /// Fail-closed deadline, in milliseconds. The agent's own
+        /// deadline sits a few hundred ms inside this so the host-side
+        /// response arrives before the host's `fork_hook_timeout`
+        /// expires.
+        timeout_ms: u64,
+    },
 }
 
 /// Supported response payloads.
@@ -279,6 +303,11 @@ pub enum ResponseBody {
     },
     /// Reply to [`RequestBody::NotifyFork`]. Empty success.
     ForkNotified,
+    /// Reply to [`RequestBody::WaitForForkHookDone`]. The ack file's
+    /// trimmed content matched the requested `fork_id`, so the
+    /// userspace reseed for that fork has finished and the host may
+    /// open port-forward listeners.
+    ForkHookDone,
 }
 
 /// One of the child's standard output streams.
