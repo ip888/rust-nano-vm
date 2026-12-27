@@ -370,6 +370,59 @@ struct VsockBackend {
     /// streaming exec needs an *owned* guard outliving the borrow
     /// of `&backend` — see [`RpcGuard`].
     rpc_in_flight: Arc<std::sync::atomic::AtomicBool>,
+    /// Monotonic "something changed" tick bumped every time a device
+    /// cycle completes (inbound bytes landed or the agent connected).
+    /// RPC drain / connect loops snapshot the tick, check their own
+    /// predicate, and park on the condvar until the tick advances or
+    /// their deadline fires — replacing the previous 20 ms / 50 ms
+    /// `thread::sleep` poll loops.
+    event: Arc<(Mutex<u64>, Condvar)>,
+}
+
+#[cfg(feature = "kvm")]
+impl VsockBackend {
+    /// Snapshot the event tick. Pair with [`wait_for_event`] to park
+    /// a reader until a device cycle advances it, without missing the
+    /// edge that might have landed between the check and the wait.
+    fn event_tick(&self) -> u64 {
+        *self
+            .event
+            .0
+            .lock()
+            .expect("vm-kvm: vsock event mutex poisoned")
+    }
+
+    /// Park the caller until the event tick advances past `since`, or
+    /// `timeout` expires. Returns the tick observed on wake. A spurious
+    /// return with the same tick is possible (treat it like a timeout
+    /// — the caller re-checks its own predicate).
+    fn wait_for_event(&self, since: u64, timeout: std::time::Duration) -> u64 {
+        let g = self
+            .event
+            .0
+            .lock()
+            .expect("vm-kvm: vsock event mutex poisoned");
+        let (g, _) = self
+            .event
+            .1
+            .wait_timeout_while(g, timeout, |tick| *tick == since)
+            .expect("vm-kvm: vsock event mutex poisoned");
+        *g
+    }
+
+    /// Bump the tick and wake every parked RPC reader. Called after a
+    /// device cycle (`VsockDevice::process`) that may have completed a
+    /// buffer the host cares about — queue kick from the guest,
+    /// host-side send, pending TRANSPORT_RESET delivery, etc.
+    fn signal_event(&self) {
+        let mut g = self
+            .event
+            .0
+            .lock()
+            .expect("vm-kvm: vsock event mutex poisoned");
+        *g = g.wrapping_add(1);
+        self.event.1.notify_all();
+    }
 }
 
 /// Owned guard for the per-vsock RPC gate. Spin-polls
@@ -448,12 +501,25 @@ impl VsockBackend {
         }
         // The guest kicked a queue — run the device against guest memory.
         let mem = GuestRamMem(&self.guest_mem);
-        match device.process(&mem) {
+        let outcome = device.process(&mem);
+        drop(device);
+        match outcome {
             Ok(true) => {
-                drop(device);
+                // A buffer completed on at least one ring: wake any
+                // parked RPC reader and inject the IRQ.
+                self.signal_event();
                 self.pulse_irq()?;
             }
-            Ok(false) => {}
+            Ok(false) => {
+                // Even a "no buffer completed" cycle may have latched
+                // state the RPC reader cares about (agent connection
+                // transitioning to established, for example — the
+                // connection handshake goes through the control queue
+                // without producing a payload buffer). Bumping the
+                // tick here is cheap and keeps the `wait_for_event`
+                // path tight.
+                self.signal_event();
+            }
             Err(e) => eprintln!("vm-kvm: vsock device process error: {e}"),
         }
         Ok(())
@@ -481,6 +547,7 @@ impl VsockBackend {
             .map_err(|e| VmError::Backend(format!("vm-kvm: vsock process during send: {e}")))?;
         drop(device);
         if completed {
+            self.signal_event();
             self.pulse_irq()?;
         }
         Ok(())
@@ -532,15 +599,17 @@ fn exec_over_vsock(backend: &VsockBackend, req: GuestExecRequest) -> VmResult<Gu
     // 1. Wait for the guest agent to connect out to our listener.
     let connect_deadline = Instant::now() + Duration::from_secs(15);
     let conn = loop {
+        let tick = backend.event_tick();
         if let Some(c) = backend.established_connection() {
             break c;
         }
-        if Instant::now() >= connect_deadline {
+        let remaining = connect_deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
             return Err(VmError::Backend(
                 "vm-kvm: guest agent did not connect over vsock within 15s".into(),
             ));
         }
-        std::thread::sleep(Duration::from_millis(50));
+        backend.wait_for_event(tick, remaining.min(Duration::from_millis(250)));
     };
 
     // 2. Encode and send the one-shot Exec request.
@@ -571,16 +640,18 @@ fn exec_over_vsock(backend: &VsockBackend, req: GuestExecRequest) -> VmResult<Gu
     let reply_deadline = Instant::now() + reply_timeout;
     let mut buf = Vec::new();
     loop {
+        let tick = backend.event_tick();
         backend.drain_inbound(&mut buf);
         match proto::frame::decode_response(&buf) {
             Ok((resp, _consumed)) => return response_to_exec_result(resp),
             Err(e) if e.is_incomplete() => {
-                if Instant::now() >= reply_deadline {
+                let remaining = reply_deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
                     return Err(VmError::Backend(
                         "vm-kvm: timed out waiting for the agent's exec response".into(),
                     ));
                 }
-                std::thread::sleep(Duration::from_millis(20));
+                backend.wait_for_event(tick, remaining.min(Duration::from_millis(250)));
             }
             Err(e) => {
                 return Err(VmError::Backend(format!(
@@ -641,15 +712,24 @@ fn rpc_oneshot(
 
     let connect_deadline = Instant::now() + Duration::from_secs(15);
     let conn = loop {
+        // Snapshot before the check so a device cycle that lands
+        // between the check and the park still wakes us.
+        let tick = backend.event_tick();
         if let Some(c) = backend.established_connection() {
             break c;
         }
-        if Instant::now() >= connect_deadline {
+        let remaining = connect_deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
             return Err(VmError::Backend(
                 "vm-kvm: guest agent did not connect over vsock within 15s".into(),
             ));
         }
-        std::thread::sleep(Duration::from_millis(50));
+        // Cap the park slice so a lost/missed signal cannot leave us
+        // sleeping past the deadline. 250 ms is large enough that a
+        // steady-state wait is driven by `signal_event`, not by the
+        // slice, and small enough that a lost edge costs at most
+        // 250 ms rather than 15 s.
+        backend.wait_for_event(tick, remaining.min(Duration::from_millis(250)));
     };
 
     let request = proto::Request {
@@ -665,16 +745,18 @@ fn rpc_oneshot(
     let reply_deadline = Instant::now() + timeout;
     let mut buf = Vec::new();
     loop {
+        let tick = backend.event_tick();
         backend.drain_inbound(&mut buf);
         match proto::frame::decode_response(&buf) {
             Ok((resp, _consumed)) => return rpc_response_body(resp),
             Err(e) if e.is_incomplete() => {
-                if Instant::now() >= reply_deadline {
+                let remaining = reply_deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
                     return Err(VmError::Backend(
                         "vm-kvm: timed out waiting for the agent's rpc response".into(),
                     ));
                 }
-                std::thread::sleep(Duration::from_millis(20));
+                backend.wait_for_event(tick, remaining.min(Duration::from_millis(250)));
             }
             Err(e) => {
                 return Err(VmError::Backend(format!(
@@ -880,10 +962,13 @@ impl vm_core::ExecStream for KvmExecStream {
                 }
                 Err(e) if e.is_incomplete() => {
                     // Need more bytes — drain whatever the vCPU
-                    // thread has pushed, then sleep briefly so we
-                    // don't spin the CPU.
+                    // thread has pushed, then park until it signals
+                    // more inbound data (or 250 ms, whichever first,
+                    // in case an edge was lost).
+                    let tick = self.backend.event_tick();
                     self.backend.drain_inbound(&mut self.buf);
-                    std::thread::sleep(Duration::from_millis(20));
+                    self.backend
+                        .wait_for_event(tick, Duration::from_millis(250));
                 }
                 Err(e) => {
                     self.done = true;
@@ -911,15 +996,17 @@ fn exec_stream_over_vsock(
 
     let connect_deadline = Instant::now() + Duration::from_secs(15);
     let conn = loop {
+        let tick = backend.event_tick();
         if let Some(c) = backend.established_connection() {
             break c;
         }
-        if Instant::now() >= connect_deadline {
+        let remaining = connect_deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
             return Err(VmError::Backend(
                 "vm-kvm: guest agent did not connect over vsock within 15s".into(),
             ));
         }
-        std::thread::sleep(Duration::from_millis(50));
+        backend.wait_for_event(tick, remaining.min(Duration::from_millis(250)));
     };
 
     // `ExecStart` doesn't carry timeout_ms — the agent treats the
@@ -1477,6 +1564,7 @@ impl KvmHypervisor {
                 vm_fd: Arc::clone(&vm_fd),
                 irq: VSOCK_MMIO_IRQ,
                 rpc_in_flight: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                event: Arc::new((Mutex::new(0), Condvar::new())),
             }
         });
 
@@ -2037,6 +2125,7 @@ impl KvmHypervisor {
                     vm_fd: Arc::clone(&vm_fd),
                     irq: VSOCK_MMIO_IRQ,
                     rpc_in_flight: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                    event: Arc::new((Mutex::new(0), Condvar::new())),
                 })
             })
             .transpose()?;

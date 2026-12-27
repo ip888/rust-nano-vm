@@ -886,9 +886,15 @@ fn reseed_entropy_at(path: &str, seed: Vec<u8>) -> Result<ResponseBody, RpcError
         code: ErrorCode::Io,
         message: format!("reseed_entropy: write {path}: {e}"),
     })?;
-    // Best-effort fsync — not required for the pool mix to take
-    // effect, but it flushes the file-backed test path.
-    let _ = file.sync_all();
+    // No `sync_all` here: the pool mix takes effect the moment the
+    // write returns (the kernel copies the bytes into its input pool
+    // from the write syscall itself), and the `RNDRESEEDCRNG` ioctl
+    // below is what actually makes the new seed show up on reads
+    // from `/dev/urandom`. Flushing to a backing device would only
+    // matter for a file-backed test target, and even there the
+    // in-process reader sees the bytes without a fsync. Dropping
+    // this call shaves several ms off the post-fork reseed hot path
+    // on guests with a large dirty page cache.
     // Force the ChaCha20 CRNG to reseed from the input pool now.
     // Without this, writes to /dev/urandom only update the input
     // pool; the output stream of /dev/urandom keeps running on the
@@ -963,16 +969,22 @@ fn notify_fork_at(path: &str, fork_id: String) -> Result<ResponseBody, RpcError>
             }
         }
     };
-    if let Err(e) = file
-        .write_all(fork_id.as_bytes())
-        .and_then(|_| file.sync_all())
-    {
+    if let Err(e) = file.write_all(fork_id.as_bytes()) {
         let _ = std::fs::remove_file(&tmp);
         return Err(RpcError {
             code: ErrorCode::Io,
             message: format!("notify_fork: write {tmp}: {e}"),
         });
     }
+    // No `sync_all` before `rename`: `rename(2)` within a single
+    // filesystem is an atomic metadata operation, and `/run` is a
+    // tmpfs in every guest we ship, so the write is already visible
+    // to any reader on this filesystem. A crash is a non-issue
+    // because the reader (`ForkIdWatcher` in the Java hook, the
+    // host's own port-proxy readiness probe) lives in the same VM:
+    // if we crash, the reader is gone too. Dropping the pre-rename
+    // fsync shaves several ms off the hot path on guests with a
+    // large dirty page cache.
     if let Err(e) = std::fs::rename(&tmp, path) {
         let _ = std::fs::remove_file(&tmp);
         return Err(RpcError {
