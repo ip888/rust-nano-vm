@@ -18,18 +18,17 @@ fn run_vsock_session_does_not_park_on_drained_budget() {
         "expected to run from crates/guest-agent; could not read src/main.rs",
     );
 
-    // Find the body of `fn run_vsock_session`. Scope the search to
-    // it so a `park_forever` in a different function wouldn't false-
-    // positive this test, if one were ever reintroduced for another
-    // purpose.
+    // Find the body of `fn run_vsock_session` and slice to the next
+    // top-level `fn ` at column zero, so a `park_forever` in a
+    // different function cannot false-positive this test.
     let header = src
         .find("fn run_vsock_session(")
         .expect("could not find `fn run_vsock_session(` in guest-agent main.rs");
-    // The function body is bounded on the other side by the next
-    // top-level `fn ` at column zero. 8 KiB is comfortably more than
-    // the current body and keeps the window bounded.
-    let window_end = (header + 8 * 1024).min(src.len());
-    let window = &src[header..window_end];
+    let after_header = &src[header + 1..];
+    let next_fn_rel = after_header
+        .find("\nfn ")
+        .expect("no `\\nfn ` after run_vsock_session — malformed source?");
+    let window = &src[header..header + 1 + next_fn_rel];
 
     assert!(
         !window.contains("park_forever"),

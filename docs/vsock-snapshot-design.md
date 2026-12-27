@@ -122,12 +122,13 @@ reference implementation.
 
 ### Guest agent — `crates/guest-agent`
 
-5. **Reconnect loop.** `run_vsock_session` currently calls
-   `park_forever()` after the session ends
-   (`crates/guest-agent/src/main.rs:187`). Replace that with a
-   bounded retry around `VsockStream::connect_with_cid_port`
-   so a `TRANSPORT_RESET`-driven close re-enters `accept`-style
-   service. Still guarantee the agent never exits (PID 1).
+5. **Reconnect loop.** `run_vsock_session` is a divergent
+   `fn(_: u32) -> !`: a `TRANSPORT_RESET`-driven close lands the
+   agent back in the outer `loop`, and a drained connect budget
+   sleeps 5 s before retrying — never parking, never returning.
+   The guarantee that the agent never exits PID 1 is enforced
+   by the `-> !` return type and the `run_vsock_session_does_not_park_on_drained_budget`
+   regression guard in `crates/guest-agent/tests/vsock_retry_forever.rs`.
 
 ### Tests (behind `kvm` feature, laptop-side)
 
