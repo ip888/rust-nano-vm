@@ -133,11 +133,28 @@ JAVA_OPTS="\
     --add-opens java.base/java.lang=ALL-UNNAMED \
 "
 
-echo "[init] launching JVM: java $JAVA_OPTS -jar /opt/petclinic.jar"
+# Launch through Spring Boot's PropertiesLauncher with
+# `-Dloader.path=/opt/nanovm-libs/` so the nanovm-fork-hook library and
+# its Spring Boot starter land on the application classpath without
+# patching Petclinic's own pom. PropertiesLauncher reads Start-Class
+# from the fat jar's manifest and delegates to it; auto-configuration
+# imports in the starter JAR are picked up normally.
+#
+# The starter writes /run/nanovm/fork_hook_done after
+# SecureRandomReseeder.onFork returns, which is what the host-side
+# engine's FORK_HOOK_DONE gate waits on (see
+# docs/fork-entropy-design.md §7). With the gate off (the current
+# default in the bench binaries), the writer still runs but its
+# output goes unread — harmless.
+echo "[init] launching JVM via PropertiesLauncher with loader.path=/opt/nanovm-libs/"
 echo "[init] jdk path exists: $($BB ls -la /opt/jdk-21/bin/java 2>&1 | head -1)"
 echo "[init] jar path exists: $($BB ls -la /opt/petclinic.jar  2>&1 | head -1)"
+echo "[init] nanovm-libs: $($BB ls /opt/nanovm-libs 2>&1 | tr '\n' ' ')"
 
-/opt/jdk-21/bin/java $JAVA_OPTS -jar /opt/petclinic.jar \
+/opt/jdk-21/bin/java $JAVA_OPTS \
+    -Dloader.path=/opt/nanovm-libs/ \
+    -cp /opt/petclinic.jar \
+    org.springframework.boot.loader.launch.PropertiesLauncher \
     --server.port=8080 \
     > /tmp/petclinic.log 2>&1 &
 JVM_PID=$!

@@ -57,12 +57,41 @@ if [[ ! -x "${AGENT_BIN}" ]]; then
     exit 2
 fi
 
+# Build the nanovm-fork-hook + Spring Boot starter JARs against the
+# REAL workspace root, for the same reason we pre-built the agent:
+# build.sh's copy inside WORK_DIR resolves WORKSPACE_ROOT from its
+# own location in /tmp/tmp.XXXX, where no Maven module lives.
+# Pre-placing cache/nanovm-libs with SKIP_JAVA_LIBS_BUILD=1 keeps the
+# probe rootfs on the same path as the production rootfs.
+LIBS_STAGE="$(mktemp -d)"
+trap 'rm -rf "${WORK_DIR}" "${LIBS_STAGE}"' EXIT
+echo "➜ [probe] building nanovm-fork-hook + Spring Boot starter JARs"
+(
+    cd "${WORKSPACE_ROOT}/clients/java-fork-hook"
+    mvn -q -DskipTests install
+)
+(
+    cd "${WORKSPACE_ROOT}/clients/java-fork-hook-spring-boot-starter"
+    mvn -q -DskipTests package
+)
+cp "${WORKSPACE_ROOT}/clients/java-fork-hook/target/"nanovm-fork-hook-*.jar \
+   "${LIBS_STAGE}/"
+cp "${WORKSPACE_ROOT}/clients/java-fork-hook-spring-boot-starter/target/"nanovm-fork-hook-spring-boot-starter-*.jar \
+   "${LIBS_STAGE}/"
+find "${LIBS_STAGE}" -name '*-sources.jar' -delete
+find "${LIBS_STAGE}" -name '*-javadoc.jar' -delete
+
 echo "➜ staging entropy-probe build in ${WORK_DIR}"
 cp -R "${BASE_DIR}/." "${WORK_DIR}/"
 # Hand the pre-built agent to the copied build.sh, which will keep
 # its hands off step 1b because of SKIP_AGENT_BUILD below.
 mkdir -p "${WORK_DIR}/cache"
 install -m 0755 "${AGENT_BIN}" "${WORK_DIR}/cache/nanovm-agent"
+# Stage the java-fork-hook JARs in the probe's build context so the
+# copied Dockerfile's `COPY cache/nanovm-libs /opt/nanovm-libs` has
+# content, and the copied build.sh's java-libs step is skipped.
+mkdir -p "${WORK_DIR}/cache/nanovm-libs"
+cp "${LIBS_STAGE}"/*.jar "${WORK_DIR}/cache/nanovm-libs/"
 # Drop the probe jar into the build context under the name the
 # generated Dockerfile expects.
 cp "${PROBE_JAR_IN}" "${WORK_DIR}/app.jar"
@@ -126,6 +155,7 @@ export SKIP_EXT4="${SKIP_EXT4:-1}"
 # Agent is already staged; skip the cargo build that build.sh would
 # otherwise try from inside /tmp/tmp.XXXX (where no Cargo.toml lives).
 export SKIP_AGENT_BUILD=1
+export SKIP_JAVA_LIBS_BUILD=1
 mkdir -p "${BASE_DIR}/cache-entropy-probe"
 pushd "${WORK_DIR}" > /dev/null
 ./build.sh

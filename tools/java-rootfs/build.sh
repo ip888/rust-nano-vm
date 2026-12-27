@@ -123,6 +123,56 @@ else
     echo "✓ ${CACHE_DIR}/nanovm-agent ($(du -h "${CACHE_DIR}/nanovm-agent" | awk '{print $1}'))"
 fi
 
+# ---- 1c. build java-fork-hook + Spring Boot starter JARs ------------
+# These are loaded into the Petclinic JVM at launch through Spring
+# Boot's PropertiesLauncher (`-Dloader.path`). The two JARs are
+# tiny; all heavy deps (Spring Boot autoconfigure, SLF4J, …) live
+# inside the Petclinic fat jar already. Built on host (Maven is a
+# normal workspace prereq for the Java clients) so the Dockerfile
+# stays self-contained.
+#
+# SKIP_JAVA_LIBS_BUILD=1 reuses whatever is already in
+# cache/nanovm-libs/ (mirrors SKIP_AGENT_BUILD=1).
+JAVA_LIBS_DIR="${CACHE_DIR}/nanovm-libs"
+if [[ "${SKIP_JAVA_LIBS_BUILD:-0}" == "1" ]]; then
+    if ! ls "${JAVA_LIBS_DIR}"/nanovm-fork-hook-*.jar >/dev/null 2>&1 \
+       || ! ls "${JAVA_LIBS_DIR}"/nanovm-fork-hook-spring-boot-starter-*.jar >/dev/null 2>&1; then
+        echo "✗ SKIP_JAVA_LIBS_BUILD=1 but ${JAVA_LIBS_DIR}/ is missing JARs" >&2
+        echo "  pre-place nanovm-fork-hook-*.jar + starter JAR there, or unset the flag" >&2
+        exit 2
+    fi
+    echo "✓ reusing pre-placed ${JAVA_LIBS_DIR}/ (SKIP_JAVA_LIBS_BUILD=1)"
+else
+    if ! command -v mvn >/dev/null 2>&1; then
+        echo "✗ required host tool not found: mvn" >&2
+        echo "  install Maven, or set SKIP_JAVA_LIBS_BUILD=1 after pre-placing the JARs" >&2
+        exit 2
+    fi
+    echo "➜ building nanovm-fork-hook + Spring Boot starter JARs"
+    (
+        cd "${WORKSPACE_ROOT}/clients/java-fork-hook"
+        mvn -q -DskipTests install
+    )
+    (
+        cd "${WORKSPACE_ROOT}/clients/java-fork-hook-spring-boot-starter"
+        mvn -q -DskipTests package
+    )
+    rm -rf "${JAVA_LIBS_DIR}"
+    mkdir -p "${JAVA_LIBS_DIR}"
+    # The core library install already put its JAR in the local
+    # Maven repo; copy from the module's own target/ for a stable
+    # filename (the local repo name is version-dependent).
+    cp "${WORKSPACE_ROOT}/clients/java-fork-hook/target/"nanovm-fork-hook-*.jar \
+       "${JAVA_LIBS_DIR}/"
+    cp "${WORKSPACE_ROOT}/clients/java-fork-hook-spring-boot-starter/target/"nanovm-fork-hook-spring-boot-starter-*.jar \
+       "${JAVA_LIBS_DIR}/"
+    # Drop source/javadoc JARs — useful at build time, dead weight
+    # in the rootfs.
+    find "${JAVA_LIBS_DIR}" -name '*-sources.jar' -delete
+    find "${JAVA_LIBS_DIR}" -name '*-javadoc.jar' -delete
+    echo "✓ ${JAVA_LIBS_DIR}/ ($(ls "${JAVA_LIBS_DIR}" | wc -l) JARs)"
+fi
+
 # ---- 2. multi-stage build -------------------------------------------
 BUILD_ARGS=()
 if [[ -n "${PETCLINIC_REF:-}" ]]; then
