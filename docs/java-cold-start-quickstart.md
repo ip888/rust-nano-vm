@@ -144,6 +144,14 @@ cargo run --release --features kvm --bin nanovm-fork-bench -- \
   --alive 50
 ```
 
+`nanovm-fork-bench` defaults to `--fork-mode unsafe-fast` — the
+post-fork entropy seal is disabled, so the number is the raw
+`restore()` syscall latency, not what a production tenant fork
+costs. For the production fork path (G4 seal held, agent reseeds
+over vsock), use `nanovm-jvm-bench` as shown above, or pass
+`--fork-mode safe` to `nanovm-fork-bench` with an initramfs that
+carries `nanovm-agent`.
+
 `--warm-pool N` pre-restores N children into a pool and benches pulls from
 it (apples-to-apples cold-vs-warm comparison on the same snapshot).
 `--alive N` keeps N forks alive while the host measures per-fork RSS / PSS

@@ -273,7 +273,7 @@ restore-only, 20 alive for memory) so these are a floor, not p99 claims.
 | `nanovm-jvm-bench --snapshot-at both --forks 10 --memory-mib 2048` | cold boot to READY p50 | 30.66 s |
 | | warm restore-only p50 / p95 / p99 | 3.57 / 3.85 / 3.85 ms |
 | | cold restore-only p50 | 2.53 ms |
-| `nanovm-fork-bench --warm-pool 5 --alive 20` (agent initramfs, 128 MiB) | cold fork p50 / p95 / p99 | 3.21 / 7.38 / 8.40 ms |
+| `nanovm-fork-bench --warm-pool 5 --alive 20` (unsafe-fast mode, agent initramfs, 128 MiB) | cold fork p50 / p95 / p99 | 3.21 / 7.38 / 8.40 ms |
 | | warm-pool pull p50 / p99 | 21.56 µs / 4.49 ms |
 | | per-fork RSS (20 alive) | 3.92 MiB (4010 KiB) |
 | | per-fork PSS (20 alive) | 0.68 MiB (694 KiB) |

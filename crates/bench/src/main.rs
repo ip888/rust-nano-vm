@@ -9,8 +9,20 @@
 //! max / mean fork latency, total wall time, throughput, and the host
 //! process RSS before/after the run.
 //!
-//! This is the "what to put in front of a customer" artifact for the
-//! snapshot-once-fork-many moat. Build with `--features kvm`:
+//! **Fork mode** (`--fork-mode`) is explicit since PR 429 (fail-closed
+//! G4 seal preflight) landed:
+//!
+//! * `unsafe-fast` (default) — opts out of the post-fork entropy seal
+//!   (`VmConfig::require_fork_entropy_seal = false`). Measures the
+//!   raw `restore()` syscall path; the forked VM inherits the parent's
+//!   `/dev/urandom` state. **Not safe for multi-tenant production**;
+//!   use it for engine-level fork-latency numbers only.
+//! * `safe` — wires a vsock channel and keeps the seal required, so
+//!   the host-side agent reseeds `/dev/urandom` and bumps the
+//!   fork-id over vsock before the fork serves tenant code. Needs an
+//!   initramfs that carries `nanovm-agent` (see `nanovm-jvm-bench`).
+//!
+//! Build with `--features kvm`:
 //!
 //!     cargo run -p bench --release --features kvm --bin nanovm-fork-bench
 //!
@@ -44,10 +56,31 @@ use vm_core::{Hypervisor, SnapshotId, VmConfig, VmId};
 #[cfg(feature = "kvm")]
 use vm_kvm::KvmHypervisor;
 
+/// Which fork path the bench exercises. See the module docs for the
+/// production vs lab distinction.
+#[cfg(feature = "kvm")]
+#[derive(clap::ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
+enum ForkMode {
+    /// Opt out of the post-fork entropy seal (fastest; NOT safe for
+    /// multi-tenant production — forks inherit the parent's
+    /// `/dev/urandom` state).
+    UnsafeFast,
+    /// Keep the post-fork entropy seal required; the host-side agent
+    /// reseeds every fork over vsock. Needs an initramfs carrying
+    /// `nanovm-agent`.
+    Safe,
+}
+
 #[cfg(feature = "kvm")]
 #[derive(Parser, Debug)]
 #[command(version, about = "Measure nanovm fork latency and host RSS")]
 struct Args {
+    /// Fork path to measure. `unsafe-fast` drops the fork-entropy
+    /// seal and measures the raw restore syscall; `safe` keeps the
+    /// seal (vsock-wired agent required).
+    #[arg(long, value_enum, default_value_t = ForkMode::UnsafeFast)]
+    fork_mode: ForkMode,
+
     /// Number of forks to perform.
     #[arg(long, default_value_t = 100)]
     forks: usize,
@@ -119,9 +152,29 @@ fn main() -> Result<()> {
         args.initrd.display(),
     );
     println!(
-        "nanovm-fork-bench: forks={} memory={} MiB",
-        args.forks, args.memory_mib,
+        "nanovm-fork-bench: forks={} memory={} MiB fork-mode={}",
+        args.forks,
+        args.memory_mib,
+        match args.fork_mode {
+            ForkMode::UnsafeFast => "unsafe-fast",
+            ForkMode::Safe => "safe",
+        },
     );
+    if args.fork_mode == ForkMode::UnsafeFast {
+        println!(
+            "nanovm-fork-bench: ⚠ UNSAFE MODE — post-fork entropy seal is \
+             DISABLED. The numbers below are the raw restore syscall; \
+             production forks (seal required) cost more. For safe fork \
+             numbers run with --fork-mode safe (needs an agent-capable \
+             initramfs), or use nanovm-jvm-bench."
+        );
+    } else {
+        println!(
+            "nanovm-fork-bench: safe mode — post-fork entropy seal \
+             required; host-side agent reseeds every fork over vsock \
+             (needs an initramfs carrying nanovm-agent)."
+        );
+    }
 
     // Concrete `Arc<KvmHypervisor>` so we can still reach
     // `serial_output` (a KVM-specific helper not on the trait). For
@@ -130,12 +183,23 @@ fn main() -> Result<()> {
     let hv = Arc::new(KvmHypervisor::new().context("open /dev/kvm")?);
 
     // 1) Boot the golden VM and wait for it to reach the tick loop.
+    //
+    // fork-mode shapes two VmConfig fields the engine checks at
+    // restore() (vm-kvm's require_fork_entropy_seal_preflight, PR 429):
+    //   * unsafe-fast: seal opt-out, no vsock.
+    //   * safe: vsock_cid=Some(3), seal required (the default).
+    let (vsock_cid, require_fork_entropy_seal) = match args.fork_mode {
+        ForkMode::UnsafeFast => (None, false),
+        ForkMode::Safe => (Some(3), true),
+    };
     let cfg = VmConfig {
         vcpus: 1,
         memory_mib: args.memory_mib,
         kernel: Some(args.kernel.clone()),
         initrd: Some(args.initrd.clone()),
         cmdline: "console=ttyS0,115200 panic=-1 rdinit=/init NANOVM_AGENT_TICK=1".into(),
+        vsock_cid,
+        require_fork_entropy_seal,
         ..VmConfig::default()
     };
     let golden = hv.create_vm(&cfg).context("create golden VM")?;
@@ -196,7 +260,13 @@ fn main() -> Result<()> {
     let rss_after_kib = rss_kib();
 
     // 4) Latency report.
-    print_results(&latencies, total, rss_before_kib, rss_after_kib);
+    print_results(
+        &latencies,
+        total,
+        rss_before_kib,
+        rss_after_kib,
+        args.fork_mode,
+    );
 
     // 5) Density phase: spin up `--alive N` forks, keep them alive, sample.
     if args.alive > 0 {
@@ -531,6 +601,7 @@ fn print_results(
     total: Duration,
     rss_before_kib: Option<u64>,
     rss_after_kib: Option<u64>,
+    fork_mode: ForkMode,
 ) {
     let n = latencies.len();
     let mut sorted = latencies.to_vec();
@@ -552,8 +623,20 @@ fn print_results(
         0.0
     };
 
+    let (mode_label, mode_caveat) = match fork_mode {
+        ForkMode::UnsafeFast => (
+            "unsafe-fast (post-fork entropy seal DISABLED)",
+            Some("[UNSAFE] not a production fork number; see --fork-mode safe"),
+        ),
+        ForkMode::Safe => ("safe (post-fork entropy seal required)", None),
+    };
+
     println!();
     println!("=== nanovm-fork-bench results ===");
+    println!("fork mode:       {mode_label}");
+    if let Some(c) = mode_caveat {
+        println!("                 {c}");
+    }
     println!("forks:           {n}");
     println!("total wall time: {total:?}");
     println!("throughput:      {throughput:.1} forks/sec");
