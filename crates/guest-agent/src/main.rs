@@ -134,7 +134,6 @@ fn main() {
     // that make the agent testable without a guest.
     if let Some(port) = vsock_port_from_env() {
         run_vsock_session(port);
-        return;
     }
 
     let framed = std::env::var_os("NANOVM_AGENT_FRAMED").is_some();
@@ -150,8 +149,10 @@ fn main() {
 }
 
 /// Parse the host port from `NANOVM_AGENT_VSOCK`. `None` disables vsock
-/// mode. A bare/`1`/non-numeric value selects [`DEFAULT_VSOCK_PORT`]; a
-/// numeric value sets the port explicitly.
+/// mode. A non-numeric value falls back to [`DEFAULT_VSOCK_PORT`]; a
+/// numeric value is used as-is (including small values such as `1`
+/// — callers must set this to the real host listener port, which is
+/// 1024 for the vm-kvm engine today).
 fn vsock_port_from_env() -> Option<u32> {
     let val = std::env::var("NANOVM_AGENT_VSOCK").ok()?;
     Some(val.trim().parse::<u32>().unwrap_or(DEFAULT_VSOCK_PORT))
@@ -165,19 +166,40 @@ fn vsock_port_from_env() -> Option<u32> {
 /// `docs/vsock-snapshot-design.md`) — without a reboot.
 ///
 /// As the guest's PID 1 the agent must not exit (that panics the
-/// kernel), so a connect budget that drains without a success, and
-/// a session end followed by a drained reconnect budget, both fall
-/// through to a parked halt loop rather than returning.
-fn run_vsock_session(port: u32) {
+/// kernel), so the function is divergent (`-> !`): a drained
+/// connect budget sleeps and retries forever rather than returning
+/// or parking, so a snapshot taken while the host listener was
+/// briefly unreachable still answers `post_fork_reseed` once the
+/// fork's `TRANSPORT_RESET` lands and the retry wakes.
+fn run_vsock_session(port: u32) -> ! {
     kmsg_log(&format!(
         "nanovm-agent: vsock mode (proto v{PROTOCOL_VERSION}, host_cid={VMADDR_CID_HOST}, port={port}, pid={})\n",
         std::process::id(),
     ));
 
     loop {
-        let Some(stream) = connect_with_budget(port, /* label */ "connect") else {
-            kmsg_log("nanovm-agent: vsock connect gave up; parking\n");
-            park_forever();
+        let stream = match connect_with_budget(port, /* label */ "connect") {
+            Some(s) => s,
+            None => {
+                // Pre-PR 432 the agent parked here forever, which was
+                // fatal in a snapshot/restore flow: a guest whose
+                // boot-time connects all failed (e.g. because the
+                // host listener wasn't up yet, or the port was wrong)
+                // was snapshotted parked, and the restored fork's
+                // `TRANSPORT_RESET` had no reconnect loop to deliver
+                // into — `post_fork_reseed` then timed out and the
+                // fail-closed seal killed every fork. Keep retrying
+                // forever at a longer cadence; PID 1 still never
+                // exits, and the host listener persists across
+                // TRANSPORT_RESET events so a later retry can
+                // succeed.
+                kmsg_log(
+                    "nanovm-agent: vsock connect budget drained; \
+                     sleeping 5 s and retrying\n",
+                );
+                std::thread::sleep(std::time::Duration::from_secs(5));
+                continue;
+            }
         };
 
         kmsg_log("nanovm-agent: vsock connected; serving requests\n");
@@ -239,15 +261,6 @@ fn run_tick_loop() -> ! {
         std::hint::black_box(x);
         kmsg_log(&format!("nanovm-tick {n}\n"));
         n = n.wrapping_add(1);
-    }
-}
-
-/// Sleep indefinitely. Used after the agent's work is done so PID 1
-/// never returns (which would panic the guest kernel); the host tears
-/// the VM down when it's finished.
-fn park_forever() -> ! {
-    loop {
-        std::thread::sleep(std::time::Duration::from_secs(3600));
     }
 }
 

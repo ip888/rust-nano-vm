@@ -94,9 +94,19 @@ mkdir -p /run/nanovm
 # clearly separable from the kernel + init log stream, and so kmsg
 # rate-limiting cannot silently drop agent lines. `cat` the tail
 # below if the agent doesn't survive the sanity check.
-NANOVM_AGENT_VSOCK=1 /sbin/nanovm-agent >/run/nanovm/agent.log 2>&1 &
+# The host engine places `NANOVM_AGENT_VSOCK=1024` on the kernel
+# cmdline whenever `vsock_cid` is set (crates/vm-kvm/src/lib.rs:2104).
+# Linux hands unknown `key=value` cmdline tokens to PID 1 as
+# environment variables, which this shell inherits — so the env var
+# is already set to the real host listener port when the engine
+# runs us. Fall back to 1024 only if it is missing (keeps this
+# rootfs usable outside the engine for smoke checks); never ship
+# a literal `=1`, which the agent would faithfully try to connect
+# to and get reset by the (nonexistent) port-1 listener.
+export NANOVM_AGENT_VSOCK="${NANOVM_AGENT_VSOCK:-1024}"
+/sbin/nanovm-agent >/run/nanovm/agent.log 2>&1 &
 AGENT_PID=$!
-echo "[init] nanovm-agent pid=${AGENT_PID}, vsock port 1024"
+echo "[init] nanovm-agent pid=${AGENT_PID}, vsock port ${NANOVM_AGENT_VSOCK}"
 # Short gate so a mis-exec surfaces here rather than as an opaque
 # "post-fork entropy seal failed" when the first fork lands. Matches
 # the JVM-alive check below.
