@@ -138,7 +138,7 @@ JVM workload required — small agent initramfs is enough), use
 ```sh
 cargo run --release --features kvm --bin nanovm-fork-bench -- \
   --kernel tools/kernel/cache/bzImage-jvm \
-  --initrd tools/kvm-images/cache/agent-initramfs.cpio.gz \
+  --initrd tools/initramfs/cache/initramfs-agent.cpio \
   --forks 100 \
   --warm-pool 10 \
   --alive 50

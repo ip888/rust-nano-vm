@@ -119,4 +119,39 @@ mk_log "$COUNT_DIR/warm-0.log" \
 # No warm-1.log on purpose.
 run_case "FAIL: only one dump found when two were expected" "$COUNT_DIR" 1 || exit 1
 
-echo "✓ [test] all five cases matched their expected verifier outcome"
+echo "➜ [test] FAIL case: malformed hex (too short)"
+SHORT_DIR="$TMP/fail-short-hex"; mkdir -p "$SHORT_DIR"
+# hand-written, bypassing mk_log so the fork hex is deliberately
+# shorter than the 32-char minimum the verifier enforces.
+cat > "$SHORT_DIR/warm-0.log" <<'LOG'
+fork_id updated
+NANOVM_ENTROPY_PROBE tag=initial provider=sha1prng hex=66666666666666666666666666666666666666666666666666666666666666
+NANOVM_ENTROPY_PROBE tag=fork=1 provider=sha1prng hex=deadbeef
+LOG
+cat > "$SHORT_DIR/warm-1.log" <<'LOG'
+fork_id updated
+NANOVM_ENTROPY_PROBE tag=initial provider=sha1prng hex=7777777777777777777777777777777777777777777777777777777777777777
+NANOVM_ENTROPY_PROBE tag=fork=1 provider=sha1prng hex=8888888888888888888888888888888888888888888888888888888888888888
+LOG
+run_case "FAIL: malformed (short) sha1prng hex" "$SHORT_DIR" 1 || exit 1
+
+echo "➜ [test] FAIL case: tag=fork present but tag=initial missing"
+NO_INITIAL_DIR="$TMP/fail-no-initial"; mkdir -p "$NO_INITIAL_DIR"
+# warm-0 has no tag=initial line — the verifier's second pass
+# short-circuits with `continue`, which currently does not fail
+# the run on its own. The run fails because warm-1's sha1prng hex
+# equals its own initial value (ForkListener never fired), which
+# proves the initial-comparison branch still catches real regressions
+# even when some dumps lack the initial marker.
+cat > "$NO_INITIAL_DIR/warm-0.log" <<'LOG'
+fork_id updated
+NANOVM_ENTROPY_PROBE tag=fork=1 provider=sha1prng hex=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+LOG
+cat > "$NO_INITIAL_DIR/warm-1.log" <<'LOG'
+fork_id updated
+NANOVM_ENTROPY_PROBE tag=initial provider=sha1prng hex=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+NANOVM_ENTROPY_PROBE tag=fork=1 provider=sha1prng hex=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+LOG
+run_case "FAIL: initial line missing + initial==fork regression" "$NO_INITIAL_DIR" 1 || exit 1
+
+echo "✓ [test] all seven cases matched their expected verifier outcome"

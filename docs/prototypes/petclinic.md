@@ -68,14 +68,20 @@ result. Both are recorded so anyone reproducing the demo can compare.
 - ~1 GiB free in `tools/java-rootfs/cache/`
 - Rust toolchain matching `rust-toolchain.toml`
 
-### 2. Fetch the guest kernel
+### 2. Build the guest kernel
 
 ```sh
-tools/kvm-images/fetch.sh tools/kvm-images/cache
+KERNEL_PROFILE=jvm tools/kernel/build-tiny-kernel.sh
 ```
 
-The nanovm-jvm-bench step below reads `tools/kernel/cache/bzImage-jvm`;
-a fresh checkout has no file there.
+Produces `tools/kernel/cache/bzImage-jvm` (~1.5 MB bzImage with
+TCP/IP + virtio-net + HW\_RANDOM enabled — the profile `nanovm-jvm-bench`
+expects). First run takes 10-15 min; later runs short-circuit if
+the artifact is newer than `jvm.fragment`.
+
+Firecracker's prebuilt `tools/kvm-images/fetch.sh` emits an ELF
+`vmlinux`, not a bzImage, so vm-kvm rejects it with
+"Invalid bzImage" — use the build above.
 
 ### 3. Build the rootfs
 

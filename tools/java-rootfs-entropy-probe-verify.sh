@@ -108,6 +108,10 @@ echo "➜ [g4-verify] parsing serial dumps in $OUT_DIR"
 mapfile -t DUMP_FILES < <(find "$OUT_DIR" -maxdepth 1 -name 'warm-*.log' | sort)
 if [[ ${#DUMP_FILES[@]} -ne $FORKS ]]; then
     echo "✗ [g4-verify] expected $FORKS fork dumps, found ${#DUMP_FILES[@]}" >&2
+    if [[ $SKIP_BENCH -eq 1 ]]; then
+        echo "  --skip-bench only parses existing warm-*.log fixtures;" >&2
+        echo "  drop them into $OUT_DIR first, or omit --skip-bench to run the bench." >&2
+    fi
     ls -la "$OUT_DIR" >&2
     exit 1
 fi
@@ -164,8 +168,10 @@ for dump in "${DUMP_FILES[@]}"; do
 done
 
 # Surface any WARN/ERROR the bench emitted even on PASS, so a flaky
-# run doesn't get silently buried.
-if grep -nE 'WARN|ERROR|warning:' "$OUT_DIR/bench.log" >/dev/null 2>&1; then
+# run doesn't get silently buried. Guarded on bench.log's presence
+# so --skip-bench (which does not run the bench) does not trip.
+if [[ -f "$OUT_DIR/bench.log" ]] && \
+   grep -nE 'WARN|ERROR|warning:' "$OUT_DIR/bench.log" >/dev/null 2>&1; then
     echo "  [g4-verify] bench.log has WARN/ERROR lines (may be unrelated):"
     grep -nE 'WARN|ERROR|warning:' "$OUT_DIR/bench.log" | head -5 | sed 's/^/    /'
 fi
