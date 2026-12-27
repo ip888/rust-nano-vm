@@ -19,6 +19,8 @@ mod cgroups;
 #[cfg(feature = "kvm")]
 mod seccomp;
 #[cfg(feature = "kvm")]
+mod timing;
+#[cfg(feature = "kvm")]
 mod virtio_net_dev;
 #[cfg(feature = "kvm")]
 mod vmstate;
@@ -721,8 +723,10 @@ fn rpc_response_body(resp: proto::Response) -> VmResult<proto::ResponseBody> {
 fn post_fork_reseed(backend: &VsockBackend, fork_id: &str) -> VmResult<u64> {
     use std::time::Duration;
 
+    let mut timing = timing::Timing::start("reseed");
     let mut seed = [0u8; 32];
     read_host_entropy(&mut seed)?;
+    timing.mark("entropy_read");
 
     let body = rpc_oneshot(
         backend,
@@ -731,6 +735,7 @@ fn post_fork_reseed(backend: &VsockBackend, fork_id: &str) -> VmResult<u64> {
         },
         Duration::from_secs(5),
     )?;
+    timing.mark("reseed_rpc");
     let expected = seed.len() as u64;
     let bytes = match body {
         proto::ResponseBody::EntropyMixed { bytes } if bytes == expected => bytes,
@@ -754,7 +759,11 @@ fn post_fork_reseed(backend: &VsockBackend, fork_id: &str) -> VmResult<u64> {
         Duration::from_secs(5),
     )?;
     match body {
-        proto::ResponseBody::ForkNotified => Ok(bytes),
+        proto::ResponseBody::ForkNotified => {
+            timing.mark("notify_fork_rpc");
+            timing.finish();
+            Ok(bytes)
+        }
         other => Err(VmError::Backend(format!(
             "vm-kvm: unexpected notify_fork response: {other:?}"
         ))),
@@ -2470,6 +2479,11 @@ impl Hypervisor for KvmHypervisor {
     }
 
     fn restore(&self, snap: SnapshotId) -> VmResult<VmHandle> {
+        // Opt-in phase timing (`NANOVM_TIMING=1`). Emits timestamps
+        // and a MajFlt delta to stderr so the laptop-side benches
+        // can grep them without a tracing subscriber. No behaviour
+        // change when the env var is unset.
+        let mut timing = timing::Timing::start("restore");
         let (dir, meta, network, source_config) = {
             let inner = self.lock_inner()?;
             let entry = inner
@@ -2499,6 +2513,7 @@ impl Hypervisor for KvmHypervisor {
         #[allow(unused_mut)]
         let (mut runtime, vcpu) =
             self.restore_runtime(&manifest, &dir, &config, network, vsock_state)?;
+        timing.mark("runtime_restored");
         // If the snapshot carried a pending vsock transport-reset
         // event, deliver it into the guest's event queue NOW — before
         // the vCPU runs any guest code — so the virtio_transport
@@ -2567,6 +2582,7 @@ impl Hypervisor for KvmHypervisor {
         )?;
         let id = VmId::next();
         let thread = self.spawn_vcpu_thread(id, vcpu, &runtime);
+        timing.mark("vcpu_spawned");
         // G4 post-fork entropy and fork-id announcement, after the
         // vCPU thread is spawned so the guest-agent has a chance to
         // boot and connect out over vsock.
@@ -2619,6 +2635,9 @@ impl Hypervisor for KvmHypervisor {
                 }
                 eprintln!("vm-kvm: WARNING post-fork reseed failed (opted out of seal): {e}");
             }
+            timing.mark("reseed_done");
+        } else {
+            timing.mark("reseed_skipped");
         }
         // Reseed has succeeded (or has been explicitly opted out of).
         // Only now do we bind the port-forward listeners: a tenant
@@ -2649,6 +2668,7 @@ impl Hypervisor for KvmHypervisor {
                 last_run_error: None,
             },
         );
+        timing.finish();
         Ok(VmHandle {
             id,
             state: VmState::Running,

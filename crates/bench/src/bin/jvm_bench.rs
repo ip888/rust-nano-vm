@@ -81,6 +81,8 @@ mod inner {
     use vm_core::{Hypervisor, SnapshotId, VmConfig, VmId};
     use vm_kvm::KvmHypervisor;
 
+    use crate::probe_http_until_200;
+
     // `serial_output` is a KVM-specific helper, not part of the
     // `Hypervisor` trait, so every function that needs to read guest
     // console output takes `&KvmHypervisor` (concrete) rather than
@@ -186,6 +188,16 @@ mod inner {
         /// tear-down-immediately behaviour.
         #[arg(long, default_value_t = 0)]
         pub hold_fork_secs: u64,
+
+        /// Optional HTTP URL to probe after each fork's restore to
+        /// measure the real "time to first HTTP 200" (not just the
+        /// serial marker). Expects the URL to be reachable from the
+        /// host — i.e. a `virtio-net-smoltcp` port proxy is in play.
+        /// Timeout is 30 s per probe. Left unset (default), no HTTP
+        /// probing happens and behaviour is identical to earlier
+        /// bench runs.
+        #[arg(long)]
+        pub wait_http: Option<String>,
     }
 
     pub(crate) fn run() -> Result<()> {
@@ -318,6 +330,7 @@ mod inner {
                 /* wait_ready_in_fork */ true,
                 serial_dump_dir,
                 args.hold_fork_secs,
+                args.wait_http.as_deref(),
             )?)
         } else {
             None
@@ -335,6 +348,7 @@ mod inner {
                 /* wait_ready_in_fork */ false,
                 serial_dump_dir,
                 args.hold_fork_secs,
+                args.wait_http.as_deref(),
             )?)
         } else {
             None
@@ -399,6 +413,7 @@ mod inner {
         wait_ready_in_fork: bool,
         serial_dump_dir: Option<&Path>,
         hold_fork_secs: u64,
+        wait_http: Option<&str>,
     ) -> Result<PhasePair> {
         println!("\n=== {label} phase: {forks} measured forks (+{warmup} warmup) ===",);
 
@@ -429,6 +444,14 @@ mod inner {
             if let Some(dir) = serial_dump_dir {
                 if let Err(e) = dump_serial(hv, fork.id, dir, label, i) {
                     eprintln!("  {label} fork #{i} serial dump failed: {e:#}");
+                }
+            }
+            if let Some(url) = wait_http {
+                match probe_http_until_200(url, Duration::from_secs(30)) {
+                    Ok(elapsed) => {
+                        eprintln!("  {label} fork #{i} http_200_us={}", elapsed.as_micros())
+                    }
+                    Err(e) => eprintln!("  {label} fork #{i} http probe failed: {e:#}"),
                 }
             }
             if hold_fork_secs > 0 {
@@ -689,4 +712,33 @@ mod inner {
 #[cfg(feature = "kvm")]
 fn main() -> anyhow::Result<()> {
     inner::run()
+}
+
+/// Minimal "wait for HTTP 200" probe. Uses the blocking `reqwest`
+/// client so the bench loop stays sync and single-threaded. Polls at
+/// 5 ms cadence until 200, a non-transient HTTP status, or the
+/// deadline — whichever first. Returns the wall-clock from the start
+/// of the probe. Diagnostic-only: a failure (timeout, connection
+/// reset) is logged by the caller, never breaks the fork loop.
+#[cfg(feature = "kvm")]
+fn probe_http_until_200(
+    url: &str,
+    deadline: std::time::Duration,
+) -> anyhow::Result<std::time::Duration> {
+    use std::time::Instant;
+    let client = reqwest::blocking::Client::builder()
+        .timeout(std::time::Duration::from_secs(2))
+        .build()?;
+    let start = Instant::now();
+    loop {
+        match client.get(url).send() {
+            Ok(resp) if resp.status().as_u16() == 200 => return Ok(start.elapsed()),
+            Ok(_) | Err(_) => {
+                if start.elapsed() >= deadline {
+                    anyhow::bail!("http probe {url}: no 200 within {deadline:?}");
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        }
+    }
 }
