@@ -14,9 +14,8 @@
 
 #[test]
 fn run_vsock_session_does_not_park_on_drained_budget() {
-    let src = std::fs::read_to_string("src/main.rs").expect(
-        "expected to run from crates/guest-agent; could not read src/main.rs",
-    );
+    let src = std::fs::read_to_string("src/main.rs")
+        .expect("expected to run from crates/guest-agent; could not read src/main.rs");
 
     // Find the body of `fn run_vsock_session` and slice to the next
     // top-level `fn ` at column zero, so a `park_forever` in a
