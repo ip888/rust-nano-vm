@@ -167,11 +167,24 @@ const NETWORK_SNAPSHOT_FILE: &str = "network.json";
 ///    side.
 /// 3. **Port forwards get fresh host ports.** Existing behaviour,
 ///    kept — zeroing lets the hypervisor allocate.
-/// G4 preflight (PR 429): refuses a fork restore when the caller
-/// asks for the entropy seal (`VmConfig::require_fork_entropy_seal
-/// = true`, the default) but the VM has no vsock channel to the
-/// guest-agent. Pure function, `/dev/kvm`-free so the rule is
-/// unit-testable; `restore()` applies it before spawning the vCPU.
+pub fn rewrite_config_for_fork_restore(config: &mut vm_core::VmConfig) {
+    for forward in &mut config.port_forwards {
+        forward.host_port = 0;
+    }
+    if config.sandbox_id.is_some() {
+        config.sandbox_id = Some(vm_core::host_netsetup::new_sandbox_id());
+    }
+    config.network_policy = vm_core::GuestNetworkPolicy::default();
+}
+
+/// G4 fork-entropy preflight (PR 429).
+///
+/// Refuses a fork restore when the caller asks for the post-fork
+/// entropy seal (`VmConfig::require_fork_entropy_seal = true`, the
+/// default) but the VM has no vsock channel to the guest-agent.
+/// Pure function, `/dev/kvm`-free so the rule is unit-testable;
+/// `restore()` applies it before spawning the vCPU.
+#[cfg(any(feature = "kvm", test))]
 pub(crate) fn require_fork_entropy_seal_preflight(
     seal_required: bool,
     vsock_present: bool,
@@ -191,16 +204,6 @@ pub(crate) fn require_fork_entropy_seal_preflight(
         ));
     }
     Ok(())
-}
-
-pub fn rewrite_config_for_fork_restore(config: &mut vm_core::VmConfig) {
-    for forward in &mut config.port_forwards {
-        forward.host_port = 0;
-    }
-    if config.sandbox_id.is_some() {
-        config.sandbox_id = Some(vm_core::host_netsetup::new_sandbox_id());
-    }
-    config.network_policy = vm_core::GuestNetworkPolicy::default();
 }
 #[cfg(feature = "kvm")]
 const VSOCK_SNAPSHOT_FILE: &str = "vsock.json";
@@ -3851,8 +3854,7 @@ mod tests {
         // for the PR 429 hole the "Verify real KVM on the laptop"
         // thread reported on main 1538c83.
         let err = require_fork_entropy_seal_preflight(true, false)
-            .err()
-            .expect("seal=true, vsock=absent must fail");
+            .expect_err("seal=true, vsock=absent must fail");
         assert!(
             matches!(err, vm_core::VmError::Backend(_)),
             "error must be VmError::Backend to keep the Err arm of \
