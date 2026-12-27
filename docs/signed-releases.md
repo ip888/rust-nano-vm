@@ -7,9 +7,8 @@ Starting with `v0.0.3`, every release artifact is auditable:
   which embeds a compressed dependency manifest inside each binary.
   Each tarball ships alongside a SHA256 checksum and an SPDX JSON SBOM
   (`*.spdx.json`) generated with [Syft](https://github.com/anchore/syft).
-- **Container images** at `ghcr.io/ip888/nanovm-control-plane`,
-  `ghcr.io/ip888/nanovm-control-plane-kvm`, and
-  `ghcr.io/ip888/nanovm-operator` are signed with
+- **Container images** at `ghcr.io/ip888/nanovm-control-plane` and
+  `ghcr.io/ip888/nanovm-control-plane-kvm` are signed with
   [Sigstore cosign](https://docs.sigstore.dev/) in keyless (OIDC) mode
   tied to this repository's GitHub Actions workflow, and carry an
   SPDX SBOM attached as a cosign attestation.

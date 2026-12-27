@@ -239,8 +239,9 @@ portable CI (no `/dev/kvm`, no root, no nested virt).
    existing JUnit suite fork a pre-warmed container image instead of
    booting one cold.
 4. ✅ **Kubernetes operator** — `NanoVMSnapshot` + `NanoVMDeployment`
-   CRDs, warm-pool intent, HPA; see
-   [docs/kubernetes-operator.md](docs/kubernetes-operator.md).
+   CRDs, warm-pool intent, HPA. The operator now lives in the sibling
+   repository [ip888/rust-nano-vm-k8s](https://github.com/ip888/rust-nano-vm-k8s)
+   and tracks this engine via a pinned git dependency.
 5. **JVM warm-snapshot recipes** — Spring Boot, Quarkus, Micronaut
    documented warmup procedures.
 6. **CRaC integration** — optional, for shops already using CRaC hooks.

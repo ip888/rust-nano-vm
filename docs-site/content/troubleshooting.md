@@ -56,8 +56,9 @@ not before. See [Benchmarking](benchmarking.md).
 
 ## Operator reconciliation does not update a workload
 
-The operator is **unreleased** on tags; install from `main` until it
-ships in a tag. Confirm the CRDs are installed
+The operator now lives in the sibling repository
+[ip888/rust-nano-vm-k8s](https://github.com/ip888/rust-nano-vm-k8s); build
+it from there. Confirm the CRDs are installed
 (`kubectl get crd nanovmdeployments.nanovm.app`) and the operator
 Deployment is `Available`. Logs live in
 `kubectl logs -n <ns> deploy/nanovm-operator`.
