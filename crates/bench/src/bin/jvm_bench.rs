@@ -198,6 +198,16 @@ mod inner {
         /// bench runs.
         #[arg(long)]
         pub wait_http: Option<String>,
+
+        /// Sleep this many milliseconds between snapshot creation
+        /// and the very first fork of each phase. Default 0 (no
+        /// delay). Used to diagnose slow first-fork reseed: if the
+        /// first reseed_rpc stays slow at e.g. 30 s delay, the cost
+        /// is first-touch memory work; if it drops, the snapshot
+        /// was still being written to disk or the golden VM was
+        /// competing for the host.
+        #[arg(long, default_value_t = 0)]
+        pub pre_fork_delay_ms: u64,
     }
 
     pub(crate) fn run() -> Result<()> {
@@ -331,6 +341,7 @@ mod inner {
                 serial_dump_dir,
                 args.hold_fork_secs,
                 args.wait_http.as_deref(),
+                args.pre_fork_delay_ms,
             )?)
         } else {
             None
@@ -349,6 +360,7 @@ mod inner {
                 serial_dump_dir,
                 args.hold_fork_secs,
                 args.wait_http.as_deref(),
+                args.pre_fork_delay_ms,
             )?)
         } else {
             None
@@ -414,6 +426,7 @@ mod inner {
         serial_dump_dir: Option<&Path>,
         hold_fork_secs: u64,
         wait_http: Option<&str>,
+        pre_fork_delay_ms: u64,
     ) -> Result<PhasePair> {
         println!("\n=== {label} phase: {forks} measured forks (+{warmup} warmup) ===",);
 
@@ -423,6 +436,12 @@ mod inner {
         let phase_start = Instant::now();
 
         for i in 0..total_iters {
+            if i == 0 && pre_fork_delay_ms > 0 {
+                eprintln!(
+                    "  {label} pre-fork-delay-ms={pre_fork_delay_ms} (sleeping before first fork)"
+                );
+                std::thread::sleep(Duration::from_millis(pre_fork_delay_ms));
+            }
             let t = Instant::now();
             let fork = hv
                 .restore(snap)
