@@ -261,14 +261,12 @@ mod inner {
             // `NotifyFork` to it on every fork (PR #429 refuses
             // without it when the seal is required).
             vsock_cid: Some(3),
-            // The Java rootfs ships `nanovm-fork-hook`; gate
-            // every restore on its userspace-reseed ack before
-            // the port-forward listener binds (see
-            // `docs/fork-entropy-design.md` §7). Without this,
-            // the two Petclinic ports above would open ~150 ms
-            // before `SecureRandom.onFork` has refreshed the
-            // JVM's PRNG buffer.
-            expect_fork_hook: true,
+            // `expect_fork_hook` stays off here until phase 3
+            // lands the Spring Boot starter / Petclinic rootfs
+            // side that writes `/run/nanovm/fork_hook_done`.
+            // Flipping it on without the writer would time out
+            // every restore. See `docs/fork-entropy-design.md`
+            // §7 and PR #448's ordering note.
             ..VmConfig::default()
         };
 
