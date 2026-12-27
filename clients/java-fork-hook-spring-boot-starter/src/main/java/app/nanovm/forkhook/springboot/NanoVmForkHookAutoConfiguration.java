@@ -62,9 +62,10 @@ public class NanoVmForkHookAutoConfiguration {
             ackPath = Path.of(ForkHookDoneWriter.DEFAULT_PATH);
         }
         ForkHookDoneWriter writer = new ForkHookDoneWriter(ackPath);
-        // Clear any ack left over in /run/nanovm/ by the parent snapshot's tmpfs,
-        // so the host-side wait never matches a stale id even if this fork's
-        // writer were to crash before firing.
+        // Clear any ack that already sits in /run/nanovm/ when this JVM starts.
+        // Runs once in the parent JVM before the first snapshot; the guest-agent
+        // handler's per-fork_id match is the real guard against stale acks on
+        // the child side.
         writer.removeStaleAck();
         return writer;
     }

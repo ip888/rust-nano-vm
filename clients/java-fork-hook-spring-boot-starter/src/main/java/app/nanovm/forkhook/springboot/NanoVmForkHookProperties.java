@@ -50,9 +50,10 @@ public class NanoVmForkHookProperties {
      * Path of the ack file written by {@link ForkHookDoneWriter} after every earlier {@link
      * app.nanovm.forkhook.ForkListener} has returned. Defaults to {@link
      * ForkHookDoneWriter#DEFAULT_PATH} ({@code /run/nanovm/fork_hook_done}). The {@code
-     * -Dnanovm.forkHookDonePath} system property, when set, wins over this value. The host-side
-     * engine polls this file as part of the {@code WaitForForkHookDone} RPC (see {@code
-     * docs/fork-entropy-design.md} §7).
+     * -Dnanovm.forkHookDonePath} system property, when set, wins over this value and over anything
+     * in {@code application.properties} / {@code application.yml}; setting both is confusing, so
+     * pick one. The host-side engine polls this file as part of the {@code WaitForForkHookDone} RPC
+     * (see {@code docs/fork-entropy-design.md} §7).
      */
     private String forkHookDonePath;
 

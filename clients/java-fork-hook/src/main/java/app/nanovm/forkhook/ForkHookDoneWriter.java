@@ -44,9 +44,12 @@ public final class ForkHookDoneWriter implements ForkListener {
     }
 
     /**
-     * Remove any ack left over from the parent snapshot's tmpfs. Called once at starter startup so
-     * the host-side wait never matches a stale id even if the writer happens to crash on this fork.
-     * Safe to call when the file does not exist.
+     * Remove any ack left over from the parent snapshot's tmpfs. Intended to run once, in the
+     * parent JVM at starter bean creation, before the first snapshot: forked children do not re-run
+     * Spring bean factories, so this is NOT a defense against a child-side crash. The real guard
+     * against a stale ack satisfying a child's wait is the guest-agent handler, which only accepts
+     * an ack whose trimmed content equals the requested {@code fork_id}. Safe to call when the file
+     * does not exist.
      */
     public void removeStaleAck() {
         try {

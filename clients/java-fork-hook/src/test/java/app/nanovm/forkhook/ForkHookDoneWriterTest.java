@@ -68,9 +68,28 @@ class ForkHookDoneWriterTest {
     }
 
     @Test
-    void firesAfterReseeder(@TempDir Path dir) throws IOException, InterruptedException {
-        // Integration shape: ForkIdWatcher fires a reseeder then the writer. The writer
-        // must produce an ack whose content is the fork id the reseeder just saw.
+    void onForkSwallowsIoErrorsWhenAckPathIsUnwritable(@TempDir Path dir) throws IOException {
+        // Point the writer at a path whose parent cannot be created because an
+        // existing regular file occupies that path. createDirectories fails and
+        // the writer must fail closed: no ack file written, no throw. The
+        // host-side fork_hook_timeout then fires and restore() fails closed.
+        Path blocker = dir.resolve("blocker");
+        Files.writeString(blocker, "not-a-directory");
+        Path ack = blocker.resolve("fork_hook_done");
+        ForkHookDoneWriter writer = new ForkHookDoneWriter(ack);
+
+        // Must not throw — the whole point is to let the host-side timeout
+        // decide, not to crash the fork hook.
+        writer.onFork(new ForkEvent("fork-io-err"));
+
+        assertFalse(Files.exists(ack), "no ack file must be produced on IO error");
+    }
+
+    @Test
+    void firesAfterPriorListener(@TempDir Path dir) throws IOException, InterruptedException {
+        // Integration shape: ForkIdWatcher fires a prior listener then the writer. The
+        // writer must produce an ack whose content is the fork id the earlier
+        // listener just saw.
         Path forkIdFile = dir.resolve("fork_id");
         Path ack = dir.resolve("fork_hook_done");
         ForkHookDoneWriter writer = new ForkHookDoneWriter(ack);
