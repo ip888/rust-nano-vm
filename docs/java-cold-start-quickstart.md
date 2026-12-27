@@ -104,7 +104,7 @@ initramfs — the bench boots, warms, snapshots and benchmarks in one invocation
 
 ```sh
 cargo run --release --features kvm --bin nanovm-jvm-bench -- \
-  --kernel tools/kvm-images/cache/vmlinux \
+  --kernel tools/kernel/cache/bzImage-jvm \
   --initramfs tools/my-app-rootfs/initramfs.cpio.gz \
   --snapshot-at warm \
   --forks 10
@@ -137,8 +137,8 @@ JVM workload required — small agent initramfs is enough), use
 
 ```sh
 cargo run --release --features kvm --bin nanovm-fork-bench -- \
-  --kernel tools/kvm-images/cache/vmlinux \
-  --initrd tools/kvm-images/cache/agent-initramfs.cpio.gz \
+  --kernel tools/kernel/cache/bzImage-jvm \
+  --initrd tools/initramfs/cache/initramfs-agent.cpio \
   --forks 100 \
   --warm-pool 10 \
   --alive 50

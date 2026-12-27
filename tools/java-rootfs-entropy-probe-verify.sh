@@ -9,7 +9,8 @@
 #       [--kernel <path>] \
 #       [--initramfs <path>] \
 #       [--forks N] \
-#       [--out <dir>]
+#       [--out <dir>] \
+#       [--skip-bench]
 #
 # Exit codes:
 #   0  PASS — every measured fork emitted a unique tag=fork hex value
@@ -21,6 +22,10 @@
 #   - A probe initramfs at tools/java-rootfs/cache-entropy-probe/initramfs.cpio.gz
 #     (produced by tools/java-rootfs-entropy-probe.sh); or --initramfs
 #   - /dev/kvm access
+#
+# --skip-bench parses an existing --out directory (warm-*.log files)
+# without running the bench. Used by the /dev/kvm-free test harness
+# at tools/tests/java-rootfs-entropy-probe-verify-test.sh.
 
 set -euo pipefail
 
@@ -31,57 +36,68 @@ KERNEL="${WORKSPACE_ROOT}/tools/kernel/cache/bzImage-jvm"
 INITRAMFS="${WORKSPACE_ROOT}/tools/java-rootfs/cache-entropy-probe/initramfs.cpio.gz"
 FORKS=2
 OUT_DIR=""
+SKIP_BENCH=0
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
-        --kernel)    KERNEL="$2"; shift 2 ;;
-        --initramfs) INITRAMFS="$2"; shift 2 ;;
-        --forks)     FORKS="$2"; shift 2 ;;
-        --out)       OUT_DIR="$2"; shift 2 ;;
-        --help|-h)   grep '^#' "$0" | head -24; exit 0 ;;
-        *)           echo "unknown flag: $1" >&2; exit 2 ;;
+        --kernel)     KERNEL="$2"; shift 2 ;;
+        --initramfs)  INITRAMFS="$2"; shift 2 ;;
+        --forks)      FORKS="$2"; shift 2 ;;
+        --out)        OUT_DIR="$2"; shift 2 ;;
+        --skip-bench) SKIP_BENCH=1; shift ;;
+        --help|-h)    grep '^#' "$0" | head -28; exit 0 ;;
+        *)            echo "unknown flag: $1" >&2; exit 2 ;;
     esac
 done
 
-if [[ ! -f "$KERNEL" ]]; then
-    echo "✗ kernel not found: $KERNEL" >&2
-    exit 2
-fi
-if [[ ! -f "$INITRAMFS" ]]; then
-    echo "✗ probe initramfs not found: $INITRAMFS" >&2
-    echo "  build it with: tools/java-rootfs-entropy-probe.sh <probe.jar>" >&2
-    exit 2
-fi
 if [[ -z "$OUT_DIR" ]]; then
     OUT_DIR="$(mktemp -d)"
     trap 'rm -rf "$OUT_DIR"' EXIT
 fi
 mkdir -p "$OUT_DIR"
 
-echo "➜ [g4-verify] running nanovm-jvm-bench (forks=$FORKS, out=$OUT_DIR)"
-# --warmup 0 keeps every fork a measured one (its serial dump lands
-# in the output dir). --hold-fork-secs 5 gives Spring Boot enough
-# time to reach its /entropy call and print both markers before the
-# bench tears the fork down.
-set +e
-(
-    cd "$WORKSPACE_ROOT"
-    cargo run --release -p bench --features kvm --bin nanovm-jvm-bench -- \
-        --kernel "$KERNEL" \
-        --initramfs "$INITRAMFS" \
-        --snapshot-at warm \
-        --forks "$FORKS" \
-        --warmup 0 \
-        --hold-fork-secs 5 \
-        --serial-dump-dir "$OUT_DIR" \
-        > "$OUT_DIR/bench.log" 2>&1
-)
-rc=$?
-set -e
-if [[ $rc -ne 0 ]]; then
-    echo "✗ [g4-verify] bench exited $rc; see $OUT_DIR/bench.log" >&2
-    tail -40 "$OUT_DIR/bench.log" >&2 || true
-    exit 2
+if [[ $SKIP_BENCH -eq 0 ]]; then
+    if [[ ! -f "$KERNEL" ]]; then
+        echo "✗ kernel not found: $KERNEL" >&2
+        exit 2
+    fi
+    if [[ ! -f "$INITRAMFS" ]]; then
+        echo "✗ probe initramfs not found: $INITRAMFS" >&2
+        echo "  build it with: tools/java-rootfs-entropy-probe.sh <probe.jar>" >&2
+        exit 2
+    fi
+fi
+
+if [[ $SKIP_BENCH -eq 0 ]]; then
+    echo "➜ [g4-verify] running nanovm-jvm-bench (forks=$FORKS, out=$OUT_DIR)"
+    # --warmup 0 keeps every fork a measured one (its serial dump
+    # lands in the output dir). --hold-fork-secs 5 gives Spring Boot
+    # enough time to reach its /entropy call and print both markers
+    # before the bench tears the fork down. jvm_bench writes
+    # warm-<i>.log AFTER the hold (crates/bench/src/bin/jvm_bench.rs,
+    # around line 465), so the dump captures the probe lines.
+    set +e
+    (
+        cd "$WORKSPACE_ROOT"
+        cargo run --release -p bench --features kvm --bin nanovm-jvm-bench -- \
+            --kernel "$KERNEL" \
+            --initramfs "$INITRAMFS" \
+            --snapshot-at warm \
+            --forks "$FORKS" \
+            --warmup 0 \
+            --hold-fork-secs 5 \
+            --serial-dump-dir "$OUT_DIR" \
+            > "$OUT_DIR/bench.log" 2>&1
+    )
+    rc=$?
+    set -e
+    if [[ $rc -ne 0 ]]; then
+        echo "✗ [g4-verify] bench exited $rc; see $OUT_DIR/bench.log" >&2
+        tail -40 "$OUT_DIR/bench.log" >&2 || true
+        exit 2
+    fi
+else
+    echo "➜ [g4-verify] --skip-bench: parsing existing dumps in $OUT_DIR"
 fi
 
 # Parse serial dumps: the dumps `nanovm-jvm-bench --serial-dump-dir`
@@ -92,6 +108,10 @@ echo "➜ [g4-verify] parsing serial dumps in $OUT_DIR"
 mapfile -t DUMP_FILES < <(find "$OUT_DIR" -maxdepth 1 -name 'warm-*.log' | sort)
 if [[ ${#DUMP_FILES[@]} -ne $FORKS ]]; then
     echo "✗ [g4-verify] expected $FORKS fork dumps, found ${#DUMP_FILES[@]}" >&2
+    if [[ $SKIP_BENCH -eq 1 ]]; then
+        echo "  --skip-bench only parses existing warm-*.log fixtures;" >&2
+        echo "  drop them into $OUT_DIR first, or omit --skip-bench to run the bench." >&2
+    fi
     ls -la "$OUT_DIR" >&2
     exit 1
 fi
@@ -148,8 +168,10 @@ for dump in "${DUMP_FILES[@]}"; do
 done
 
 # Surface any WARN/ERROR the bench emitted even on PASS, so a flaky
-# run doesn't get silently buried.
-if grep -nE 'WARN|ERROR|warning:' "$OUT_DIR/bench.log" >/dev/null 2>&1; then
+# run doesn't get silently buried. Guarded on bench.log's presence
+# so --skip-bench (which does not run the bench) does not trip.
+if [[ -f "$OUT_DIR/bench.log" ]] && \
+   grep -nE 'WARN|ERROR|warning:' "$OUT_DIR/bench.log" >/dev/null 2>&1; then
     echo "  [g4-verify] bench.log has WARN/ERROR lines (may be unrelated):"
     grep -nE 'WARN|ERROR|warning:' "$OUT_DIR/bench.log" | head -5 | sed 's/^/    /'
 fi

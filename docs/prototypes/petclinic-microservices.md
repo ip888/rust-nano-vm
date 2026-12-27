@@ -43,11 +43,15 @@ microservices cold-start**.
 - ~2 GiB free in `tools/java-microservices-rootfs/cache/`
 - Rust toolchain matching `rust-toolchain.toml`
 
-### 2. Fetch the guest kernel
+### 2. Build the guest kernel
 
 ```sh
-tools/kvm-images/fetch.sh tools/kvm-images/cache
+KERNEL_PROFILE=jvm tools/kernel/build-tiny-kernel.sh
 ```
+
+Produces `tools/kernel/cache/bzImage-jvm`. Firecracker's prebuilt
+`tools/kvm-images/fetch.sh` emits an ELF `vmlinux` that vm-kvm
+rejects, so the JVM path needs the bzImage build instead.
 
 ### 3. Build the microservices rootfs
 
@@ -110,7 +114,7 @@ that doesn't resolve inside the container.
 
 ```sh
 cargo run --release --features kvm -p bench --bin nanovm-microservices-bench -- \
-    --kernel    tools/kvm-images/cache/vmlinux \
+    --kernel    tools/kernel/cache/bzImage-jvm \
     --initramfs tools/java-microservices-rootfs/cache/initramfs.cpio.gz \
     --memory-mib 4096 \
     --snapshot-at both \
