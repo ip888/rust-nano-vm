@@ -852,6 +852,49 @@ fn post_fork_reseed(backend: &VsockBackend, fork_id: &str) -> VmResult<u64> {
     }
 }
 
+/// Block on the guest-agent until the userspace fork hook has
+/// written its "reseed done" ack for `fork_id`, or until
+/// `timeout` elapses. Returns the number of bytes in the reply
+/// payload (zero for `ForkHookDone`, kept for symmetry with
+/// [`post_fork_reseed`]).
+///
+/// See `docs/fork-entropy-design.md` §7 for the full gate design
+/// and `RequestBody::WaitForForkHookDone` for the on-wire shape.
+/// The host adds a small margin to the agent-side deadline — the
+/// agent caps `timeout_ms` at 60 s internally, so for very long
+/// host timeouts the agent's own timeout fires first and the
+/// host sees a `Timeout` RpcError here, which surfaces to
+/// `restore()` and is treated as fail-closed.
+#[cfg(feature = "kvm")]
+fn wait_for_fork_hook(
+    backend: &VsockBackend,
+    fork_id: &str,
+    timeout: std::time::Duration,
+) -> VmResult<()> {
+    use std::time::Duration;
+
+    // Give the agent a deadline a little under ours, so its own
+    // reply (whether success or Timeout RpcError) arrives before
+    // the host-side RPC timeout fires.
+    let host_timeout = timeout + Duration::from_millis(500);
+    let timeout_ms = u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX);
+
+    let body = rpc_oneshot(
+        backend,
+        proto::RequestBody::WaitForForkHookDone {
+            fork_id: fork_id.to_string(),
+            timeout_ms,
+        },
+        host_timeout,
+    )?;
+    match body {
+        proto::ResponseBody::ForkHookDone => Ok(()),
+        other => Err(VmError::Backend(format!(
+            "vm-kvm: unexpected wait_for_fork_hook_done response: {other:?}"
+        ))),
+    }
+}
+
 /// Read N bytes from host `/dev/urandom`. Uses the file interface
 /// rather than `getrandom(2)` to avoid pulling in a new dependency —
 /// `/dev/urandom` has been non-blocking since Linux 1.3.30 and is
@@ -2728,13 +2771,56 @@ impl Hypervisor for KvmHypervisor {
         } else {
             timing.mark("reseed_skipped");
         }
-        // Reseed has succeeded (or has been explicitly opted out of).
-        // Only now do we bind the port-forward listeners: a tenant
-        // service in the fork becomes externally reachable strictly
-        // after its `/dev/urandom` has been re-seeded, closing the
-        // window where a TLS or token service could answer with
-        // keys derived from a stale CRNG. (Reapply of PR #392
-        // follow-up that was dropped by the squash.)
+        // After the kernel-side reseed (above), optionally wait for
+        // the guest's userspace fork hook to confirm it has
+        // refreshed any in-process entropy pools (e.g. the JVM's
+        // `SecureRandom`). The kernel reseed closes the CRNG
+        // window; the userspace reseed closes the window where a
+        // language-level PRNG can serve pre-snapshot bytes.
+        //
+        // Gated on `cfg.expect_fork_hook`: a guest that carries
+        // no fork hook would time out on every fork. Templates
+        // and bench binaries that ship a hook flip this on at the
+        // entry point. See `docs/fork-entropy-design.md` §7.
+        if config.expect_fork_hook {
+            if let Some(backend) = runtime.vsock.clone() {
+                let fork_id = format!("nanovm-fork-{}", id.0);
+                if let Err(e) = wait_for_fork_hook(&backend, &fork_id, config.fork_hook_timeout) {
+                    let serial_tail = Self::drain_serial_tail(&runtime, 16 * 1024);
+                    Self::shutdown_runtime(thread, runtime, self.kick_signal);
+                    return Err(VmError::Backend(format!(
+                        "vm-kvm: fork-hook gate failed, restore aborted: {e}\n\
+                         expect_fork_hook=true fork_hook_timeout={:?} fork_id={fork_id}\n\
+                         --- guest serial (last {serial_len} bytes) ---\n{serial}--- end guest serial ---",
+                        config.fork_hook_timeout,
+                        serial_len = serial_tail.len(),
+                        serial = String::from_utf8_lossy(&serial_tail),
+                    )));
+                }
+                timing.mark("fork_hook_done");
+            } else {
+                // expect_fork_hook=true with no vsock is a
+                // producer-side bug: the guest cannot possibly
+                // ack. Fail closed rather than silently opening
+                // port-forward on stale userspace entropy.
+                Self::shutdown_runtime(thread, runtime, self.kick_signal);
+                return Err(VmError::Backend(
+                    "vm-kvm: expect_fork_hook=true but runtime.vsock is None; \
+                     a userspace fork hook cannot ack without a vsock backend"
+                        .into(),
+                ));
+            }
+        }
+        // Reseed (and, where requested, the userspace hook) has
+        // succeeded, or has been explicitly opted out of. Only
+        // now do we bind the port-forward listeners: a tenant
+        // service in the fork becomes externally reachable
+        // strictly after its `/dev/urandom` has been re-seeded
+        // and any in-process PRNG hook has refreshed, closing
+        // the window where a TLS or token service could answer
+        // with keys derived from a stale CRNG or stale
+        // `SecureRandom`. (Reapply of PR #392 follow-up that
+        // was dropped by the squash.)
         #[cfg(feature = "virtio-net-smoltcp")]
         {
             match Self::build_port_proxies(&config, &runtime.net_smoltcp) {

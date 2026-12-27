@@ -252,6 +252,14 @@ mod inner {
             // is the first guest CID; the agent connects out to
             // host CID 2 on port 1024.
             vsock_cid: Some(3),
+            // The Java rootfs ships the `nanovm-fork-hook`
+            // library, so every restore from this golden snapshot
+            // can be gated on the userspace-reseed ack
+            // (`WaitForForkHookDone`) before the port-forward
+            // listener binds. See `docs/fork-entropy-design.md`
+            // §7 — this closes the `SecureRandom` buffered-bytes
+            // window the kernel-side reseed alone does not.
+            expect_fork_hook: true,
             ..VmConfig::default()
         };
         let golden = hv.create_vm(&cfg).context("create golden VM")?;
