@@ -69,19 +69,20 @@ cp "${PROBE_JAR_IN}" "${WORK_DIR}/app.jar"
 
 # Replace the petclinic-builder stage with a direct COPY of the
 # jar you just supplied. Everything else — jdk-extract, the final
-# stage, init.sh, warmup.sh — stays identical to tools/java-rootfs/,
-# so the G4 verification path exercises the same userspace shape
-# the Petclinic demo does.
-python3 - "${WORK_DIR}/Dockerfile" <<'PY'
+# stage, warmup.sh — stays identical to tools/java-rootfs/, so the
+# G4 verification path exercises the same userspace shape the
+# Petclinic demo does. init.sh gets one targeted rewrite below so
+# the probe's `System.out.println` lines reach the host serial.
+python3 -I - "${WORK_DIR}/Dockerfile" "${WORK_DIR}/init.sh" <<'PY'
 import pathlib
 import re
 import sys
 
-path = pathlib.Path(sys.argv[1])
-src = path.read_text()
-# Delete the petclinic-builder stage (anywhere between its FROM and
-# the next FROM) and rewrite the final-stage COPY to pull app.jar
-# from the build context instead of the deleted stage.
+dockerfile = pathlib.Path(sys.argv[1])
+initsh = pathlib.Path(sys.argv[2])
+
+# --- Dockerfile: drop the petclinic-builder stage ---------------------
+src = dockerfile.read_text()
 src = re.sub(
     r"# ---- stage 1: build the Petclinic jar.*?(?=# ---- stage 2)",
     "# ---- stage 1 skipped (probe jar supplied) ---------------------------\n\n",
@@ -93,7 +94,30 @@ src = re.sub(
     "COPY app.jar /opt/petclinic.jar",
     src,
 )
-path.write_text(src)
+dockerfile.write_text(src)
+
+# --- init.sh: route the JVM's stdout/stderr to /dev/kmsg --------------
+# The default rootfs sends JVM stdout/stderr to /tmp/petclinic.log
+# inside the guest so Petclinic's chatty log doesn't drown the host
+# serial. The entropy probe uses `System.out.println` for its tag=
+# markers, so we need those lines on the host. Rewrite just this one
+# redirect; init.sh and warmup.sh are otherwise unchanged. kmsg is
+# already how the agent and `[init]` lines reach the host serial.
+init_src = initsh.read_text()
+patched, n = re.subn(
+    r"> /tmp/petclinic\.log 2>&1 &",
+    "> /dev/kmsg 2>&1 &",
+    init_src,
+)
+if n != 1:
+    raise SystemExit(
+        f"entropy-probe wrapper: expected exactly one JVM redirect in init.sh, found {n}. "
+        "tools/java-rootfs/init.sh has changed shape; update this rewrite."
+    )
+# The `cat /tmp/petclinic.log` in the JVM-death diagnostic no longer
+# has a log to show; leave it (harmless cat of a missing file, guarded
+# by `|| echo …`).
+initsh.write_text(patched)
 PY
 
 # Keep the build cache dir separate so a Petclinic cache still works
