@@ -670,15 +670,21 @@ pub fn router() -> Router<AppState> {
         .route("/usage/by-org", get(usage_by_org))
         .route("/keys", get(crate::keys::list_keys).post(crate::keys::issue_key))
         .route("/keys/:id", axum::routing::delete(crate::keys::revoke_key))
-        // Per-org hard-delete of all VMs and snapshots. Admin-only,
-        // scoped to the caller's own org (no org id in the path).
-        .route(
-            "/orgs/me/data",
-            axum::routing::delete(crate::org_purge::purge_my_org),
-        )
+        // Multi-client (hosted-cloud) data-purge endpoint. Only
+        // compiled into the binary when the `tenancy` feature is
+        // on; Java-release builds with `--no-default-features` drop
+        // the route entirely rather than returning 404, so the
+        // public OpenAPI never advertises it.
         .route("/templates", get(list_templates))
         .route("/templates/:name", get(get_template))
         .route("/health", get(health));
+    #[cfg(feature = "tenancy")]
+    let v1 = v1.route(
+        // Per-org hard-delete of all VMs and snapshots. Admin-only,
+        // scoped to the caller's own org (no org id in the path).
+        "/orgs/me/data",
+        axum::routing::delete(crate::org_purge::purge_my_org),
+    );
     // Billing portal is inside the tenant-auth layer — the caller is a
     // known tenant asking to manage their own subscription.
     #[cfg(feature = "billing")]

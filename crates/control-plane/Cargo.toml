@@ -68,7 +68,18 @@ getrandom = { version = "0.4", optional = true }
 subtle = "2"
 
 [features]
-default = []
+default = ["tenancy"]
+# Multi-client (hosted-cloud) control-plane surface. Groups the
+# tenant-scoped endpoints and support modules that only pay off when
+# the control plane runs as a managed SaaS — today just the
+# per-org "delete all my data" endpoint. Future tenancy-only code
+# (org quotas, cross-tenant audit, per-fork billing-metering) will
+# hang off the same feature so the public Java-cold-start release
+# can ship with `--no-default-features` and get a smaller binary
+# plus a smaller audit surface. On by default to keep every existing
+# caller (tests, CI, deploy/helm chart, cargo test --workspace)
+# compiling unchanged.
+tenancy = []
 # Adds the S3 snapshot store backend to the control plane. Forwards
 # to the `snapshot/s3` feature so `aws-sdk-s3` only ships when the
 # operator actually wants it.
