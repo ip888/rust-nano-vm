@@ -84,23 +84,31 @@ if [[ $rc -ne 0 ]]; then
     exit 2
 fi
 
-# Parse serial dumps: the dumps the bench writes are named
-# <phase>-<idx>.log. Phase is WARM for --snapshot-at warm.
+# Parse serial dumps: the dumps `nanovm-jvm-bench --serial-dump-dir`
+# writes are named `<phase>-<idx>.log`. `dump_serial` lowercases the
+# phase label (crates/bench/src/bin/jvm_bench.rs), so `--snapshot-at
+# warm` gives us `warm-*.log`.
 echo "➜ [g4-verify] parsing serial dumps in $OUT_DIR"
-mapfile -t DUMP_FILES < <(find "$OUT_DIR" -maxdepth 1 -name 'WARM-*.log' -o -name 'warm-*.log' | sort)
+mapfile -t DUMP_FILES < <(find "$OUT_DIR" -maxdepth 1 -name 'warm-*.log' | sort)
 if [[ ${#DUMP_FILES[@]} -ne $FORKS ]]; then
     echo "✗ [g4-verify] expected $FORKS fork dumps, found ${#DUMP_FILES[@]}" >&2
     ls -la "$OUT_DIR" >&2
     exit 1
 fi
 
+# The probe emits two `tag=fork=<id>` lines per event — one for each
+# provider. We pin on `provider=sha1prng` because SHA1PRNG is the
+# provider the per-fork reseed actually swaps (SecureRandomReseeder
+# replaces the SHA1PRNG instance on every fork). The `default`
+# provider on Linux is NativePRNG, which reads /dev/urandom on each
+# nextBytes call and would show "fresh" bytes even if the fork hook
+# were silently broken. Grepping for sha1prng is the real proof.
 fail=0
 declare -A SEEN_HEX
 for dump in "${DUMP_FILES[@]}"; do
-    # One fork emits one or more `tag=fork` lines. Take the first.
-    line="$(grep -m1 'NANOVM_ENTROPY_PROBE tag=fork ' "$dump" || true)"
+    line="$(grep -m1 'NANOVM_ENTROPY_PROBE tag=fork=.* provider=sha1prng' "$dump" || true)"
     if [[ -z "$line" ]]; then
-        echo "✗ [g4-verify] $(basename "$dump"): no 'tag=fork' marker found" >&2
+        echo "✗ [g4-verify] $(basename "$dump"): no 'tag=fork=... provider=sha1prng' marker found" >&2
         fail=1
         continue
     fi
@@ -111,13 +119,40 @@ for dump in "${DUMP_FILES[@]}"; do
         continue
     fi
     if [[ -n "${SEEN_HEX[$hex]:-}" ]]; then
-        echo "✗ [g4-verify] $(basename "$dump"): tag=fork hex matches ${SEEN_HEX[$hex]} — forks share entropy" >&2
+        echo "✗ [g4-verify] $(basename "$dump"): sha1prng hex matches ${SEEN_HEX[$hex]} — forks share entropy" >&2
         fail=1
         continue
     fi
     SEEN_HEX[$hex]="$(basename "$dump")"
-    echo "  $(basename "$dump"): tag=fork hex=${hex:0:16}…"
+    echo "  $(basename "$dump"): sha1prng hex=${hex:0:16}…"
 done
+
+# Also check that the sha1prng bytes a fork prints are DIFFERENT from
+# the `tag=initial provider=sha1prng` line the same dump holds (the
+# bytes the probe saw before the first fork event). Catches a
+# regression where the ForkListener never fires — the fork-side
+# bytes would equal the initial bytes rather than share across
+# forks.
+for dump in "${DUMP_FILES[@]}"; do
+    initial="$(grep -m1 'NANOVM_ENTROPY_PROBE tag=initial provider=sha1prng' "$dump" || true)"
+    fork_line="$(grep -m1 'NANOVM_ENTROPY_PROBE tag=fork=.* provider=sha1prng' "$dump" || true)"
+    if [[ -z "$initial" || -z "$fork_line" ]]; then
+        continue  # already reported above
+    fi
+    i_hex="$(echo "$initial"   | sed -nE 's/.*hex=([0-9a-fA-F]+).*/\1/p')"
+    f_hex="$(echo "$fork_line" | sed -nE 's/.*hex=([0-9a-fA-F]+).*/\1/p')"
+    if [[ "$i_hex" == "$f_hex" ]]; then
+        echo "✗ [g4-verify] $(basename "$dump"): sha1prng hex equals the pre-fork value — ForkListener did not fire" >&2
+        fail=1
+    fi
+done
+
+# Surface any WARN/ERROR the bench emitted even on PASS, so a flaky
+# run doesn't get silently buried.
+if grep -nE 'WARN|ERROR|warning:' "$OUT_DIR/bench.log" >/dev/null 2>&1; then
+    echo "  [g4-verify] bench.log has WARN/ERROR lines (may be unrelated):"
+    grep -nE 'WARN|ERROR|warning:' "$OUT_DIR/bench.log" | head -5 | sed 's/^/    /'
+fi
 
 if [[ $fail -ne 0 ]]; then
     echo "✗ [g4-verify] FAIL — see errors above and $OUT_DIR for full logs" >&2
