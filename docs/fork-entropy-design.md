@@ -377,3 +377,122 @@ raises a GSI edge; the kernel-module half of B1 lands in
 `vmgenid` cargo feature so the warm-fork path on main is
 unaffected until the module and SSDT paths have both been
 exercised on real KVM.
+
+## 7. Userspace reseed gate (`FORK_HOOK_DONE`)
+
+**Status.** Planned. The window between the kernel reseed (which
+happens before the vCPU runs post-fork) and the Java hook's
+userspace reseed (which runs on the next `ForkIdWatcher` poll,
+default 50 ms) is a release blocker, not just a documented
+limit: see `docs/threat-model.md` G4 and
+`clients/java-fork-hook-spring-boot-starter/README.md` for the
+reader-facing story.
+
+### Why a gate, not a tighter poll
+
+A tighter poll — or an inotify-based watcher — narrows the
+window but cannot close it: the port proxy on the host still
+binds strictly after `post_fork_reseed` returns, so the window
+is the **minimum round-trip** from kernel reseed done → guest
+userspace reseeder done. Only a confirmation signal from the
+guest can gate port-bind on userspace completion. A tighter
+poll is still worth doing; it just doesn't replace the gate.
+
+### Shape
+
+1. **Guest-agent RPC `NotifyForkHookDone { fork_id }`** (new).
+   Host → guest is not involved; this is guest-initiated after
+   the agent sees a `/run/nanovm/fork_hook_done` file whose
+   content is the current `fork_id`. The ack file is written by
+   `clients/java-fork-hook` **after** `SecureRandomReseeder.onFork`
+   has returned for every registered `SecureRandom`.
+2. **Engine wait loop.** `vm-kvm`'s `restore()` already calls
+   `post_fork_reseed(&backend, &fork_id)` with the vsock channel
+   it opened. After that returns, if
+   `VmConfig::expect_fork_hook` is set, the engine waits for a
+   matching `NotifyForkHookDone` on the same backend, with
+   `VmConfig::fork_hook_timeout` (default 2 s) as the fail-closed
+   deadline. Only then does the port-proxy bind loop at
+   `vm-kvm/src/lib.rs:2738` run.
+3. **Fail-closed on timeout.** Same shape as the kernel seal
+   fail-closed: tear the runtime down, no VM in `inner.vms`,
+   diagnostic naming `fork_hook_timeout`, `expect_fork_hook`,
+   and the fork_id we were waiting on, so a caller can tell
+   apart "hook wasn't wired up" from "hook crashed".
+
+### Three details that are easy to get wrong
+
+**a. Default on the Java path, opt-in in the engine.**
+`VmConfig::expect_fork_hook` defaults to `false` so a
+`VmConfig::default()` call still works for lab harnesses
+(nanovm-fork-bench unsafe-fast, existing boot tests). Every
+Java-facing entry point flips it to `true`:
+- `nanovm-jvm-bench`, `nanovm-java-demo`
+- `docs/java-cold-start-quickstart.md` worked examples
+- the control-plane producer in `crates/control-plane/src/api.rs`
+  (the one that today hard-codes `require_fork_entropy_seal: true`)
+
+A new user getting a Java sandbox therefore gets the safe
+route by default; they cannot accidentally run without the
+gate.
+
+**b. The confirmation carries `fork_id`.**
+Without binding the ack to a fork id, a `/run/nanovm/fork_hook_done`
+file that happens to live in the parent snapshot's
+`/run` tmpfs could fire as soon as the Java hook's watcher
+reads it in the fork, before the hook actually re-seeded in
+the fork. The ack file's content is the string
+`nanovm-fork-<vm-id>` for the current fork (the same id the
+host writes into `/run/nanovm/fork_id` through
+`post_fork_reseed`); the engine side verifies the
+`NotifyForkHookDone.fork_id` matches the id it just set, and
+rejects (keeps waiting) any that do not. The starter also
+removes any stale `fork_hook_done` on startup for defence in
+depth.
+
+**c. NativePRNG's buffer and mixer must be dropped, not just
+re-seeded.** `SecureRandomReseeder` currently falls through to
+`r.setSeed(fresh)` for `NativePRNG`; that re-seeds
+`NativePRNG.RandomIO.mixRandom` (SHA1PRNG) but **does not clear
+`nextBuffer`** (`src/java.base/unix/classes/sun/security/provider/NativePRNG.java`,
+`ensureBufferValid`, `MAX_BUFFER_TIME = 100` ms). A fork whose
+parent had just drawn from `/dev/urandom` therefore still
+XORs bytes through that cached buffer for up to ~100 ms after
+`setSeed` returns. The right fix is to drop the instance:
+`SecureRandomReseeder.freshNativePRNG()` parallels
+`freshSHA1PRNG()` / `freshDRBG()` and returns a fresh
+`SecureRandom.getInstance("NativePRNG")`, whose `RandomIO`
+holds an empty `nextBuffer` and a freshly-seeded `mixRandom`.
+Registered instances that cannot be replaced (held by
+third-party code) get both `setSeed()` and a "refreshed" flag,
+and the reseeder logs once that the buffer could not be
+cleared for that instance. The test case under
+`clients/java-fork-hook/src/test/.../NativePRNGBufferTest.java`
+asserts this directly: force a draw on an instance, re-seed it
+with the current reseeder, then compare `nextBytes(n)` to what
+the pre-reseed instance would have produced; must differ
+across all `n` ≤ 128 bytes.
+
+### Phases
+
+1. **This PR.** Design (this section); scaffolding — add
+   `VmConfig::expect_fork_hook` and `VmConfig::fork_hook_timeout`
+   as unused fields with `#[serde(default)]`; wire the host
+   side of `NotifyForkHookDone` through `vmm-ipc` as a
+   recognised message with a no-op handler; no engine wait yet.
+2. **Next PR.** Guest-agent side (watch
+   `/run/nanovm/fork_hook_done`, send the RPC, retry on
+   transport reset) + engine wait loop in `restore()` +
+   fail-closed timeout.
+3. **Next-next PR.** `SecureRandomReseeder.freshNativePRNG` +
+   the buffer-regression test + starter wires the ack file
+   write after `SecureRandomReseeder.onFork`.
+4. **Then.** `--fork-mode safe` of `nanovm-jvm-bench` turns the
+   gate on by default; `expect_fork_hook: true` propagates to
+   `nanovm-java-demo`, `nanovm-jvm-bench`, and the
+   control-plane producer.
+
+After phase 4 the first-HTTP-200 measurement on the safe route
+is meaningful. BENCHMARKS §5 and the README cold-start claim
+move to those numbers; G4 moves to "mitigated".
+

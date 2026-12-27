@@ -163,11 +163,37 @@ pub struct VmConfig {
         serde(default = "default_require_fork_entropy_seal")
     )]
     pub require_fork_entropy_seal: bool,
+
+    /// Wait, after the kernel-side post-fork reseed, for a
+    /// guest-initiated `NotifyForkHookDone` RPC carrying the current
+    /// fork_id, and only open port-forward listeners after that ack
+    /// (or fail-closed on timeout). Default `false` so existing lab
+    /// harnesses keep working; Java-facing entry points
+    /// (`nanovm-jvm-bench`, `nanovm-java-demo`, the control-plane
+    /// VM producer) flip it to `true` so a new user gets the safe
+    /// route by default. See `docs/fork-entropy-design.md` §7 for
+    /// the full gate design; the wait loop itself ships in a
+    /// follow-up PR. Today this flag only reserves the field; the
+    /// engine does not yet wait.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub expect_fork_hook: bool,
+
+    /// Fail-closed deadline for the `expect_fork_hook` wait. Ignored
+    /// when `expect_fork_hook == false`. Default 2 seconds, which is
+    /// ~20× the measured 150-300 ms reseed completion window and
+    /// well under `restore()`'s own startup budget.
+    #[cfg_attr(feature = "serde", serde(default = "default_fork_hook_timeout"))]
+    pub fork_hook_timeout: core::time::Duration,
 }
 
 #[cfg(feature = "serde")]
 fn default_require_fork_entropy_seal() -> bool {
     true
+}
+
+#[cfg(feature = "serde")]
+fn default_fork_hook_timeout() -> core::time::Duration {
+    core::time::Duration::from_secs(2)
 }
 
 /// A guest TCP port requested by the VM configuration.
@@ -270,6 +296,8 @@ impl Default for VmConfig {
             network_policy: GuestNetworkPolicy::default(),
             sandbox_id: None,
             require_fork_entropy_seal: true,
+            expect_fork_hook: false,
+            fork_hook_timeout: core::time::Duration::from_secs(2),
         }
     }
 }
