@@ -99,6 +99,12 @@ jobs:
             ${{ runner.os }}-cargo-clippy-
       - name: cargo clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
+      # Also check control-plane with every feature flavour that the
+      # public release toggles. `tenancy` (default-on) gates the
+      # multi-client surface so the Java-cold-start release can
+      # build with `--no-default-features` and ship a smaller binary.
+      - name: cargo clippy (control-plane, no default features)
+        run: cargo clippy -p control-plane --no-default-features --all-targets -- -D warnings
 
   test:
     name: test
@@ -120,6 +126,8 @@ jobs:
         run: cargo build --workspace --locked
       - name: cargo test
         run: cargo test --workspace
+      - name: cargo test (control-plane, no default features)
+        run: cargo test -p control-plane --no-default-features
       - name: Check generated OpenAPI
         run: |
           cargo run -p control-plane --bin nanovm-openapi > /tmp/nanovm-openapi.json
