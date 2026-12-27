@@ -6,6 +6,7 @@ import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import app.nanovm.forkhook.ForkEvent;
+import app.nanovm.forkhook.ForkHookDoneWriter;
 import app.nanovm.forkhook.ForkIdWatcher;
 import app.nanovm.forkhook.ForkListener;
 import app.nanovm.forkhook.SecureRandomReseeder;
@@ -56,6 +57,53 @@ class NanoVmForkHookAutoConfigurationTest {
                                     1,
                                     listener.fireCount.get(),
                                     "user ForkListener should fire exactly once per fork");
+                        });
+    }
+
+    @Test
+    void forkHookDoneWriterFiresAfterReseeder(@TempDir Path tmp) throws Exception {
+        Path forkId = tmp.resolve("fork_id");
+        Path ack = tmp.resolve("fork_hook_done");
+        Files.writeString(forkId, UUID.randomUUID().toString());
+        runner.withPropertyValues(
+                        "nanovm.fork-hook.path=" + forkId.toAbsolutePath(),
+                        "nanovm.fork-hook.fork-hook-done-path=" + ack.toAbsolutePath(),
+                        "nanovm.fork-hook.poll-interval=20ms")
+                .withUserConfiguration(AppRngConfig.class)
+                .run(
+                        ctx -> {
+                            ForkHookDoneWriter writer = ctx.getBean(ForkHookDoneWriter.class);
+                            assertEquals(ack.toAbsolutePath(), writer.path().toAbsolutePath());
+                            TestListener listener = ctx.getBean(TestListener.class);
+                            String newId = UUID.randomUUID().toString();
+                            Files.writeString(forkId, newId);
+                            assertTrue(listener.latch.await(2, TimeUnit.SECONDS));
+                            // User listener fired -> writer must have fired too (it is
+                            // registered after it), and its ack content equals fork_id.
+                            long deadline = System.nanoTime() + 2_000_000_000L;
+                            while (System.nanoTime() < deadline && !Files.isRegularFile(ack)) {
+                                Thread.sleep(20);
+                            }
+                            assertTrue(Files.isRegularFile(ack), "writer must produce the ack");
+                            assertEquals(newId, Files.readString(ack).trim());
+                        });
+    }
+
+    @Test
+    void forkHookDoneWriterRemovesStaleAckAtStartup(@TempDir Path tmp) throws Exception {
+        Path forkId = tmp.resolve("fork_id");
+        Path ack = tmp.resolve("fork_hook_done");
+        Files.writeString(forkId, UUID.randomUUID().toString());
+        Files.writeString(ack, "parent-snapshot-id");
+        runner.withPropertyValues(
+                        "nanovm.fork-hook.path=" + forkId.toAbsolutePath(),
+                        "nanovm.fork-hook.fork-hook-done-path=" + ack.toAbsolutePath())
+                .run(
+                        ctx -> {
+                            // Bean creation runs removeStaleAck(); the file should be gone
+                            // until the next fork fires the writer.
+                            ctx.getBean(ForkHookDoneWriter.class);
+                            assertEquals(false, Files.exists(ack));
                         });
     }
 
