@@ -3698,8 +3698,6 @@ fn dump_memory(guest_mem: &GuestMemoryMmap, mem_bytes: u64, path: &Path) -> VmRe
 /// pages they actually dirty — the unit-economics win.
 #[cfg(feature = "kvm")]
 fn cow_guest_memory(path: &Path, mem_bytes: u64) -> VmResult<GuestMemoryMmap> {
-    use std::os::unix::io::AsRawFd as _;
-
     let file = File::open(path)
         .map_err(|e| VmError::Backend(format!("vm-kvm: open memory image: {e}")))?;
     // Quick header sanity check (validates magic, page-count consistency)
@@ -3719,32 +3717,6 @@ fn cow_guest_memory(path: &Path, mem_bytes: u64) -> VmResult<GuestMemoryMmap> {
                 "vm-kvm: snapshot memory size {} does not match manifest {mem_bytes}",
                 header.memory_bytes,
             )));
-        }
-    }
-    // Opt-in page-cache prewarm (`NANOVM_PREWARM=1`). Measured on the
-    // 2026-12-27 laptop run: the first fork from a fresh snapshot ate
-    // 27 major faults (892 ms) while subsequent forks saw 0 — the
-    // MAP_PRIVATE backing file isn't in the page cache yet. A
-    // `POSIX_FADV_WILLNEED` hint across the memory region tells the
-    // kernel to start async readahead; later forks share the warm
-    // cache via copy-on-write. Guarded by env var because the cost
-    // trade-off depends on host RAM (a 2 GiB prewarm on a 7.7 GB host
-    // can evict other working-set pages), so the laptop can A/B
-    // compare without a rebuild. Best-effort: ignore the return (any
-    // error is diagnostic-only, the mmap below is the source of
-    // truth).
-    if std::env::var("NANOVM_PREWARM").as_deref() == Ok("1") {
-        let advise_len = i64::try_from(mem_bytes).unwrap_or(i64::MAX);
-        // SAFETY: `file.as_raw_fd()` is a valid open file descriptor for
-        // the lifetime of this scope; `POSIX_FADV_WILLNEED` only reads
-        // from the file and writes to the kernel's page cache.
-        unsafe {
-            libc::posix_fadvise(
-                file.as_raw_fd(),
-                snapshot::MEMORY_DATA_OFFSET as i64,
-                advise_len,
-                libc::POSIX_FADV_WILLNEED,
-            );
         }
     }
     let mem_len = usize::try_from(mem_bytes)
