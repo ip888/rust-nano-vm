@@ -4,6 +4,11 @@ _Status: initial draft, 2026-12-23. Covers `rust-nano-vm` as of commit
 `cab9c06` (post-Stage 8 Kubernetes operator, pre-Stage 9 security
 hardening)._
 
+> **Note (2026-12-27):** the `nanovm-operator` moved to the sibling
+> repository [ip888/rust-nano-vm-k8s](https://github.com/ip888/rust-nano-vm-k8s).
+> `crates/nanovm-operator/…` paths below now live there; the trust
+> boundaries, surfaces and mitigations are unchanged.
+
 This document is written for enterprise security reviewers evaluating
 nanovm as a sub-second Java cold-start / fork-many microVM runtime on
 Linux + KVM. It describes the trust boundaries, the attackers we

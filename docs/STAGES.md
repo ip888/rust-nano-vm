@@ -71,7 +71,9 @@ Commit `9a8bb04`.
 PR [#338](https://github.com/ip888/rust-nano-vm/pull/338),
 merged as `11c5547`.
 
-- `crates/nanovm-operator` on `kube-rs`: CRDs
+- `nanovm-operator` on `kube-rs` (moved to sibling repo
+  [ip888/rust-nano-vm-k8s](https://github.com/ip888/rust-nano-vm-k8s)
+  on 2026-12-27): CRDs
   `NanoVMSnapshot` + `NanoVMDeployment`, reconciliation loop
   with status conditions, warm-pool intent, HPA, Helm-compatible
   Pod/Service/ConfigMap/Secret/PVC rendering, restart/recovery

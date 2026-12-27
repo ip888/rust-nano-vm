@@ -108,6 +108,10 @@ the user explicitly asks to check.
 - Target platforms (v1): Linux + KVM on x86_64 (Intel VT-x, AMD-V).
   OpenShift and vanilla Kubernetes are first-class deployment targets.
   ARM64 (aarch64) is a v2 goal; the KVM backend is x86-specific today.
+- The Kubernetes operator and its deploy manifests live in the sibling
+  repository `ip888/rust-nano-vm-k8s`. Changes that affect `vm-core` /
+  `vmm-ipc` types the operator or its downstream fleet reads need to
+  be rolled forward there by bumping the pinned git rev.
 - AI-agent code paths (Python/TS SDKs, snapshot/template registry,
   per-sandbox egress policy, per-fork billing, audit log, web
   console) are in scope again under the 2026-12-25 hybrid direction.

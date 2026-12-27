@@ -53,7 +53,7 @@ in the repo.
 | `guest-agent` | Static musl PID 1 inside the guest; serves exec and copy |
 | `virtio-net`, `virtio-fs`, `virtio-queue`, `virtio-vsock` | Device model |
 | `bench`, `api-bench` | Benchmark harnesses |
-| `nanovm-operator` | Kubernetes operator (**unreleased** — see [Operator guide](operator-guide.md)) |
+| `nanovm-operator` | Kubernetes operator — lives in sibling repo [ip888/rust-nano-vm-k8s](https://github.com/ip888/rust-nano-vm-k8s), see [Operator guide](operator-guide.md) |
 
 ## The two backends
 
