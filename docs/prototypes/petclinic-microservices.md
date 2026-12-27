@@ -110,7 +110,7 @@ that doesn't resolve inside the container.
 
 ```sh
 cargo run --release --features kvm -p bench --bin nanovm-microservices-bench -- \
-    --kernel    tools/kvm-images/cache/vmlinux \
+    --kernel    tools/kernel/cache/bzImage-jvm \
     --initramfs tools/java-microservices-rootfs/cache/initramfs.cpio.gz \
     --memory-mib 4096 \
     --snapshot-at both \

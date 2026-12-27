@@ -441,11 +441,6 @@ mod inner {
                 restore_samples.push(restore_lat);
                 total_samples.push(total_lat);
             }
-            if let Some(dir) = serial_dump_dir {
-                if let Err(e) = dump_serial(hv, fork.id, dir, label, i) {
-                    eprintln!("  {label} fork #{i} serial dump failed: {e:#}");
-                }
-            }
             if let Some(url) = wait_http {
                 match probe_http_until_200(url, Duration::from_secs(30)) {
                     Ok(elapsed) => {
@@ -460,6 +455,17 @@ mod inner {
                 // HTTP endpoint and record `/dev/urandom` + fork_id
                 // before we destroy the VM.
                 std::thread::sleep(Duration::from_secs(hold_fork_secs));
+            }
+            // Dump the serial AFTER the hold so the per-fork log
+            // captures everything the guest wrote while alive —
+            // including the entropy probe's NANOVM_ENTROPY_PROBE
+            // lines, which print ~hundreds of ms after `fork_id
+            // updated` and were being cut off when the dump ran
+            // before the hold.
+            if let Some(dir) = serial_dump_dir {
+                if let Err(e) = dump_serial(hv, fork.id, dir, label, i) {
+                    eprintln!("  {label} fork #{i} serial dump failed: {e:#}");
+                }
             }
             finalize(hv, fork.id);
 

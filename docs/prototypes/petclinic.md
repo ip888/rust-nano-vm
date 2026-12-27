@@ -74,7 +74,7 @@ result. Both are recorded so anyone reproducing the demo can compare.
 tools/kvm-images/fetch.sh tools/kvm-images/cache
 ```
 
-The nanovm-jvm-bench step below reads `tools/kvm-images/cache/vmlinux`;
+The nanovm-jvm-bench step below reads `tools/kernel/cache/bzImage-jvm`;
 a fresh checkout has no file there.
 
 ### 3. Build the rootfs
@@ -131,7 +131,7 @@ warmup driver hits `127.0.0.1:8080` from *inside* the container.
 
 ```sh
 cargo run --release --features kvm -p bench --bin nanovm-jvm-bench -- \
-    --kernel    tools/kvm-images/cache/vmlinux \
+    --kernel    tools/kernel/cache/bzImage-jvm \
     --initramfs tools/java-rootfs/cache/initramfs.cpio.gz \
     --memory-mib 2048 \
     --snapshot-at both \
