@@ -44,8 +44,9 @@ trap 'rm -rf "${WORK_DIR}"' EXIT
 # with SKIP_AGENT_BUILD=1, keeps the probe rootfs on the same safe
 # path as the production rootfs (PR 431).
 AGENT_TARGET="x86_64-unknown-linux-musl"
-AGENT_BIN="${WORKSPACE_ROOT}/target/${AGENT_TARGET}/release/nanovm-agent"
-echo "➜ building nanovm-agent (${AGENT_TARGET}, release)"
+AGENT_TARGET_DIR="${CARGO_TARGET_DIR:-${WORKSPACE_ROOT}/target}"
+AGENT_BIN="${AGENT_TARGET_DIR}/${AGENT_TARGET}/release/nanovm-agent"
+echo "➜ [probe] building nanovm-agent (${AGENT_TARGET}, release)"
 (
     cd "${WORKSPACE_ROOT}"
     rustup target add "${AGENT_TARGET}" >/dev/null 2>&1 || true

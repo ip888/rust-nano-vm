@@ -84,8 +84,25 @@ mkdir -p "${CACHE_DIR}"
 # copied into the image.
 AGENT_TARGET="x86_64-unknown-linux-musl"
 WORKSPACE_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
-AGENT_SRC_BIN="${WORKSPACE_ROOT}/target/${AGENT_TARGET}/release/nanovm-agent"
-if [[ "${SKIP_AGENT_BUILD:-0}" != "1" ]]; then
+# Honour CARGO_TARGET_DIR if the caller set it; otherwise assume the
+# workspace's default target/ layout.
+AGENT_TARGET_DIR="${CARGO_TARGET_DIR:-${WORKSPACE_ROOT}/target}"
+AGENT_SRC_BIN="${AGENT_TARGET_DIR}/${AGENT_TARGET}/release/nanovm-agent"
+# SKIP_AGENT_BUILD=1 means "the caller has already pre-placed
+# cache/nanovm-agent": skip the cargo build AND the install from
+# AGENT_SRC_BIN. This path is used by the entropy-probe wrapper
+# which cannot resolve WORKSPACE_ROOT from inside its temp staging
+# dir — it builds the agent against the real workspace root and
+# stages the binary directly in cache/nanovm-agent before calling
+# this script.
+if [[ "${SKIP_AGENT_BUILD:-0}" == "1" ]]; then
+    if [[ ! -x "${CACHE_DIR}/nanovm-agent" ]]; then
+        echo "✗ SKIP_AGENT_BUILD=1 but ${CACHE_DIR}/nanovm-agent is missing" >&2
+        echo "  pre-place the binary there, or unset SKIP_AGENT_BUILD" >&2
+        exit 2
+    fi
+    echo "✓ reusing pre-placed ${CACHE_DIR}/nanovm-agent (SKIP_AGENT_BUILD=1)"
+else
     echo "➜ building nanovm-agent (${AGENT_TARGET}, release)"
     (
         cd "${WORKSPACE_ROOT}"
@@ -97,14 +114,14 @@ if [[ "${SKIP_AGENT_BUILD:-0}" != "1" ]]; then
         cargo build --manifest-path "${WORKSPACE_ROOT}/Cargo.toml" \
               --release -p guest-agent --target "${AGENT_TARGET}"
     )
+    if [[ ! -x "${AGENT_SRC_BIN}" ]]; then
+        echo "✗ nanovm-agent binary not found at ${AGENT_SRC_BIN}" >&2
+        echo "  cargo build should have produced it. Check the build log above." >&2
+        exit 2
+    fi
+    install -m 0755 "${AGENT_SRC_BIN}" "${CACHE_DIR}/nanovm-agent"
+    echo "✓ ${CACHE_DIR}/nanovm-agent ($(du -h "${CACHE_DIR}/nanovm-agent" | awk '{print $1}'))"
 fi
-if [[ ! -x "${AGENT_SRC_BIN}" ]]; then
-    echo "✗ nanovm-agent binary not found at ${AGENT_SRC_BIN}" >&2
-    echo "  set SKIP_AGENT_BUILD=0 (default) to build it, or pre-place it there." >&2
-    exit 2
-fi
-install -m 0755 "${AGENT_SRC_BIN}" "${CACHE_DIR}/nanovm-agent"
-echo "✓ ${CACHE_DIR}/nanovm-agent ($(du -h "${CACHE_DIR}/nanovm-agent" | awk '{print $1}'))"
 
 # ---- 2. multi-stage build -------------------------------------------
 BUILD_ARGS=()
