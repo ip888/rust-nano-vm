@@ -31,7 +31,6 @@ yanked = "deny"
 # Override with `ignore` entries (tracking-issue required) if we
 # intentionally accept a specific advisory.
 ignore = [
-    # Kubernetes operator (kube-client 3.x). serde_yaml -> unsafe-libyaml is
     # TODO: bump `rusqlite` 0.40 → 0.41 to pull in libsqlite3-sys 0.39
     # (SQLite 3.54+). Semver-breaking bump of a direct dep, out of scope
     # for the bench PR that added this ignore; track as its own hygiene
