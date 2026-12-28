@@ -1,7 +1,8 @@
 # Benchmarks
 
-Reproducible measurements for `rust-nano-vm` cold boot, snapshot
-restore, and parallel fork-many. Raw harness: `crates/bench/src/bin/`.
+Historical measurements for rust-nano-vm cold boot, snapshot restore and parallel fork-many. Raw harness: `crates/bench/src/bin/`.
+
+**Status (2026-12-28):** public main `1523261` is a developer preview. The recorded results are not a fresh hardware-backed validation of that commit. Portable CI passed but could not open /dev/kvm. Record exact source revision, host, guest, cache state, sample count, mode and raw logs in new runs.
 
 Numbers below reflect three passes:
 
@@ -23,10 +24,11 @@ Numbers below reflect three passes:
 | Guest | Linux 6.12.0 tinyconfig + `nanovm-agent` (static musl PID 1) |
 | Guest memory | 128 MiB |
 
-This is a 2015-era laptop — treat the numbers as the **floor**.
-Modern Xeon / Ryzen will run faster, especially under parallelism.
+This is a 2015-era laptop. Results are specific to that host and workload; measure performance on other hardware.
 
 ## What's measured
+
+For application-level comparisons also measure initial startup, snapshot creation, first and subsequent forks, application state refresh, guest readiness, first successful HTTP response and cleanup. Label exactly what each timer includes. Engine restore and guest READY do not establish external application readiness.
 
 **Cold boot** (`nanovm-boot-bench --mode cold`): clock starts at
 `create_vm`, stops when `nanovm-agent: ready` appears on serial.
@@ -74,8 +76,7 @@ max    7.5 ms
 **Speed-up vs cold boot (p50): 147.6×.** Snapshot creation itself is
 a separate one-time ~50 ms cost.
 
-The 100-run pass **tightened p99 from 7.4 ms (10-run sample) to
-3.9 ms** — that 7.4 was a single-outlier artifact, not a persistent
+The 100-run pass reported an upper-tail value of 3.9 ms versus 7.4 ms in the earlier 10-run sample — that 7.4 was a single-outlier artifact, not a persistent
 tail. Typical restore cost is 2–3 ms with a ~2 ms spread; rare max
 values at 7.5 ms (likely host scheduler jitter) are a real but
 infrequent tail.
@@ -83,7 +84,7 @@ infrequent tail.
 ### 3. 50 parallel forks from one snapshot — single run
 
 ```
-total wall-clock       : 472 ms         ← all 50 VMs ready
+total wall-clock       : 472 ms         ← historical engine-level restores
 per-fork distribution  :
     min  9.6 ms   p50 139 ms   p99 397 ms   max 412 ms   mean 162 ms
 
@@ -125,7 +126,7 @@ Reading the table:
   same reason: lower per-fork mean means lower theoretical-sequential
   baseline, so parallel wall-clock looks less heroic against it. The
   absolute wall-clock is what matters for the product thesis
-  (**sub-second ready for 50 microVMs**), and that number is firm.
+  (historical engine restores, not application readiness).
 - **Per-fork memory of 1.01 MiB (mean) is 6× the single-shot 172 KiB.**
   This is a **measurement artifact**, not a regression in COW
   behaviour: `rss_before` is captured after the previous batch's
@@ -135,13 +136,9 @@ Reading the table:
   The single-shot 172 KiB number remains the honest "shared-page COW"
   figure for a fresh host.
 
-The **memory story** is still the headline for density: **172 KiB per
-fork** on a fresh host (section 3), ~0.1 % of nominal 128 MiB guest
-memory, 50 microVMs together ~8.6 MiB RSS instead of the naive 50 ×
-128 MiB = 6.4 GiB. That is `MAP_PRIVATE` COW doing its job — pages
-stay shared until a guest writes.
+The historical 172 KiB RSS delta per fork (128 MiB agent-only guests, one fresh-host batch) is not a JVM workload or a current density guarantee. RSS and PSS are different metrics; the later 0.68 MiB PSS result is also agent-only.
 
-### 4. Spring Petclinic end-to-end — warm restore (`nanovm-jvm-bench --forks 20`)
+### 4. Historical Spring Petclinic guest-level warm restore (`nanovm-jvm-bench --forks 20`)
 
 The target workload for the Java-enterprise pivot: Spring Boot 3.x
 Petclinic on JDK 21 (ZGC, `-Xshare:auto` CDS) in a 2 GiB guest
@@ -162,8 +159,7 @@ jit warmup duration:   30 s       (warmup.sh pumps 4 URLs for 30 s)
 total:                 ~67 s      cold to fully-warm-and-ready
 ```
 
-67 s is the baseline we beat with snapshots. On a faster host it's
-20-40 s; on 1.6 GHz Broadwell with 1 vCPU it's 67 s.
+67 s is one observed initial boot plus warmup, not a baseline for every workload or host.
 
 **Warm snapshot restore — 20 forks after 3-fork warmup discard:**
 
@@ -206,32 +202,9 @@ within milliseconds of restore.
   snapshot state. A ~1× speedup in this table is the correct
   signal that the fork mechanism is doing its job.
 - **"Time-to-ready (product metric)"** — `hv.restore()` + wait
-  for `NANOVM_PETCLINIC_READY` in the forked child. This is the
-  ~20 000× figure users feel: warm forks signal READY instantly;
-  cold forks rerun the 30 s JIT warmup inside the child.
+  for `NANOVM_PETCLINIC_READY` in the forked child. This is a guest marker metric, not first HTTP latency; cold forks rerun the JIT warmup.
 
-The two tables answer different questions. The fork-cost table
-says "how fast can we clone a running JVM?" (~3 ms). The time-to-
-ready table says "how fast can we scale out a warmed service?"
-(instant from a warm snapshot vs 30 s from cold).
-
-### Speed-up vs. a fresh Spring Petclinic boot
-
-| metric | fresh boot | warm restore | speed-up |
-|--------|-----------:|-------------:|---------:|
-| p50 time-to-ready | ~67 s | 3.37 ms | **~20 000×** |
-| mean time-to-ready | ~67 s | 2.99 ms | **~22 000×** |
-| p99 time-to-ready | ~67 s | 3.64 ms | **~18 000×** |
-
-(The in-harness `cold vs warm speedup` table reports ~10 000× because
-it compares warm-restore against cold-restore-plus-rewarmup, not
-against a true fresh-boot baseline.)
-
-Memory cost per fork stays firmly in COW territory: the warm
-snapshot's resident set is dominated by the JVM's own heap (~500 MiB
-of class metadata + warmed-up code cache), but each MAP_PRIVATE
-fork pays only for pages it writes — typically <10 MiB for a request
-handler path.
+The tables characterize different guest-level measurements. Historical 3.37 ms p50 is not first HTTP latency; fresh boot is a one-shot boot + warmup measurement, not a sampled like-for-like baseline. Do not publish a startup speed-up ratio from these different timers.
 
 ### Caveats specific to this workload
 
@@ -239,19 +212,14 @@ handler path.
    snapshot captures Spring at the moment the port opens, pre-
    warmup. The "time-to-ready" column measures fork + 30 s
    warmup-rerun inside the child; the "honest fork cost" column
-   isolates the raw `restore()` wall-clock. A truer "cold +
-   first-byte latency" metric would mean "fork + first HTTP
-   response" (~2-7 ms + one C1-compiled round-trip, probably
-   50-200 ms total) — that needs the Finding C / vm-kvm host-port-
-   mapping work to land first, since it requires the host to
-   actually hit the guest's `:8080` across virtio-net.
+   isolates the raw `restore()` wall-clock. First successful HTTP latency needs a host-accessible application probe; do not substitute estimates for measurements.
 2. **Single JVM vendor.** Oracle JDK 21.0.5 only. Corretto, Temurin,
    Azul Zing numbers will differ, especially on CDS behavior.
 3. **Minimal workload.** Petclinic is a canonical Spring Boot demo
    (H2 in-memory DB, Thymeleaf templates, no external deps).
    Real enterprise apps with DB connection pools, Kafka
    subscribers, and external calls will see different startup
-   profiles — but the fork cost is the same (COW).
+   profiles and restore costs; measure each workload.
 
 ### 5. izula laptop run — 2026-12-26 (`c2c6942`)
 
@@ -260,14 +228,14 @@ Independent reproduction on a second host to sanity-check §1-§4. Machine:
 Linux 7.2.11-arch1-1.
 
 Methodology varies from §1-§4 (smaller N: 3 end-to-end forks, 10
-restore-only, 20 alive for memory) so these are a floor, not p99 claims.
+restore-only, 20 alive for memory) so these are workload-specific observations, not stable tail estimates.
 
 | step | metric | value |
 |---|---|---|
 | `tools/java-demo/run.sh --forks 3` (end-to-end Petclinic) | restore p50 | 34.96 ms |
 | | time-to-ready p50 | 53.80 ms |
 | | HTTP first-byte p50 | 204.77 ms |
-| | HTTP first-byte p99 (3 samples) | 2.326 s |
+| | HTTP first-byte reported upper-tail value (3 samples; not a reliable p99) | 2.326 s |
 | | cold warmup to READY | 70.9 s |
 | | warm snapshot write | 12.58 s |
 | `nanovm-jvm-bench --snapshot-at both --forks 10 --memory-mib 2048` | cold boot to READY p50 | 30.66 s |
@@ -278,51 +246,30 @@ restore-only, 20 alive for memory) so these are a floor, not p99 claims.
 | | per-fork RSS (20 alive) | 3.92 MiB (4010 KiB) |
 | | per-fork PSS (20 alive) | 0.68 MiB (694 KiB) |
 
-### Safe vs unsafe fork — Java warm snapshot (2026-12-27, izula, main `5b62eab`)
+### Reported safe vs unsafe fork — historical Java warm snapshot (2026-12-27, izula, reported `5b62eab`)
 
-Same host, same 2048 MiB warm snapshot, back-to-back runs.
-`--fork-mode safe` wires a vsock channel to the guest agent and
-keeps the G4 post-fork entropy seal required (production path).
-`--fork-mode unsafe-fast` opts the seal out (lab-only, raw
-`restore()` cost). Both used 3 warmup forks + 20 measured; the
-earlier §4 run had no warmup, so do not compare maxes across
-sections.
+Reported same host, 2048 MiB warm snapshot and 3 warmups + 20 measured forks. **Provenance caveat:** the recorded command uses --fork-mode and --forks 23, but the public JVM benchmark at the reported commit and reviewed main does not accept --fork-mode and counts measured forks separately from warmups. Preserve reported values as historical observations; recover raw logs and exact tested source/configuration before claiming reproduction. The engine entropy seal is not the full Java fork-hook gate.
 
 | step | metric | value |
 |---|---|---|
-| `nanovm-jvm-bench --snapshot-at warm --forks 23 --warmup 3 --memory-mib 2048 --fork-mode safe` | restore p50 | **16.9 ms** |
+| Reported entropy-sealed run (exact historical invocation unresolved) | restore p50 | **16.9 ms** |
 | | p95 / max | 94.4 / 94.4 ms |
 | | first measured fork (warmup #1) | 892 ms |
 | | G4 seal verifier exit code | 0 (sha1prng differs in every fork) |
-| `nanovm-jvm-bench … --fork-mode unsafe-fast` (same hw / snapshot) | restore p50 | 2.8 ms |
+| Reported lab-only seal-disabled run (exact invocation unresolved) | restore p50 | 2.8 ms |
 | | restore max | 5.3 ms |
 
-First-HTTP-200 on the safe route is not in this table yet:
-`nanovm-jvm-bench` has no virtio-net or port-forward wiring, so a
-forked guest's HTTP endpoint is unreachable from the host. Adding
-a minimal port-proxy probe is tracked separately; without it the
-end-to-end "fork → first authenticated response" number cannot
-come from the production path.
+First HTTP 200 with the full Java fork-hook gate was not measured here. The current JVM bench has no wired HTTP endpoint by default. The Java demo probes HTTP but does not enforce the complete Java-side acknowledgment on reviewed main ([#451](https://github.com/ip888/rust-nano-vm/pull/451), [#461](https://github.com/ip888/rust-nano-vm/pull/461)).
 
-Per-fork PSS at 694 KiB is ~4× the 172 KiB headline from §3a. Suspected
-causes to investigate before republishing 172 KiB as the floor: agent
-initramfs size drift since §3a, kernel 7.2 vs the kernel §3a was run on,
-and the `--warm-pool` path's own per-worker overhead. Until that is
-sorted, prefer the izula number (0.68 MiB PSS) over the older headline.
+The later 694 KiB PSS and earlier 172 KiB RSS delta use different metrics and run conditions; they should not be compared as a direct regression or generalized to warmed Java guests. Re-run both under controlled conditions.
 
-The 204.77 ms HTTP p50 and 2.3 s p99 (3 samples) are the numbers a Java
-user actually feels; the published-everywhere "3 ms" is the raw
-`restore()` cost, not what the first request sees. Both are kept in
-§4-§5 so every reader can see the two apart.
+The 204.77 ms HTTP p50 (3 samples) is a distinct application-level experiment; 2.326 s is not a reliable p99 estimate. Do not infer production readiness.
 
-## Positioning
+## Evaluation direction
 
-> **Firecracker optimises 1→1 restore. rust-nano-vm optimises 1→N
-> parallel fork from the same warm snapshot.**
+The objective is open, self-hosted application lifecycle reuse, not a raw restore speed claim against Firecracker or other competitors. Compare equivalent workloads, cache conditions, entropy/state-refresh requirements and readiness semantics.
 
-Firecracker's own `LoadSnapshot` latency is in the 100+ ms range per
-VM. 50 of them back-to-back is seconds, not a half-second. That is
-the gap the parallel-fork benchmark closes.
+Internal development-branch experiments include Python and Node.js. Do not publish as public-main benchmarks until raw logs, exact commits, environment, workload, sample counts and repeatability are documented. Prefer Java integration testing as the first matched baseline against optimized test setups.
 
 ## Caveats (honest)
 
@@ -341,49 +288,40 @@ the gap the parallel-fork benchmark closes.
    battery vs AC) could shift the tail. Re-run the harness locally
    to recheck on your own hardware.
 
-## Reproduce
+## Reproduction on reviewed main
+
+Use [Java quickstart](docs/java-cold-start-quickstart.md) for preflight, prerequisites and portable tests. Real benchmarks require Linux x86_64 KVM and built guest artifacts. These are source-checked commands, not executed clean-clone acceptance results.
 
 ```sh
-# One-time: build the agent initramfs (needs musl Rust target).
+KERNEL_PROFILE=tiny tools/kernel/build-tiny-kernel.sh
 rustup target add x86_64-unknown-linux-musl
 NANOVM_INIT=agent tools/initramfs/build-initramfs.sh
 
-# Cold + restore benchmark, 100 runs each for tight variance.
+# Cold-boot only. On reviewed main, boot_bench.rs uses mandatory default
+# entropy sealing without configuring vsock; restore requires a code fix.
 cargo run -p bench --release --features kvm --bin nanovm-boot-bench -- \
-    --mode both --runs 100
+    --mode cold --runs 100
 
-# Parallel fork-many — single 50-fork run.
-cargo run -p bench --release --features kvm --bin nanovm-parallel-fork-bench -- \
-    --forks 50 --verbose
-
-# Parallel fork-many — multi-run across-run variance (recommended).
+# Parallel fork bench defaults to engine entropy resealing.
 cargo run -p bench --release --features kvm --bin nanovm-parallel-fork-bench -- \
     --forks 50 --runs 10
+
+# Standalone agent benchmark requires kernel/initrd.
+cargo run -p bench --release --features kvm --bin nanovm-fork-bench -- \
+    --kernel tools/kernel/cache/bzImage \
+    --initrd tools/initramfs/cache/initramfs-agent.cpio \
+    --fork-mode safe --forks 100
 ```
 
-### Spring Petclinic (section 4) — one extra build step for the JVM rootfs
+### Spring Petclinic reference evaluation
 
 ```sh
-# One-time: build the Petclinic rootfs (needs docker + buildx).
-SKIP_EXT4=1 tools/java-rootfs/build.sh
-
-# Spring Petclinic end-to-end — cold + warm snapshot, 20 forks each.
-# TMPDIR override because the default /tmp is often a small tmpfs
-# (3-4 GiB) that can't hold two 2 GiB memory images.
-mkdir -p ~/nanovm-snapshots
-TMPDIR=~/nanovm-snapshots \
-    cargo run -p bench --release --features kvm --bin nanovm-jvm-bench -- \
+tools/java-demo/run.sh --forks 3
+# Separate JVM benchmark, no --fork-mode flag.
+cargo run --locked -p bench --release --features kvm --bin nanovm-jvm-bench -- \
     --kernel tools/kernel/cache/bzImage-jvm \
     --initramfs tools/java-rootfs/cache/initramfs.cpio.gz \
-    --memory-mib 2048 --snapshot-at both --forks 20
+    --memory-mib 2048 --snapshot-at warm --forks 20 --warmup 3
 ```
 
-First run prints Spring Boot's own cold-start timeline (~30-60 s on
-a slow host) before the measurements start. The `--cold-marker-secs`
-default (180 s) covers slow hosts; faster hosts exit the wait
-as soon as `NANOVM_PETCLINIC_COLD` arrives.
-
-Both binaries print the summary blocks shown above. Multi-run output
-shows a compact per-run line + an aggregate table with min / p50 /
-mean / p99 / stddev of total wall-clock, per-fork p50, p99, and
-speed-up.
+The Java demo builds prerequisites and probes each fork's HTTP response. Exit zero and HTTP 200 from each requested fork are necessary for the smoke test. Reviewed main does not yet enforce the full Java fork-hook acknowledgment. Retain logs and report failures/skipped tests explicitly.
