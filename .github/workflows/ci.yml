@@ -128,13 +128,16 @@ jobs:
         run: cargo test --workspace
       - name: cargo test (control-plane, no default features)
         run: cargo test -p control-plane --no-default-features
+      - name: Java demo probe and recorder tests (no VM required)
+        run: |
+          cargo test --locked -p bench --features kvm --bin nanovm-java-demo
+          python3 -B -m unittest discover -s tools/java-demo -p 'test_measure.py'
       - name: Check generated OpenAPI
         run: |
           cargo run -p control-plane --bin nanovm-openapi > /tmp/nanovm-openapi.json
           diff -u docs/openapi.json /tmp/nanovm-openapi.json
-      # The `kvm` feature is NOT exercised in CI — GitHub runners don't
-      # expose /dev/kvm. M1+ will wire up a self-hosted KVM runner.
-      # See the `kvm-probe` job below for the empirical check.
+      # The demo unit tests above only need loopback. See kvm-probe
+      # below for checks that require a working /dev/kvm.
 
   kvm-probe:
     # Runs on every PR to answer the empirical question "does the

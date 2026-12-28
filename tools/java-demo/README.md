@@ -58,3 +58,50 @@ snapshot or HTTP lifecycle.
 This stage does not provide a full Kubernetes operator or a
 database-specific integration. Petclinic uses its existing in-guest
 H2 fixture; the snapshot/fork primitives remain database-agnostic.
+
+## Diagnose a slow first fork
+
+After building the pinned demo above, run one warm trial from the repository
+root on a Linux KVM host with Python 3.11+, procfs pressure metrics and space
+on a disk-backed filesystem. Use a new output directory on each run.
+
+```sh
+python3 tools/java-demo/measure.py trial-01 --snapshot-parent /var/tmp
+```
+
+This runs the release binaries directly with `--verify-state --forks 3`.
+It edits the disposable Petclinic database. All three copies stay live
+through the final checks. Use `--worker PATH` to vary just the VMM child.
+Keep the same demo, jailer, kernel, initramfs and snapshot filesystem.
+Compare alternating runs and retain failures. Avoid overlapping builds.
+
+- `trial.json` records argv, input SHA-256 hashes, wall time from launch
+  through exit, the demo exit code, any refusal or cancellation and whether
+  the trial directories are gone. Outputs may include local paths or guest
+  serial data. Review before sharing.
+- `demo.log` prefixes stdout lines with seconds since launch. Use the demo's
+  own monotonic durations for comparisons. With `NANOVM_TIMING=1`, each
+  `snapshot_to_http` starts before capture and ends at the first byte of
+  that copy's validated application response. Later copies include earlier
+  checks and edits. `snapshot_to_verified` includes final H2 checks.
+  `snapshot_to_cleanup` also includes teardown. `boot_to_cleanup` adds
+  golden boot, warmup and fixture preparation. Do not sum cumulative times.
+- `worker.log` includes serial output, errors and worker phase timings.
+  Restore `t_us` is the interval since the preceding mark. `cum_us` is
+  cumulative. Reseed and hook intervals are already inside restore.
+- `host.jsonl` samples host-wide counters around once a second. Memory
+  values are KiB, free disk space is MiB, swap counters are pages, pressure
+  totals are microseconds and `avg10` is a percentage. Other applications
+  contribute to these counters.
+
+The recorder declines a launch below 2,688 MiB free disk or 1,280 MiB
+available RAM, with less than 4 GiB free swap and less than 5 GiB available
+RAM, or at 5% full memory pressure over 10 seconds. During a trial it asks
+the demo to stop on severe pressure, a new host OOM kill, low space or
+after 600 seconds. Cancellation is cooperative. An in-flight snapshot can
+finish before cleanup. These safeguards cannot guarantee a safe run on a
+busy host. Exit 2 indicates refusal, cancellation or leftover files, and a
+normal demo failure propagates its exit code. Inspect `trial.json` and
+logs before retrying. Never count a stopped run as a successful sample.
+
+See the [Intel KVM comparison](first-fork.md) for all attempts and inputs.
