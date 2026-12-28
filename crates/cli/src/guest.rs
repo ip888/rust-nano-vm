@@ -68,12 +68,19 @@ fn read_json<T: serde::de::DeserializeOwned>(response: Response, max: u64) -> Re
     if response.status() != StatusCode::OK {
         return Err(format!("unexpected HTTP {}", response.status()));
     }
-    let mut reader = response.take(max + 1);
-    let value = serde_json::from_reader(&mut reader).map_err(|e| e.to_string())?;
-    if reader.limit() == 0 {
+    decode_json(response, max)
+}
+
+fn decode_json<T: serde::de::DeserializeOwned>(reader: impl Read, max: u64) -> Result<T, String> {
+    let mut bytes = Vec::new();
+    reader
+        .take(max + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| e.to_string())?;
+    if bytes.len() as u64 > max {
         return Err("guest response exceeds size limit".into());
     }
-    Ok(value)
+    serde_json::from_slice(&bytes).map_err(|e| e.to_string())
 }
 
 fn remaining(deadline: Instant) -> Result<Duration, String> {
@@ -89,15 +96,20 @@ fn sync_clock(client: &Client, http: &Http, id: u64, deadline: Instant) -> Resul
         exit_code: i32,
         stdout: String,
     }
-    let exec = |program, arg| -> Result<String, String> {
-        let request = http
-            .post(client.url(&format!("/v1/vms/{id}/exec")))
-            .timeout(remaining(deadline)?)
-            .json(&json!({"program":program, "args":[arg], "timeout_ms":3000}));
-        let reply: Exec = read_json(
-            client.auth(request).send().map_err(|e| e.to_string())?,
-            8192,
-        )?;
+    let exec = |program: &str, arg: &str, retry: bool| -> Result<String, String> {
+        let response = loop {
+            let request = http
+                .post(client.url(&format!("/v1/vms/{id}/exec")))
+                .timeout(remaining(deadline)?)
+                .json(&json!({"program":program, "args":[arg], "timeout_ms":3000}));
+            let response = client.auth(request).send().map_err(|e| e.to_string())?;
+            if !retry || !response.status().is_server_error() {
+                break response;
+            }
+            drop(response);
+            std::thread::sleep(remaining(deadline)?.min(Duration::from_millis(300)));
+        };
+        let reply: Exec = read_json(response, 8192)?;
         if reply.exit_code != 0 {
             return Err(format!("{program} exited with {}", reply.exit_code));
         }
@@ -110,8 +122,8 @@ fn sync_clock(client: &Client, http: &Http, id: u64, deadline: Instant) -> Resul
             .map_err(|e| e.to_string())
     };
     // Wait for the agent before sampling host time.
-    exec("/nanovm/busybox", "true")?;
-    let sample = exec("/nanovm/clock", &epoch()?.to_string())?;
+    exec("/nanovm/busybox", "true", true)?;
+    let sample = exec("/nanovm/clock", &epoch()?.to_string(), false)?;
     let now = epoch()?;
     if sample
         .trim()
@@ -242,7 +254,28 @@ mod tests {
         assert_eq!(tail(b"", 1), "");
     }
 
+    #[test]
+    fn rejects_oversize_before_decoding() {
+        let ok: Vec<u8> = decode_json(&b"[1]"[..], 3).unwrap();
+        assert_eq!(ok, vec![1]);
+        let error = decode_json::<Vec<u8>>(&b"[10]"[..], 3).unwrap_err();
+        assert!(error.contains("size limit"));
+    }
+
+    #[test]
+    fn only_retries_transient_agent_startup_errors() {
+        // The final status must be returned immediately, not retried.
+        assert!(check_requests(&[500, 503, 401], true)
+            .unwrap_err()
+            .contains("401"));
+        assert!(check_requests(&[400], true).unwrap_err().contains("400"));
+    }
+
     fn check_statuses(statuses: &'static [u16]) -> Result<(), String> {
+        check_requests(statuses, false)
+    }
+
+    fn check_requests(statuses: &'static [u16], clock: bool) -> Result<(), String> {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let client = Client::new(
             format!("http://{}", listener.local_addr().unwrap()),
@@ -268,14 +301,33 @@ mod tests {
                 socket
                     .set_read_timeout(Some(Duration::from_secs(3)))
                     .unwrap();
-                let mut lines = BufReader::new(&socket).lines().map(Result::unwrap);
-                assert_eq!(
-                    lines.next().unwrap(),
+                let mut reader = BufReader::new(&socket);
+                let mut first = String::new();
+                reader.read_line(&mut first).unwrap();
+                let expected = if clock {
+                    "POST /v1/vms/42/exec HTTP/1.1"
+                } else {
                     "GET /v1/vms/42/ports/8080/ready HTTP/1.1"
-                );
-                assert!(lines
+                };
+                assert_eq!(first.trim(), expected);
+                let headers: Vec<_> = reader
+                    .by_ref()
+                    .lines()
+                    .map(Result::unwrap)
                     .take_while(|l| !l.is_empty())
-                    .any(|l| l.eq_ignore_ascii_case("authorization: bearer test")));
+                    .map(|l| l.to_ascii_lowercase())
+                    .collect();
+                assert!(headers.iter().any(|l| l == "authorization: bearer test"));
+                if clock {
+                    let len = headers
+                        .iter()
+                        .find_map(|l| l.strip_prefix("content-length: "))
+                        .unwrap();
+                    let mut body = vec![0; len.parse().unwrap()];
+                    reader.read_exact(&mut body).unwrap();
+                    let command: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                    assert_eq!(command["program"], "/nanovm/busybox");
+                }
                 write!(socket, "HTTP/1.1 {status} Response\r\nLocation: /other\r\nConnection: close\r\nContent-Length: 0\r\n\r\n").unwrap();
             }
         });
@@ -286,7 +338,7 @@ mod tests {
                 port: 8080,
                 path: "/ready".into(),
                 timeout_secs: 5,
-                catalogue_clock: false,
+                catalogue_clock: clock,
             },
         );
         server.join().unwrap();
