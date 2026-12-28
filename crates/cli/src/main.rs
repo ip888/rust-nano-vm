@@ -18,14 +18,14 @@
 
 #![forbid(unsafe_code)]
 
-mod guest;
-
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
 use reqwest::blocking::{Client as Http, RequestBuilder};
 use reqwest::Method;
 use serde_json::{json, Value};
+
+mod guest;
 
 // ---------------------------------------------------------------------------
 // Copy endpoint helpers
