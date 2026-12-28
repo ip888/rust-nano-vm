@@ -30,4 +30,10 @@ mv "$base-0.0.2.jar" "$base-0.0.3.jar"
 check_hook_jars "$work"
 echo stale > "$base-0.0.2.jar"
 reject
+echo keep > "$work/real-target"
+ln -s "$work/missing" "$base-0.0.1.jar"
+ln -s "$work/real-target" "$base-spring-boot-starter-0.0.1.jar"
+clear_hook_jar_cache "$work"
+[[ ! -L "$base-0.0.1.jar" && ! -L "$base-spring-boot-starter-0.0.1.jar" ]]
+[[ -s "$work/real-target" && ! -e "$base-0.0.2.jar" ]]
 echo "hook JAR checks passed"

@@ -14,7 +14,7 @@ check_hook_jars() (
     local jars=("$dir"/*.jar)
     if (( ${#jars[@]} == 2 )); then
         for core in "${jars[@]}"; do
-            if [[ -s "$core" && ${core##*/} =~ ^nanovm-fork-hook-([0-9][A-Za-z0-9._+-]*)[.]jar$ ]]; then
+            if [[ -f "$core" && -s "$core" && ${core##*/} =~ ^nanovm-fork-hook-([0-9][A-Za-z0-9._+-]*)[.]jar$ ]]; then
                 version=${BASH_REMATCH[1]}
                 [[ -s "$dir/nanovm-fork-hook-spring-boot-starter-$version.jar" ]] && return 0
             fi
@@ -23,6 +23,12 @@ check_hook_jars() (
     echo "Expected exactly one matching core and starter JAR pair in $dir" >&2
     return 2
 )
+
+clear_hook_jar_cache() {
+    # Maven clean can leave dangling links to previous module outputs.
+    # Unlink the entries themselves without following their targets.
+    find "$1" -maxdepth 1 \( -type f -o -type l \) -name '*.jar' -delete
+}
 
 # Call in a subshell so run_mvn and the build environment stay local.
 build_hook_jars() (
@@ -52,7 +58,7 @@ build_hook_jars() (
     # Both module targets were cleaned above. Never mix versions from an
     # earlier checkout or the cache copied into the probe build context.
     mkdir -p "$dir"
-    find "$dir" -maxdepth 1 -type f -name '*.jar' -delete
+    clear_hook_jar_cache "$dir"
     cp "$WORKSPACE_ROOT/clients/java-fork-hook/target/"nanovm-fork-hook-*.jar \
        "$WORKSPACE_ROOT/clients/java-fork-hook-spring-boot-starter/target/"nanovm-fork-hook-spring-boot-starter-*.jar "$dir/"
     find "$dir" -maxdepth 1 -type f \( -name '*-sources.jar' -o -name '*-javadoc.jar' \) -delete
