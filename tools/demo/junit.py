@@ -3,10 +3,10 @@
 import argparse
 import os
 from pathlib import Path
+import re
 import shutil
 import signal
 import subprocess
-import xml.etree.ElementTree as ET
 
 from smoke import headroom, oom_count, require, run_private
 
@@ -16,16 +16,20 @@ CLASS = "app.nanovm.example.CatalogueKvmIT"
 
 def check_report(path, previous):
     require(path.is_file() and path.stat().st_mtime_ns != previous, "missing or stale JUnit report")
-    suite = ET.parse(path).getroot()
-    require(suite.get("name") == CLASS and int(suite.get("tests", 0)) > 0,
-            "expected catalogue tests")
-    for field in ("failures", "errors", "skipped"):
-        require(suite.get(field) == "0", "JUnit reported " + field)
+    with path.open("rb") as source:
+        data = source.read(65537)
+    require(len(data) <= 65536, "oversized Surefire summary")
+    lines = data.decode("utf-8").splitlines()
+    require(f"Test set: {CLASS}" in lines, "unexpected JUnit suite")
+    summaries = [line for line in lines if line.startswith("Tests run:")]
+    require(len(summaries) == 1 and re.fullmatch(
+        r"Tests run: [1-9][0-9]*, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: .+ -- in "
+        + re.escape(CLASS), summaries[0]), "missing, skipped or failed JUnit tests")
 
 
 def junit(api, addr, token):
     require(api("/health")["backend"] == "fleet", "requires the KVM fleet server")
-    report = EXAMPLE / "target/surefire-reports" / ("TEST-" + CLASS + ".xml")
+    report = EXAMPLE / "target/surefire-reports" / (CLASS + ".txt")
     previous = report.stat().st_mtime_ns if report.exists() else None
     env = {k: os.environ[k] for k in ("HOME", "JAVA_HOME", "MAVEN_OPTS", "PATH")
            if k in os.environ}
