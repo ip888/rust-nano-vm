@@ -110,6 +110,7 @@ mod inner {
     struct Sample {
         restore: Duration,
         time_to_ready: Duration,
+        ready_status: u16,
         http_first_byte: Duration,
     }
 
@@ -335,6 +336,7 @@ mod inner {
             golden_boot.elapsed()
         );
 
+        let timing = matches!(std::env::var("NANOVM_TIMING").as_deref(), Ok("1"));
         let snapshot_started = Instant::now();
         cancellation.check()?;
         let snapshot = fleet
@@ -352,43 +354,43 @@ mod inner {
         for index in 0..args.forks {
             cancellation.check()?;
             let fork_started = Instant::now();
-            let fork = fleet
-                .restore(snapshot)
-                .with_context(|| format!("restore fork #{}", index + 1))?;
+            let fork = fleet.restore(snapshot).with_context(|| {
+                format!(
+                    "restore fork #{} after {:?}",
+                    index + 1,
+                    fork_started.elapsed()
+                )
+            })?;
             cleanup.track_vm(fork.id);
             let restore = fork_started.elapsed();
             cancellation.check()?;
 
-            let ready = wait_for_http(
-                endpoint_for(&fork, READINESS_PORT)?,
-                READINESS_PATH,
-                Duration::from_secs(args.http_timeout_secs),
-                &cancellation,
-            )
-            .with_context(|| format!("verify readiness of fork #{}", index + 1))?;
-            let time_to_ready = ready.first_byte_at.duration_since(fork_started);
-            let first_byte = wait_for_http(
-                endpoint_for(&fork, PETCLINIC_PORT)?,
-                PETCLINIC_PATH,
-                Duration::from_secs(args.http_timeout_secs),
-                &cancellation,
-            )
-            .with_context(|| format!("verify Petclinic HTTP on fork #{}", index + 1))?;
-            let sample = Sample {
+            let (sample, first_byte) = probe_fork(
+                index + 1,
+                fork_started,
                 restore,
-                time_to_ready,
-                http_first_byte: first_byte.first_byte_at.duration_since(fork_started),
-            };
+                endpoint_for(&fork, READINESS_PORT)?,
+                endpoint_for(&fork, PETCLINIC_PORT)?,
+                Duration::from_secs(args.http_timeout_secs),
+                &cancellation,
+            )?;
             println!(
                 "fork {:02}: restore={:?} ready={:?} ready_status={} http_first_byte={:?} status={} endpoint={}",
                 index + 1,
                 sample.restore,
                 sample.time_to_ready,
-                ready.status,
+                sample.ready_status,
                 sample.http_first_byte,
                 first_byte.status,
                 first_byte.endpoint
             );
+            if timing {
+                println!(
+                    "timing: fork={:02} snapshot_to_http={:?}",
+                    index + 1,
+                    first_byte.first_byte_at.duration_since(snapshot_started)
+                );
+            }
             samples.push(sample);
             // Verify the delivered token independently of the restore RPC,
             // outside the HTTP timers. A stale or reused ack is a failure.
@@ -419,13 +421,58 @@ mod inner {
             println!("H2 owner 1: golden retained NanoSeed");
         }
 
+        let verified = snapshot_started.elapsed();
         cleanup.finish()?;
+        if timing {
+            println!(
+                "timing: snapshot_to_verified={verified:?} snapshot_to_cleanup={:?} boot_to_cleanup={:?}",
+                snapshot_started.elapsed(),
+                golden_boot.elapsed()
+            );
+        }
         println!(
             "cleanup: deleted snapshot and destroyed {} VMs",
             args.forks + 1
         );
         print_report(&samples);
         Ok(())
+    }
+
+    fn probe_fork(
+        fork: usize,
+        fork_started: Instant,
+        restore: Duration,
+        readiness: SocketAddr,
+        app: SocketAddr,
+        timeout: Duration,
+        cancellation: &Cancellation,
+    ) -> Result<(Sample, TimedHttp)> {
+        let ready =
+            wait_for_http(readiness, READINESS_PATH, timeout, cancellation).with_context(|| {
+                format!(
+                    "verify readiness of fork #{} (restore={restore:?} elapsed={:?})",
+                    fork,
+                    fork_started.elapsed()
+                )
+            })?;
+        let time_to_ready = ready.first_byte_at.duration_since(fork_started);
+        let probe_started = Instant::now();
+        let first_byte =
+            wait_for_http(app, PETCLINIC_PATH, timeout, cancellation).with_context(|| {
+                format!(
+                    "verify Petclinic HTTP on fork #{fork} (restore={restore:?} \
+                     ready={time_to_ready:?} ready_status={} app_probe={:?})",
+                    ready.status,
+                    probe_started.elapsed()
+                )
+            })?;
+        let sample = Sample {
+            restore,
+            time_to_ready,
+            ready_status: ready.status,
+            http_first_byte: first_byte.first_byte_at.duration_since(fork_started),
+        };
+        Ok((sample, first_byte))
     }
 
     fn verify_ack(ids: &mut HashSet<String>, id: &str, ack: &str) -> Result<()> {
@@ -645,6 +692,44 @@ mod inner {
         use std::net::TcpListener;
         use std::sync::Arc;
         use std::time::{Duration, Instant};
+
+        #[test]
+        fn failed_app_probe_retains_completed_fork_phases() {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let address = listener.local_addr().unwrap();
+            let server = std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                // Only the readiness endpoint will answer.
+                drop(listener);
+                let mut request = [0; 512];
+                let _ = std::io::Read::read(&mut stream, &mut request);
+                stream
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+                    .unwrap();
+            });
+            let cancellation = Cancellation {
+                cancelled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                signal: Arc::new(std::sync::atomic::AtomicI32::new(0)),
+            };
+            let error = super::probe_fork(
+                3,
+                Instant::now() - Duration::from_secs(1),
+                Duration::from_secs(1),
+                address,
+                address,
+                Duration::from_millis(300),
+                &cancellation,
+            )
+            .unwrap_err();
+            server.join().unwrap();
+            let message = format!("{error:#}");
+            assert!(message.contains("fork #3 (restore=1s ready="), "{message}");
+            assert!(message.contains("ready_status=200 app_probe="), "{message}");
+            assert!(
+                message.contains("/vets.html did not return HTTP 200"),
+                "{message}"
+            );
+        }
 
         #[test]
         fn requires_a_distinct_matching_ack_per_fork() {
