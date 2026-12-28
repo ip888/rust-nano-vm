@@ -162,15 +162,17 @@ def main():
     for name, default in (("server", "control-plane"), ("jailer", "jailer"), ("worker", "vmm-child")):
         parser.add_argument("--" + name, type=Path, default=Path("target/release/nanovm-" + default))
     args = parser.parse_args()
-    memory = 384
-    headroom(args.output.absolute().parent, memory)
-    run_private(args, memory, "initramfs", exercise)
-
-
-def run_private(args, memory, kind, exercise):
     root = args.output.absolute()
     root.mkdir(mode=0o700)
+    memory = 384
     initial_oom = oom_count()
+    headroom(root, memory)
+    run_private(args, memory, "initramfs", exercise, initial_oom)
+
+
+def run_private(args, memory, kind, exercise, initial_oom):
+    """Use the caller's private, newly created run directory."""
+    root = args.output.absolute()
     registry = root / "templates.json"
     registry.write_text(json.dumps({"version": 2, "templates": [{
         "name": args.app, "visibility": "public", "rootfs_kind": kind,

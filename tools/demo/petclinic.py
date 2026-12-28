@@ -6,7 +6,7 @@ import time
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
 
-from smoke import require, run_private
+from smoke import oom_count, require, run_private
 
 
 def exercise(api, app, memory):
@@ -98,4 +98,5 @@ if __name__ == "__main__":
         parser.add_argument("--" + name, type=Path, required=True)
     args = parser.parse_args()
     args.app = "petclinic"
-    run_private(args, 2048, "initramfs+fork-hook", exercise)
+    args.output.absolute().mkdir(mode=0o700)
+    run_private(args, 2048, "initramfs+fork-hook", exercise, oom_count())
