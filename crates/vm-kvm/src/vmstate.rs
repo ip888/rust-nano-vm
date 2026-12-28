@@ -429,13 +429,24 @@ mod tests {
             eprintln!("SKIP: /dev/kvm is not available");
             return;
         };
+        if !kvm.check_extension(kvm_ioctls::Cap::TscDeadlineTimer) {
+            eprintln!("SKIP: KVM has no TSC-deadline timer on this host");
+            return;
+        }
         let new_vcpu = || {
             let vm = kvm.create_vm().expect("create vm");
             vm.create_irq_chip().expect("create irqchip");
             let vcpu = vm.create_vcpu(0).expect("create vcpu");
-            let cpuid = kvm
+            let mut cpuid = kvm
                 .get_supported_cpuid(kvm_bindings::KVM_MAX_CPUID_ENTRIES)
                 .expect("supported cpuid");
+            // Older kernels report the feature only through the capability
+            // checked above, not in the supported CPUID (leaf 1, ECX[24]).
+            for entry in cpuid.as_mut_slice() {
+                if entry.function == 1 {
+                    entry.ecx |= 1 << 24;
+                }
+            }
             vcpu.set_cpuid2(&cpuid).expect("set cpuid");
             (vm, vcpu)
         };
