@@ -262,14 +262,12 @@ mod inner {
             // is the first guest CID; the agent connects out to
             // host CID 2 on port 1024.
             vsock_cid: Some(3),
-            // `expect_fork_hook` stays off here until phase 3
-            // lands the Spring Boot starter / Java rootfs side
-            // that writes `/run/nanovm/fork_hook_done` after
-            // `SecureRandomReseeder.onFork` returns. With the
-            // flag on and no writer, every fork would time out
-            // on `WaitForForkHookDone` and `restore()` would fail
-            // closed. See `docs/fork-entropy-design.md` §7 and
-            // the ordering note on PR #448.
+            // The rootfs ships the Spring Boot fork hook, so hold each
+            // restore until Java has reseeded its own generators. The
+            // first fork reads its memory from disk and can take
+            // seconds on a slow one; the deadline only bounds failure.
+            expect_fork_hook: true,
+            fork_hook_timeout: Duration::from_secs(10),
             ..VmConfig::default()
         };
         let golden = hv.create_vm(&cfg).context("create golden VM")?;

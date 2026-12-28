@@ -51,6 +51,18 @@ rm -f /dev/null 2>/dev/null
 $BB mknod /dev/null c 1 3 2>/dev/null
 $BB chmod 666 /dev/null 2>/dev/null
 
+# `docker export` drops device nodes, so the kernel's random devices are
+# missing too. They have to exist before the JVM starts: without them Java
+# has no NativePRNG and SecureRandom.getInstanceStrong() gathers its own
+# entropy, which takes about 8 s instead of milliseconds. That is longer
+# than the post-fork hook is allowed to take.
+for node in "zero 5" "random 8" "urandom 9"; do
+    set -- $node
+    rm -f "/dev/$1"
+    $BB mknod "/dev/$1" c 1 "$2"
+    $BB chmod 666 "/dev/$1"
+done
+
 set -eu
 
 # ---- basic pseudo-filesystems ----------------------------------------

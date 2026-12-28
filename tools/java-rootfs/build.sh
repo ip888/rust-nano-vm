@@ -127,9 +127,9 @@ fi
 # These are loaded into the Petclinic JVM at launch through Spring
 # Boot's PropertiesLauncher (`-Dloader.path`). The two JARs are
 # tiny; all heavy deps (Spring Boot autoconfigure, SLF4J, …) live
-# inside the Petclinic fat jar already. Built on host (Maven is a
-# normal workspace prereq for the Java clients) so the Dockerfile
-# stays self-contained.
+# inside the Petclinic fat jar already. Built with the host's Maven
+# when there is a working one, otherwise in a Maven container, so the
+# demo needs no Java toolchain on the host.
 #
 # SKIP_JAVA_LIBS_BUILD=1 reuses whatever is already in
 # cache/nanovm-libs/ (mirrors SKIP_AGENT_BUILD=1).
@@ -143,20 +143,26 @@ if [[ "${SKIP_JAVA_LIBS_BUILD:-0}" == "1" ]]; then
     fi
     echo "✓ reusing pre-placed ${JAVA_LIBS_DIR}/ (SKIP_JAVA_LIBS_BUILD=1)"
 else
-    if ! command -v mvn >/dev/null 2>&1; then
-        echo "✗ required host tool not found: mvn" >&2
-        echo "  install Maven, or set SKIP_JAVA_LIBS_BUILD=1 after pre-placing the JARs" >&2
-        exit 2
+    # `mvn --version` also fails when Maven is present but has no JDK.
+    if mvn --version >/dev/null 2>&1; then
+        run_mvn() { (cd "${WORKSPACE_ROOT}/clients/$1" && shift && mvn "$@"); }
+    else
+        MAVEN_IMAGE="${MAVEN_IMAGE:-maven:3.9-eclipse-temurin-21}"
+        echo "➜ no working Maven on the host; using ${MAVEN_IMAGE}"
+        mkdir -p "${CACHE_DIR}/m2"
+        run_mvn() {
+            local module="$1"
+            shift
+            "${DOCKER_BIN}" run --rm --user "$(id -u):$(id -g)" \
+                -v "${WORKSPACE_ROOT}/clients:/clients" \
+                -v "${CACHE_DIR}/m2:/m2" \
+                -w "/clients/${module}" \
+                "${MAVEN_IMAGE}" mvn -Duser.home=/tmp -Dmaven.repo.local=/m2 "$@"
+        }
     fi
     echo "➜ building nanovm-fork-hook + Spring Boot starter JARs"
-    (
-        cd "${WORKSPACE_ROOT}/clients/java-fork-hook"
-        mvn -q -DskipTests install
-    )
-    (
-        cd "${WORKSPACE_ROOT}/clients/java-fork-hook-spring-boot-starter"
-        mvn -q -DskipTests package
-    )
+    run_mvn java-fork-hook -q -DskipTests install
+    run_mvn java-fork-hook-spring-boot-starter -q -DskipTests package
     rm -rf "${JAVA_LIBS_DIR}"
     mkdir -p "${JAVA_LIBS_DIR}"
     # The core library install already put its JAR in the local
