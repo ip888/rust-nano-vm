@@ -52,7 +52,7 @@ pub(super) fn run(options: &Options) -> ExitCode {
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod linux {
-    use rustix::fs::{access, statvfs, Access, StatVfsMountFlags};
+    use rustix::fs::{access, statfs, statvfs, Access, StatVfsMountFlags};
     use std::path::Path;
 
     pub(super) fn kvm() -> Result<String, String> {
@@ -90,6 +90,22 @@ mod linux {
         capacity(available, memory)
     }
 
+    fn check_storage(kind: u32, files: u64, available: u64) -> Result<(), &'static str> {
+        // Linux UAPI linux/magic.h. These filesystems share the RAM
+        // budget that doctor already counted for the guest.
+        const TMPFS_MAGIC: u32 = 0x0102_1994;
+        const RAMFS_MAGIC: u32 = 0x8584_58f6;
+        if matches!(kind, TMPFS_MAGIC | RAMFS_MAGIC) {
+            return Err("memory-backed filesystem, select a disk-backed directory");
+        }
+        // Directory, manifest, VM config, memory, vCPU and machine state.
+        // Some filesystems report zero total inodes for an unbounded pool.
+        if files != 0 && available < 6 {
+            return Err("insufficient free inodes for snapshot files");
+        }
+        Ok(())
+    }
+
     pub(super) fn disk(path: &Path, memory: u32) -> Result<String, String> {
         if !path.is_dir() {
             return Err(format!("{} must be an existing directory", path.display()));
@@ -100,6 +116,9 @@ mod linux {
         if fs.f_flag.contains(StatVfsMountFlags::RDONLY) {
             return Err(format!("{} is read-only", path.display()));
         }
+        let kind = statfs(path).map_err(describe)?.f_type as u32;
+        check_storage(kind, fs.f_files, fs.f_favail)
+            .map_err(|reason| format!("{}  {reason}", path.display()))?;
         let free = fs.f_bavail.saturating_mul(fs.f_frsize) / (1024 * 1024);
         capacity(free, memory)
             .map(|detail| format!("{}  {detail}", path.display()))
@@ -125,6 +144,16 @@ mod linux {
             assert!(capacity(1152, 384).is_ok());
             assert!(capacity(1151, 384).is_err());
             assert!(capacity(2048, u32::MAX).is_err());
+        }
+
+        #[test]
+        fn disallows_ram_disks_and_insufficient_inode_capacity() {
+            assert!(check_storage(0x0102_1994, 4096, 4096).is_err());
+            assert!(check_storage(0x8584_58f6, 0, 0).is_err());
+            assert!(check_storage(0xef53, 4096, 0).is_err());
+            assert!(check_storage(0xef53, 4096, 5).is_err());
+            assert!(check_storage(0xef53, 4096, 6).is_ok());
+            assert!(check_storage(0xef53, 0, 0).is_ok());
         }
 
         #[test]

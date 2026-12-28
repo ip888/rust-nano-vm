@@ -14,7 +14,10 @@ cargo run --locked -p cli --bin nanovm -- doctor --memory-mib 384 --snapshot-dir
 
 The command opens the KVM device and checks its API version. It checks
 host available memory and writable filesystem capacity for one guest
-and one full snapshot, with a 768 MiB reserve in each check. It exits
+and one full snapshot, with a 768 MiB reserve in each check. Choose a
+disk-backed directory. The check rejects tmpfs and ramfs and checks for
+at least six free inodes when the filesystem reports an inode limit.
+Additional devices can require more files. It exits
 with status 1 on a failed check. A world-writable KVM device produces
 a warning. It never contacts the server, changes permissions or boots
 a VM. In containers, host available memory can exceed the container
