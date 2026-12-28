@@ -123,16 +123,20 @@ fn sync_clock(client: &Client, http: &Http, id: u64, deadline: Instant) -> Resul
     Ok(())
 }
 
+fn proxy_route(id: u64, port: u16, path: &str) -> String {
+    // The API maps the bare port route to /. Its wildcard route needs
+    // a nonempty suffix and does not match a lone trailing slash.
+    let suffix = if path == "/" { "" } else { path };
+    format!("/v1/vms/{id}/ports/{port}{suffix}")
+}
+
 fn probe(client: &Client, args: &Wait) -> Result<(), String> {
     let deadline = Instant::now() + Duration::from_secs(args.timeout_secs.into());
     let http = http()?;
     if args.catalogue_clock {
         sync_clock(client, &http, args.id, deadline)?;
     }
-    let url = client.url(&format!(
-        "/v1/vms/{}/ports/{}{}",
-        args.id, args.port, args.path
-    ));
+    let url = client.url(&proxy_route(args.id, args.port, &args.path));
     loop {
         let response = client
             .auth(http.get(&url).timeout(remaining(deadline)?))
@@ -215,6 +219,11 @@ mod tests {
 
     #[test]
     fn accepts_guest_paths_only() {
+        assert_eq!(proxy_route(7, 8080, "/"), "/v1/vms/7/ports/8080");
+        assert_eq!(
+            proxy_route(7, 8081, "/nanovm-ready"),
+            "/v1/vms/7/ports/8081/nanovm-ready"
+        );
         assert!(endpoint("/nanovm-ready").is_ok());
         for invalid in [
             "//example.com",
@@ -239,9 +248,26 @@ mod tests {
             format!("http://{}", listener.local_addr().unwrap()),
             Some("test".into()),
         );
+        listener.set_nonblocking(true).unwrap();
         let server = std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(7);
             for status in statuses {
-                let (mut socket, _) = listener.accept().unwrap();
+                let mut socket = loop {
+                    match listener.accept() {
+                        Ok((socket, _)) => break socket,
+                        Err(e)
+                            if e.kind() == std::io::ErrorKind::WouldBlock
+                                && Instant::now() < deadline =>
+                        {
+                            std::thread::sleep(Duration::from_millis(10))
+                        }
+                        Err(e) => panic!("missing probe: {e}"),
+                    }
+                };
+                socket.set_nonblocking(false).unwrap();
+                socket
+                    .set_read_timeout(Some(Duration::from_secs(3)))
+                    .unwrap();
                 let mut lines = BufReader::new(&socket).lines().map(Result::unwrap);
                 assert_eq!(
                     lines.next().unwrap(),
