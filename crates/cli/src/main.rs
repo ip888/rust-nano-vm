@@ -17,6 +17,8 @@
 
 #![forbid(unsafe_code)]
 
+mod doctor;
+
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
@@ -173,6 +175,8 @@ enum Command {
         #[command(subcommand)]
         action: TemplatesAction,
     },
+    /// Check this machine's KVM API and headroom without starting a VM.
+    Doctor(doctor::Options),
 }
 
 #[derive(Debug, Subcommand)]
@@ -204,7 +208,8 @@ fn main() -> ExitCode {
         )
         .try_init();
 
-    let client = Client::new(cli.server.clone(), cli.token.clone());
+    // Local diagnostics must also work without a configured HTTP client.
+    let client = std::cell::LazyCell::new(|| Client::new(cli.server, cli.token));
     match cli.command {
         Command::Run {
             image,
@@ -217,6 +222,7 @@ fn main() -> ExitCode {
         Command::Cp { src, dst } => cmd_cp(&client, &src, &dst),
         Command::Snapshot { id, to } => cmd_snapshot(&client, &id, to),
         Command::Fork { snapshot, count } => cmd_fork(&client, &snapshot, count),
+        Command::Doctor(options) => doctor::run(&options),
         Command::Ps => cmd_ps(&client),
         Command::Inspect { id } => cmd_inspect(&client, &id),
         Command::Start { id } => cmd_start(&client, &id),

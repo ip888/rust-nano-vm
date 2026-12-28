@@ -24,5 +24,10 @@ serde_json.workspace = true
 # small; plain HTTP (localhost) is sufficient for local dev.
 reqwest.workspace = true
 
+[target.'cfg(all(target_os = "linux", target_arch = "x86_64"))'.dependencies]
+kvm-ioctls = "0.25.0"
+kvm-bindings = "0.14.0"
+rustix = { version = "1", features = ["fs"] }
+
 [lints]
 workspace = true
