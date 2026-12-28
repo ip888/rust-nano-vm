@@ -136,6 +136,23 @@ def exercise(api, app, memory):
     print("two distinct fork IDs, inherited state and independent mutations verified")
 
 
+def shutdown(server, grace=15):
+    # The server starts its own session. Only its private group belongs
+    # to this run, including workers that might be stuck during teardown.
+    if server.poll() is None:
+        server.terminate()
+    try:
+        code = server.wait(timeout=grace)
+    except subprocess.TimeoutExpired as exc:
+        try:
+            os.killpg(server.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        server.wait(timeout=5)
+        raise RuntimeError("server shutdown deadline exceeded") from exc
+    require(code == 0, "server failed, inspect server.log")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("output", type=Path)
@@ -184,8 +201,9 @@ def main():
             raw = response.read()
             return json.loads(raw) if raw else None
 
-    with log.open("xb") as output, subprocess.Popen([args.server], env=env,
-            stdout=output, stderr=output, start_new_session=True) as server:
+    with log.open("xb") as output:
+        server = subprocess.Popen([args.server], env=env, stdout=output,
+                                  stderr=output, start_new_session=True)
         try:
             while b"nanovm-control-plane listening" not in log.read_bytes():
                 require(server.poll() is None and time.monotonic() - start < 10, "server startup failed")
@@ -199,9 +217,7 @@ def main():
                         api(f"/{kind}/{item['id']}", "DELETE")
                     require(not api("/" + kind)[kind], "cleanup failed for " + kind)
         finally:
-            if server.poll() is None:
-                server.terminate()
-            require(server.wait(timeout=15) == 0, "server failed, inspect server.log")
+            shutdown(server)
     for name in ("ipc", "snapshots"):
         require(not list((root / name).glob("*")), f"remaining {name}")
     require(oom_count() == initial_oom, "host OOM during trial")
