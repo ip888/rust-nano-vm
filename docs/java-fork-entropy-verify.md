@@ -146,3 +146,34 @@ for release" thread; do not mark G4 as mitigated.
   would never see any fork. The same caveat applies to any
   non-web Spring Boot application a customer wants to protect with
   the hook — see the starter README.
+
+## Reproduce a notification before JVM startup
+
+This optional regression test captures the probe immediately after agent
+startup. The guest waits up to ten seconds for a real host ID before
+launching Java. Its trace must show the ID before the JVM starts, both
+matching provider callbacks, HTTP health 200 and full readiness. The
+standard warm verification above remains necessary for cross-fork checks.
+
+Run from the repository root on an idle KVM host with the same build
+prerequisites as above and space for the snapshot. Use jars built from
+the same revision. The command writes a separate probe image and keeps
+the host acknowledgment deadline in force.
+
+```bash
+set -euo pipefail
+tools/java-rootfs-entropy-probe.sh \
+  clients/java-fork-hook-entropy-probe/target/nanovm-entropy-probe.jar --before-jvm
+out="$(mktemp -d)"
+cargo run --locked --release -p bench --features kvm --bin nanovm-jvm-bench -- \
+  --kernel tools/kernel/cache/bzImage-jvm \
+  --initramfs tools/java-rootfs/cache-entropy-probe/before-jvm.cpio.gz \
+  --snapshot-at cold --memory-mib 1536 --forks 1 --warmup 0 \
+  --warmup-secs 150 --hold-fork-secs 5 --serial-dump-dir "$out"
+python3 -I tools/java-demo/early_probe.py check "$out/cold-0.log"
+```
+
+Require both commands after image creation to succeed. The bench enforces
+the matching acknowledgment. The trace checker alone cannot establish
+that the host gate passed. Keep this instrumented image for tests only.
+Its capture point and artificial wait make it unsuitable for timing claims.

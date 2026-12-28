@@ -8,7 +8,7 @@
 # /actuator/health respond 200, exactly as it does against Petclinic.
 #
 # Usage:
-#   tools/java-rootfs-entropy-probe.sh <path-to-nanovm-entropy-probe.jar>
+#   tools/java-rootfs-entropy-probe.sh <path-to-nanovm-entropy-probe.jar> [--before-jvm]
 #
 # The jar is the artifact uploaded by the Java 17 SDK CI job as
 # `nanovm-entropy-probe-jar`; `gh run download` grabs it without a
@@ -19,8 +19,8 @@
 
 set -euo pipefail
 
-if [[ $# -lt 1 ]]; then
-    echo "usage: $0 <path-to-nanovm-entropy-probe.jar>" >&2
+if [[ $# -lt 1 || $# -gt 2 || ( $# -eq 2 && "$2" != --before-jvm ) ]]; then
+    echo "usage: $0 <path-to-nanovm-entropy-probe.jar> [--before-jvm]" >&2
     exit 2
 fi
 
@@ -124,6 +124,12 @@ if n != 1:
 initsh.write_text(patched)
 PY
 
+OUTPUT=initramfs.cpio.gz
+if [[ "${2:-}" == --before-jvm ]]; then
+    python3 -I "${SCRIPT_DIR}/java-demo/early_probe.py" stage "${WORK_DIR}/init.sh"
+    OUTPUT=before-jvm.cpio.gz
+fi
+
 # Keep the build cache dir separate so a Petclinic cache still works
 # alongside this.
 export SKIP_EXT4="${SKIP_EXT4:-1}"
@@ -136,9 +142,9 @@ pushd "${WORK_DIR}" > /dev/null
 ./build.sh
 # The generated artefact lands in ./cache; move it to the dedicated
 # per-probe cache under the repo so multiple runs don't collide.
-mv cache/initramfs.cpio.gz "${BASE_DIR}/cache-entropy-probe/initramfs.cpio.gz"
+mv cache/initramfs.cpio.gz "${BASE_DIR}/cache-entropy-probe/${OUTPUT}"
 popd > /dev/null
 
 echo
 echo "✓ entropy-probe initramfs ready:"
-echo "    ${BASE_DIR}/cache-entropy-probe/initramfs.cpio.gz"
+echo "    ${BASE_DIR}/cache-entropy-probe/${OUTPUT}"
