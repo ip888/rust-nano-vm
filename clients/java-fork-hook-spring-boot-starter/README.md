@@ -39,7 +39,9 @@ On context refresh, the starter:
 
 If the guest agent already published a fork ID before context refresh, the
 starter processes it on the first poll. It clears the previous acknowledgment
-at bean creation and writes the observed ID after listeners run. A JVM restart
+at bean creation and writes the observed ID only after all recovery listeners
+return successfully. If one throws, other listeners still run and the host
+times out waiting for that ID. Subsequent IDs are handled independently. A JVM restart
 can deliver the same ID again, so make listeners idempotent. Standalone
 `ForkIdWatcher.start()` keeps the existing ID as its baseline. Use
 `startIncludingCurrent()` to opt into the starter behavior.
