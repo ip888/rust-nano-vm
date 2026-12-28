@@ -267,7 +267,7 @@ mod inner {
             // first fork reads its memory from disk and can take
             // seconds on a slow one; the deadline only bounds failure.
             expect_fork_hook: true,
-            fork_hook_timeout: Duration::from_secs(10),
+            fork_hook_timeout: Duration::from_secs(60),
             ..VmConfig::default()
         };
         let golden = hv.create_vm(&cfg).context("create golden VM")?;
