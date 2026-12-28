@@ -164,6 +164,8 @@ final class NanoVmContainerTest {
         assertEquals(
                 URI.create("http://[::1]:31041/health?full=true"),
                 endpoint.hostUri("/health?full=true"));
+        assertEquals(
+                URI.create("http://localhost/v1/vms/1/ports/8080?q=1"), endpoint.proxyUri("/?q=1"));
     }
 
     @Test

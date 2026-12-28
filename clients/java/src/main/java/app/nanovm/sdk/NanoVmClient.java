@@ -651,7 +651,7 @@ public final class NanoVmClient implements AutoCloseable {
         }
 
         /** The root maps to the bare port route. A trailing slash misses the router. */
-        private static String proxyPath(long vmId, int guestPort, String pathAndQuery) {
+        public static String proxyPath(long vmId, int guestPort, String pathAndQuery) {
             String suffix = Objects.requireNonNull(pathAndQuery, "pathAndQuery");
             if (!suffix.startsWith("/")) {
                 suffix = "/" + suffix;
@@ -660,10 +660,6 @@ public final class NanoVmClient implements AutoCloseable {
                 suffix = suffix.substring(1);
             }
             return "/v1/vms/" + vmId + "/ports/" + guestPort + suffix;
-        }
-
-        public URI proxyUri(String pathAndQuery) {
-            return client.baseUri.resolve(proxyPath(vmId, guestPort, pathAndQuery));
         }
 
         public HttpResponse<byte[]> request(
