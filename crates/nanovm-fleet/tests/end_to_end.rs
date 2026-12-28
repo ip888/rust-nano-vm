@@ -185,6 +185,10 @@ fn restore_roundtrips_via_export_and_adopt_to_a_fresh_worker() {
     let live = fleet.list_vms().expect("list_vms");
     assert_eq!(live.len(), 2);
 
+    // Enriching GET /v1/vms must not replace both ids by worker-local 1.
+    for handle in &live {
+        assert_eq!(fleet.vm_meta(handle.id).unwrap().id, handle.id);
+    }
     // Both workers should be addressable independently.
     assert!(fleet.state(h.id).is_ok());
     assert!(fleet.state(restored.id).is_ok());

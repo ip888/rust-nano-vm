@@ -1225,7 +1225,10 @@ impl Hypervisor for ProcessFleet {
     fn vm_meta(&self, id: VmId) -> VmResult<VmMeta> {
         let resp = self.dispatch_remapped(id, |worker_id| Request::VmMeta { id: worker_id })?;
         unwrap_response(resp, |r| match r {
-            Response::VmMeta(m) => Ok(m),
+            Response::VmMeta(mut meta) => {
+                meta.id = id;
+                Ok(meta)
+            }
             other => Err(other),
         })
     }
