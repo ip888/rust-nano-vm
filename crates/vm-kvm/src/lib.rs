@@ -1517,7 +1517,10 @@ impl KvmHypervisor {
             .kernel
             .as_ref()
             .ok_or_else(|| VmError::Backend("vm-kvm: kernel path is required".into()))?;
-        let boot_plan = KvmBootPlan::from_config(cfg)?;
+        let mut boot_plan = KvmBootPlan::from_config(cfg)?;
+        if let Some(khz) = vcpu_tsc_khz(&self.kvm) {
+            boot_plan.set_tsc_khz(khz)?;
+        }
         let vm_fd = Arc::new(
             self.kvm
                 .create_vm()
@@ -2329,6 +2332,21 @@ impl KvmBootPlan {
             initrd_load_addr: None,
             cmdline,
         })
+    }
+
+    /// Tell the guest its TSC frequency.
+    ///
+    /// Otherwise the guest measures it against the emulated PIT, which fails
+    /// when the host is busy. The guest then drops the TSC and falls back to
+    /// 10 ms `jiffies` timekeeping for the rest of its life, forks included.
+    /// A value the caller put on the command line wins.
+    fn set_tsc_khz(&mut self, khz: u32) -> VmResult<()> {
+        if self.cmdline_string()?.contains("tsc_early_khz=") {
+            return Ok(());
+        }
+        self.cmdline
+            .insert_str(format!("tsc_early_khz={khz}"))
+            .map_err(|e| VmError::Backend(format!("tsc cmdline: {e}")))
     }
 
     fn cmdline_size(&self) -> VmResult<usize> {
@@ -3392,6 +3410,17 @@ fn load_initrd(
     Ok((GuestAddress(load_addr), size))
 }
 
+/// TSC frequency a new vCPU runs at, or `None` if KVM cannot report it.
+///
+/// Read from a throwaway vCPU, because the kernel command line is written
+/// before the VM's own vCPU exists.
+#[cfg(feature = "kvm")]
+fn vcpu_tsc_khz(kvm: &Kvm) -> Option<u32> {
+    let vm = kvm.create_vm().ok()?;
+    let khz = vm.create_vcpu(0).ok()?.get_tsc_khz().ok()?;
+    (khz > 0).then_some(khz)
+}
+
 #[cfg(feature = "kvm")]
 fn configure_boot_vcpu(
     kvm: &Kvm,
@@ -4334,6 +4363,16 @@ mod tests {
     }
 
     #[cfg(feature = "kvm")]
+    #[test]
+    fn tsc_frequency_is_added_once_and_yields_to_the_caller() {
+        let mut plan = KvmBootPlan::from_config(&VmConfig::default()).expect("plan");
+        plan.set_tsc_khz(1_600_000).expect("set");
+        plan.set_tsc_khz(1_700_000).expect("set again");
+        let cmdline = plan.cmdline_string().expect("cmdline");
+        assert!(cmdline.contains("tsc_early_khz=1600000"), "{cmdline}");
+        assert!(!cmdline.contains("1700000"), "{cmdline}");
+    }
+
     #[test]
     fn boot_plan_derives_memory_and_cmdline() {
         let plan = KvmHypervisor::boot_plan(&VmConfig {
