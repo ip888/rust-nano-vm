@@ -18,6 +18,8 @@
 
 #![forbid(unsafe_code)]
 
+mod guest;
+
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
@@ -151,6 +153,10 @@ enum Command {
         /// Snapshot id (raw u64 or `snap-...` display form).
         snapshot: String,
     },
+    /// Wait for a guest endpoint to return HTTP 200 through the control plane.
+    Wait(guest::Wait),
+    /// Print a bounded tail of the reference guest's application log.
+    Logs(guest::Logs),
     /// Browse the control plane's sandbox template registry.
     Templates {
         #[command(subcommand)]
@@ -201,6 +207,8 @@ fn main() -> ExitCode {
         Command::RmVm { id } => cmd_rm_vm(&client, &id),
         Command::Snapshots => cmd_snapshots(&client),
         Command::RmSnap { snapshot } => cmd_rm_snap(&client, &snapshot),
+        Command::Wait(args) => guest::wait(&client, args),
+        Command::Logs(args) => guest::logs(&client, args),
         Command::Templates { action } => match action {
             TemplatesAction::List => cmd_templates_list(&client),
             TemplatesAction::Show { name } => cmd_templates_show(&client, &name),
