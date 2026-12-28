@@ -75,7 +75,8 @@ jobs:
           cargo auditable build --release --locked --target x86_64-unknown-linux-gnu \
             -p nanovm-jailer --bin nanovm-jailer \
             -p nanovm-vmm-child --bin nanovm-vmm-child --features nanovm-vmm-child/production
-          cargo auditable build --release --locked --target x86_64-unknown-linux-musl \
+          RUSTFLAGS="-C relocation-model=static" \
+            cargo auditable build --release --locked --target x86_64-unknown-linux-musl \
             -p guest-agent --bin nanovm-agent
 
       - name: Package tarball

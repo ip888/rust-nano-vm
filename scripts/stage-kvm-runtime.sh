@@ -23,6 +23,12 @@ for binary in "$stage/nanovm" "$stage/nanovm-control-plane" \
               "$host/nanovm-vmm-child" "$host/nanovm-jailer" "$guest/nanovm-agent"; do
   check_elf "$binary"
 done
+# The tiny kernel needs a non-PIE /init. Static PIE also lacks INTERP.
+agent_header=$(readelf -hW "$guest/nanovm-agent")
+if ! grep -Eq 'Type: +EXEC ' <<< "$agent_header"; then
+  echo 'guest agent must be a non-PIE executable (ET_EXEC)' >&2
+  exit 1
+fi
 program_headers=$(readelf -lW "$guest/nanovm-agent")
 if grep -qw INTERP <<< "$program_headers"; then
   echo 'guest agent must be statically linked' >&2
