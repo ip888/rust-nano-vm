@@ -1,0 +1,165 @@
+2026-12-28 Intel KVM acceptance | Selected output, timestamps in EST
+Commit 89117be8b93be29e9a7ec2c99ca4764d14f76bd9
+Full commands and timer definitions are in intel-kvm-acceptance.md.
+
+2026-12-28T14:14:53,375910913-05:00 preflight exit=1
+2026-12-28T14:15:26,416716554-05:00 preflight2 exit=1
+2026-12-28T14:15:40,673583008-05:00 preflight3 exit=1
+2026-12-28T14:15:51,629199776-05:00 preflight4 exit=0
+2026-12-28T14:17:38,254251891-05:00 sdk exit=0
+2026-12-28T14:18:38,897852675-05:00 testcontainers exit=0
+2026-12-28T14:19:19,018360180-05:00 hook exit=0
+2026-12-28T14:20:19,756989681-05:00 starter exit=0
+2026-12-28T14:21:05,938050916-05:00 jdk exit=0
+2026-12-28T14:26:25,997101758-05:00 kvm-build exit=0
+2026-12-28T14:27:32,071658386-05:00 kvm-tests exit=0
+2026-12-28T14:27:54,204515306-05:00 tcp exit=0
+2026-12-28T14:29:27,019355747-05:00 kernel exit=0
+2026-12-28T14:29:36,328852887-05:00 timer exit=0
+2026-12-28T14:29:36,703088235-05:00 focused exit=0
+2026-12-28T14:29:40,780773361-05:00 fmt exit=0
+2026-12-28T14:30:43,763800051-05:00 clippy exit=0
+2026-12-28T14:30:45,264347412-05:00 workspace-recheck exit=0
+2026-12-28T14:31:04,170719693-05:00 workspace-test-recheck exit=0
+2026-12-28T14:31:13,435849062-05:00 init-agent exit=0
+2026-12-28T14:32:15,078107370-05:00 init-test exit=0
+2026-12-28T14:32:37,523347114-05:00 g4 exit=0
+2026-12-28T14:33:33,539921767-05:00 soak exit=0
+2026-12-28T14:39:48,194396249-05:00 petclinic exit=0
+2026-12-28T14:39:51,280212669-05:00 gate exit=0
+2026-12-28T14:41:50,696361482-05:00 jvm exit=0
+2026-12-28T14:42:05,406837424-05:00 safe exit=0
+2026-12-28T14:42:05,429406720-05:00 benchmarks exit=0
+2026-12-28T14:42:42,342861983-05:00 cleanup-image exit=0
+
+Hardware checks
+KVM API 12 TSC deadline 1
+test vmstate::tests::restored_vcpu_keeps_its_armed_apic_timer ... ok
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 21.01s
+snapshot_fork_many_boot: all 10 forks resumed and emitted ticks independently
+
+ProcessFleet | guest clock, engine timings and host HTTP
+[    4.100638] [init] nanovm-libs: nanovm-fork-hook-0.0.3.jar nanovm-fork-hook-spring-boot-starter-0.0.3.jar
+[    5.120329] [warmup] waiting up to 180s for JVM TCP socket to open
+[   39.220327] [warmup] JVM TCP socket open after 32s
+[   39.221851] NANOVM_PETCLINIC_COLD
+[   39.223013] [warmup] waiting up to 120s for http://127.0.0.1:8080/actuator/health
+[   40.150056] [warmup] health 200 after 0s
+[   40.151327] [warmup] jit warmup: 30s across http://127.0.0.1:8080/vets              http://127.0.0.1:8080/vets.html              http://127.0.0.1:8080/owners              http://127.0.0.1:8080/owners/find
+[   69.240516] [warmup] jit warmup done: 828 ok, 0 failed
+[   69.242460] NANOVM_PETCLINIC_READY
+golden: ready=69.855058511s ready_status=200 http_first_byte=69.881405434s status=200 endpoint=127.0.0.1:42649
+golden: H2 owner 1 changed from Madison to NanoSeed before capture
+golden: elapsed before snapshot=70.49250151s
+snapshot: captured snap-0000000000000001 in 35.64476511s
+[   70.641219] nanovm-agent: fork_id updated
+nanovm-timing: span=restore phase=reseed_done t_us=523515 cum_us=745509
+nanovm-timing: span=restore phase=fork_hook_done t_us=24367011 cum_us=25112521
+nanovm-timing: span=restore phase=end total_us=25112859 majflt_delta=491 minflt_delta=8135 read_bytes_delta=398929920 write_bytes_delta=4096
+fork 01: restore=25.262930551s ready=25.343278396s ready_status=200 http_first_byte=31.48954063s status=200 endpoint=127.0.0.1:44125
+fork 01: matching Java acknowledgment, distinct id
+[   70.008618] nanovm-agent: fork_id updated
+nanovm-timing: span=restore phase=reseed_done t_us=106952 cum_us=109952
+nanovm-timing: span=restore phase=fork_hook_done t_us=638537 cum_us=748490
+nanovm-timing: span=restore phase=end total_us=748706 majflt_delta=64 minflt_delta=6850 read_bytes_delta=40947712 write_bytes_delta=4096
+fork 02: restore=797.52989ms ready=809.846189ms ready_status=200 http_first_byte=1.158028011s status=200 endpoint=127.0.0.1:35161
+fork 02: matching Java acknowledgment, distinct id
+[   69.943605] nanovm-agent: fork_id updated
+nanovm-timing: span=restore phase=reseed_done t_us=40438 cum_us=47299
+nanovm-timing: span=restore phase=fork_hook_done t_us=117170 cum_us=164470
+nanovm-timing: span=restore phase=end total_us=164745 majflt_delta=14 minflt_delta=5012 read_bytes_delta=9043968 write_bytes_delta=0
+fork 03: restore=189.652339ms ready=206.801949ms ready_status=200 http_first_byte=346.769966ms status=200 endpoint=127.0.0.1:35679
+fork 03: matching Java acknowledgment, distinct id
+H2 owner 1: 127.0.0.1:44125 retained NanoFork1
+H2 owner 1: 127.0.0.1:35161 retained NanoFork2
+H2 owner 1: 127.0.0.1:35679 retained NanoFork3
+H2 owner 1: golden retained NanoSeed
+cleanup: deleted snapshot and destroyed 4 VMs
+forks verified: 3
+2026-12-28T14:39:46.791423-05:00 workers with /dev/kvm + kvm-vm + kvm-vcpu:0 4 2942816 2945566 2945747 2945766
+pre/post workers, socket dirs, snapshot tree, containers and original Docker tag identical
+4 app listeners closed, 3 reseed and hook phases, 4 readiness probes, 4 successful app probes, 4 final H2 checks
+
+Direct JVM | every warm restore, including discarded samples
+[   62.183333] [warmup] jit warmup done: 856 ok, 0 failed
+[   62.184932] NANOVM_PETCLINIC_READY
+nanovm-jvm-bench: WARM snapshot taken (snap-0000000000000001, 24884 ms)
+nanovm-timing: span=restore phase=fork_hook_done t_us=12257377 cum_us=12907858
+  WARM 1/23: restore=12.908112673s total=12.908112673s (discarded)
+nanovm-timing: span=restore phase=fork_hook_done t_us=657914 cum_us=1088060
+  WARM 2/23: restore=1.088313869s total=1.088313869s (discarded)
+nanovm-timing: span=restore phase=fork_hook_done t_us=298453 cum_us=321194
+  WARM 3/23: restore=321.369994ms total=321.369994ms (discarded)
+nanovm-timing: span=restore phase=fork_hook_done t_us=240103 cum_us=278870
+  WARM 4/23: restore=279.035239ms total=279.035239ms (measured)
+nanovm-timing: span=restore phase=fork_hook_done t_us=154887 cum_us=170425
+  WARM 5/23: restore=170.604346ms total=170.604346ms (measured)
+nanovm-timing: span=restore phase=fork_hook_done t_us=99917 cum_us=118256
+  WARM 6/23: restore=118.458725ms total=118.458725ms (measured)
+nanovm-timing: span=restore phase=fork_hook_done t_us=115092 cum_us=137875
+  WARM 7/23: restore=138.027778ms total=138.027778ms (measured)
+nanovm-timing: span=restore phase=fork_hook_done t_us=746616 cum_us=807255
+  WARM 8/23: restore=871.794319ms total=871.794319ms (measured)
+nanovm-timing: span=restore phase=fork_hook_done t_us=1413726 cum_us=1498016
+  WARM 9/23: restore=1.498179283s total=1.498179283s (measured)
+nanovm-timing: span=restore phase=fork_hook_done t_us=431955 cum_us=453366
+  WARM 10/23: restore=453.566583ms total=453.566583ms (measured)
+nanovm-timing: span=restore phase=fork_hook_done t_us=386130 cum_us=422448
+  WARM 11/23: restore=422.585637ms total=422.585637ms (measured)
+nanovm-timing: span=restore phase=fork_hook_done t_us=742862 cum_us=763957
+  WARM 12/23: restore=764.372186ms total=764.372186ms (measured)
+nanovm-timing: span=restore phase=fork_hook_done t_us=61641 cum_us=91134
+  WARM 13/23: restore=91.319792ms total=91.319792ms (measured)
+nanovm-timing: span=restore phase=fork_hook_done t_us=464677 cum_us=495121
+  WARM 14/23: restore=495.283812ms total=495.283812ms (measured)
+nanovm-timing: span=restore phase=fork_hook_done t_us=1192937 cum_us=1215039
+  WARM 15/23: restore=1.215229131s total=1.215229131s (measured)
+nanovm-timing: span=restore phase=fork_hook_done t_us=88146 cum_us=156735
+  WARM 16/23: restore=156.991503ms total=156.991503ms (measured)
+nanovm-timing: span=restore phase=fork_hook_done t_us=72519 cum_us=96202
+  WARM 17/23: restore=96.33303ms total=96.33303ms (measured)
+nanovm-timing: span=restore phase=fork_hook_done t_us=437023 cum_us=511170
+  WARM 18/23: restore=511.4536ms total=511.4536ms (measured)
+nanovm-timing: span=restore phase=fork_hook_done t_us=198595 cum_us=217306
+  WARM 19/23: restore=217.537868ms total=217.537868ms (measured)
+nanovm-timing: span=restore phase=fork_hook_done t_us=415980 cum_us=433857
+  WARM 20/23: restore=434.016153ms total=434.016153ms (measured)
+nanovm-timing: span=restore phase=fork_hook_done t_us=205046 cum_us=262723
+  WARM 21/23: restore=262.897959ms total=262.897959ms (measured)
+nanovm-timing: span=restore phase=fork_hook_done t_us=113855 cum_us=176016
+  WARM 22/23: restore=176.221836ms total=176.221836ms (measured)
+nanovm-timing: span=restore phase=fork_hook_done t_us=703751 cum_us=736487
+  WARM 23/23: restore=736.741118ms total=736.741118ms (measured)
+  n:      20
+  p50:    422.585637ms
+  min:    91.319792ms
+  max:    1.498179283s
+  mean:   455.532494ms
+
+Agent | sealed sequential restores, density and pool counts
+nanovm-fork-bench: forks=100 memory=128 MiB fork-mode=safe
+nanovm-fork-bench: safe mode — post-fork entropy seal required; host-side agent reseeds every fork over vsock (needs an initramfs carrying nanovm-agent).
+nanovm-fork-bench: snapshot taken (snap-0000000000000001, 104 ms)
+fork mode:       safe (post-fork entropy seal required)
+forks:           100
+  min:  13.871587ms
+  p50:  18.264347ms
+  max:  44.318003ms
+  mean: 19.552966ms
+forks alive: 50
+pool depth: 10, samples: 100
+samples: 95 hits / 100 attempts (5 misses → cold fallback)
+
+SHA-256 of local artifacts | build timestamps may change outputs on replay
+b1a2562be56e42afb3f8489d4c2a7ac472ac23098f1ef1c1e40da601f54625eb  tools/kernel/cache/linux-6.12.tar.xz
+3f478163f19deba64345d58ca3d8767b915341f9b2d0423fbd371f088761001e  tools/kernel/cache/bzImage-jvm
+9c2f7c39e0d5b296ce50e563740694b2ebfe4a620415d1b2b848ba47bebceb47  tools/java-rootfs/cache/jdk-21.0.5_linux-x64_bin.tar.gz
+ed06c7541776389be9f3e68f868a0e688b530cc9333da260d594394d85ecc98a  tools/java-rootfs/cache/nanovm-libs/nanovm-fork-hook-0.0.3.jar
+a3221b719650e21c80c976b707e9d02159ded13ce8a059a69199fc33aaa50c43  tools/java-rootfs/cache/nanovm-libs/nanovm-fork-hook-spring-boot-starter-0.0.3.jar
+11ca6b5346417a86f6e042c3ea6817ab4788d5a2cc65bb7a7c89b9f4368436e2  tools/java-rootfs/cache/initramfs.cpio.gz
+a921eb13164c1525764252f05cb98a98afabcf45a3e01854633d6fe717c5b7f1  tools/initramfs/cache/initramfs-agent.cpio
+0cf1d6c299da122d7b67602c892f5f716714c001e958ac88510f6f2e7c92d621  target/release/nanovm-java-demo
+825628f7ec8c7bf1f8d8664c3bfd40b12108ccd92c3db17128c87d6c629d6239  target/release/nanovm-jailer
+e7e6f5600d546b97799a9073599998ff8b89c64e1d5d841a1fde7a6aac6ffdeb  target/release/nanovm-vmm-child
+e8e5865efd282e1a22fd5f7331d84eab5b69cc9d415e447bbcf41f93719ac92b  target/release/nanovm-jvm-bench
+9330f3bd2acfa9a043aee2c13f4f671e4a33e52b679b8d4faaa55c4fc474fd8b  target/release/nanovm-fork-bench

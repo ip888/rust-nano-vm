@@ -8,20 +8,19 @@ The first evaluation focus is Java integration testing and CI: measure whether r
 
 [Java quickstart](docs/java-cold-start-quickstart.md) · [Benchmarks](BENCHMARKS.md) · [Java technology comparison](docs/java-vs-crac-snapstart-leyden.md)
 
-## Current status (2026-12-28, main `1523261`, v0.0.3)
+## Current status
 
-| Capability | Status |
+[See the Intel KVM acceptance record](docs/intel-kvm-acceptance.md) for the exact integration commit, commands, timings, test scope and remaining limitations. Run the [Java quickstart](docs/java-cold-start-quickstart.md) on Linux x86_64 with KVM.
+
+| Capability | Scope |
 |---|---|
-| Rust KVM snapshot/restore and copy-on-write engine | Implemented; historical hardware measurements available |
-| Spring Petclinic warm snapshot and fork demo | Reference prototype; clean-clone real-KVM acceptance pending |
-| REST API and Java 17 SDK | Implemented; portable CI passed |
-| Java Testcontainers driver | Implemented; Maven/Gradle tests passed; real-KVM integration pending |
-| Spring Boot fork hook / starter | Library implemented; guest integration and full lifecycle gate pending |
-| Generic OCI, Python and Node.js applications | Development-branch experiments; no supported public-main quickstart |
-| Networking, persistent writable storage, production deployment | Incomplete or not validated |
-| Kubernetes operator | Separate development project, not a public installation path |
-
-Public CI passed Rust workspace, Java SDK, Testcontainers, security workflow and image builds. CI could not open /dev/kvm, so these checks do not constitute hardware acceptance. Known open fixes: [#461](https://github.com/ip888/rust-nano-vm/pull/461) (guest timers/TCP) and [#451](https://github.com/ip888/rust-nano-vm/pull/451) (Java guest fork-hook integration).
+| KVM snapshot and copy-on-write restore | One vCPU per VM in the reference flow |
+| Spring Petclinic | Oracle JDK 21, in-memory H2, one host |
+| Java fork hook | The reference demo requires matching acknowledgments before serving traffic |
+| REST API, Java SDK and Testcontainers | Portable tests cover the clients. The fleet demo runs directly against ProcessFleet |
+| Generic OCI images, Python and Node.js | Development experiments |
+| Outbound networking, persistent storage, distributed snapshots | Outside this acceptance test |
+| Kubernetes operator | Separate development project |
 
 ## What it does
 
@@ -31,21 +30,12 @@ Boot and warm a guest application, take a snapshot, then restore copies. Engine 
 
 CRaC, AWS Lambda SnapStart, GraalVM Native Image and other microVM solutions address startup and warm-state reuse differently. NanoVM's research focus is a self-hosted, open application lifecycle that teams can adapt to their needs. Comparative superiority requires matched end-to-end measurements.
 
-## Measured performance
+## Measuring performance
 
-Historical Petclinic measurements on an Intel Broadwell laptop; see [BENCHMARKS.md](BENCHMARKS.md) for provenance and caveats.
-
-| Run | Metric | Result |
-|---|---|---|
-| 2026-12-26, c2c6942, 3 forks | Initial boot + warmup | 70.9 s |
-| Same run | Warm snapshot write | 12.58 s |
-| Same run | Restore p50 | 34.96 ms |
-| Same run | First HTTP response p50 | 204.77 ms |
-| 2026-12-27, reported 5b62eab | Engine entropy-sealed restore p50 / max | 16.9 / 94.4 ms |
-| Same reported run | First discarded warmup fork | 892 ms |
-| Same reported run | First HTTP with full Java fork-hook gate | Not measured |
-
-The 16.9 ms value is **not** application readiness or request latency. The historical JVM benchmark invocation and exact sample count require reconciliation because its documented flag is absent from the corresponding public source. These values are not acceptance results for current main or production guarantees.
+Measure startup, snapshot creation, first restore and subsequent restores separately.
+The [Intel acceptance record](docs/intel-kvm-acceptance.md) distinguishes a successful
+Java hook acknowledgment, the readiness file and the first response from Petclinic.
+[Historical benchmarks](BENCHMARKS.md) use different configurations and timing boundaries.
 
 ## Start here
 
@@ -57,7 +47,7 @@ cargo test --workspace
 (cd clients/java-testcontainers && mvn -B verify)
 ```
 
-For the real-KVM reference demo, follow the [Java quickstart](docs/java-cold-start-quickstart.md). A clean-clone acceptance run and open lifecycle fixes are outstanding. Mock tests do not boot guests.
+For the real-KVM reference demo, follow the [Java quickstart](docs/java-cold-start-quickstart.md). Mock tests do not boot guests.
 
 ## Platform support
 

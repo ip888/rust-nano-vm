@@ -2,7 +2,7 @@
 
 Historical measurements for rust-nano-vm cold boot, snapshot restore and parallel fork-many. Raw harness: `crates/bench/src/bin/`.
 
-**Status (2026-12-28):** public main `1523261` is a developer preview. The recorded results are not a fresh hardware-backed validation of that commit. Portable CI passed but could not open /dev/kvm. Record exact source revision, host, guest, cache state, sample count, mode and raw logs in new runs.
+For a current, scoped test of Java acknowledgments, HTTP and H2 state, see the [Intel KVM acceptance record](docs/intel-kvm-acceptance.md). The historical results below use different harnesses and do not establish current application latency.
 
 Numbers below reflect three passes:
 
@@ -190,21 +190,7 @@ Reading the cold numbers: **the fork cost itself is still ~2–7 ms**
 30 s is guest-side JIT warmup — the cold snapshot is taken at
 `NANOVM_PETCLINIC_COLD` (the moment Spring binds `:8080`), so a
 fork from it has to redo the 30 s `warmup.sh` loop to reach
-`NANOVM_PETCLINIC_READY`. The warm snapshot captures the already-
-JIT'd state, so every fork from it hits `NANOVM_PETCLINIC_READY`
-within milliseconds of restore.
-
-`nanovm-jvm-bench` prints TWO tables in cold vs warm mode:
-
-- **"Honest fork cost (restore only)"** — the raw `hv.restore()`
-  wall-clock. Warm and cold come out near-identical here (~3 ms)
-  because the MAP_PRIVATE fork is the same syscall regardless of
-  snapshot state. A ~1× speedup in this table is the correct
-  signal that the fork mechanism is doing its job.
-- **"Time-to-ready (product metric)"** — `hv.restore()` + wait
-  for `NANOVM_PETCLINIC_READY` in the forked child. This is a guest marker metric, not first HTTP latency; cold forks rerun the JIT warmup.
-
-The tables characterize different guest-level measurements. Historical 3.37 ms p50 is not first HTTP latency; fresh boot is a one-shot boot + warmup measurement, not a sampled like-for-like baseline. Do not publish a startup speed-up ratio from these different timers.
+`NANOVM_PETCLINIC_READY`. The warm benchmark uses the original guest's READY marker to choose the snapshot point. It skips the marker wait after restore. Older output labeled the same duration as both restore and time-to-ready. The 3.37 ms figure cannot establish HTTP latency, Java hook completion or a startup speedup.
 
 ### Caveats specific to this workload
 
@@ -223,7 +209,7 @@ The tables characterize different guest-level measurements. Historical 3.37 ms p
 
 ### 5. izula laptop run — 2026-12-26 (`c2c6942`)
 
-Independent reproduction on a second host to sanity-check §1-§4. Machine:
+Reported host
 `izula`, Intel Core i5-5250U @ 1.60 GHz (4 CPUs, Broadwell-U), 7.7 GiB RAM,
 Linux 7.2.11-arch1-1.
 
@@ -234,11 +220,11 @@ restore-only, 20 alive for memory) so these are workload-specific observations, 
 |---|---|---|
 | `tools/java-demo/run.sh --forks 3` (end-to-end Petclinic) | restore p50 | 34.96 ms |
 | | time-to-ready p50 | 53.80 ms |
-| | HTTP first-byte p50 | 204.77 ms |
-| | HTTP first-byte reported upper-tail value (3 samples; not a reliable p99) | 2.326 s |
-| | cold warmup to READY | 70.9 s |
+| | elapsed through successful application status parsing, p50 | 204.77 ms |
+| | largest reported application timer (three samples) | 2.326 s |
+| | initial startup through the first application probe | 70.9 s |
 | | warm snapshot write | 12.58 s |
-| `nanovm-jvm-bench --snapshot-at both --forks 10 --memory-mib 2048` | cold boot to READY p50 | 30.66 s |
+| `nanovm-jvm-bench --snapshot-at both --forks 10 --memory-mib 2048` | cold snapshot restore through guest READY, p50 | 30.66 s |
 | | warm restore-only p50 / p95 / p99 | 3.57 / 3.85 / 3.85 ms |
 | | cold restore-only p50 | 2.53 ms |
 | `nanovm-fork-bench --warm-pool 5 --alive 20` (unsafe-fast mode, agent initramfs, 128 MiB) | cold fork p50 / p95 / p99 | 3.21 / 7.38 / 8.40 ms |
@@ -246,24 +232,15 @@ restore-only, 20 alive for memory) so these are workload-specific observations, 
 | | per-fork RSS (20 alive) | 3.92 MiB (4010 KiB) |
 | | per-fork PSS (20 alive) | 0.68 MiB (694 KiB) |
 
-### Reported safe vs unsafe fork — historical Java warm snapshot (2026-12-27, izula, reported `5b62eab`)
+At [c2c6942](https://github.com/ip888/rust-nano-vm/blob/c2c6942605cd6c2edc8705f3221e680538124ff6/crates/bench/src/bin/java_demo.rs#L321-L333) the demo sampled elapsed time on return from the successful HTTP probe, after parsing the status line. Its `http_first_byte` label was imprecise. Three observations do not support a tail-latency claim. The [cold JVM timer](https://github.com/ip888/rust-nano-vm/blob/c2c6942605cd6c2edc8705f3221e680538124ff6/crates/bench/src/bin/jvm_bench.rs#L373-L392) begins at restore from a cold snapshot. It excludes the initial boot. The 694 KiB PSS and earlier 172 KiB RSS delta also use different methods on agent guests.
 
-Reported same host, 2048 MiB warm snapshot and 3 warmups + 20 measured forks. **Provenance caveat:** the recorded command uses --fork-mode and --forks 23, but the public JVM benchmark at the reported commit and reviewed main does not accept --fork-mode and counts measured forks separately from warmups. Preserve reported values as historical observations; recover raw logs and exact tested source/configuration before claiming reproduction. The engine entropy seal is not the full Java fork-hook gate.
+### December 27 provenance correction
 
-| step | metric | value |
-|---|---|---|
-| Reported entropy-sealed run (exact historical invocation unresolved) | restore p50 | **16.9 ms** |
-| | p95 / max | 94.4 / 94.4 ms |
-| | first measured fork (warmup #1) | 892 ms |
-| | G4 seal verifier exit code | 0 (sha1prng differs in every fork) |
-| Reported lab-only seal-disabled run (exact invocation unresolved) | restore p50 | 2.8 ms |
-| | restore max | 5.3 ms |
+[PR #442](https://github.com/ip888/rust-nano-vm/pull/442) reported 23 total iterations, including three discarded warmups. The recorded JVM command used `--forks 23 --warmup 3 --fork-mode safe`. It cannot run as written on [5b62eab](https://github.com/ip888/rust-nano-vm/blob/5b62eab8f8142282672bbe72de737db4a288be00/crates/bench/src/bin/jvm_bench.rs#L139-L151).
 
-First HTTP 200 with the full Java fork-hook gate was not measured here. The current JVM bench has no wired HTTP endpoint by default. The Java demo probes HTTP but does not enforce the complete Java-side acknowledgment on reviewed main ([#451](https://github.com/ip888/rust-nano-vm/pull/451), [#461](https://github.com/ip888/rust-nano-vm/pull/461)).
-
-The later 694 KiB PSS and earlier 172 KiB RSS delta use different metrics and run conditions; they should not be compared as a direct regression or generalized to warmed Java guests. Re-run both under controlled conditions.
-
-The 204.77 ms HTTP p50 (3 samples) is a distinct application-level experiment; 2.326 s is not a reliable p99 estimate. Do not infer production readiness.
+- Only [the agent benchmark](https://github.com/ip888/rust-nano-vm/blob/5b62eab8f8142282672bbe72de737db4a288be00/crates/bench/src/main.rs#L77-L82) accepted `--fork-mode`. The JVM harness used vsock with the default entropy seal. It lacked the later Java acknowledgment gate.
+- Removing the invalid flag would request **26** restores, including three warmups. For 23 total restores the JVM flags are `--forks 20 --warmup 3`. This reconstructs the intended count only.
+- The original raw timing logs and exact invocation could not be established. The historical safe/unsafe comparison and conflicting first-fork label are withdrawn from the results. No JVM HTTP timing can be inferred from that experiment.
 
 ## Evaluation direction
 
@@ -271,26 +248,21 @@ The objective is open, self-hosted application lifecycle reuse, not a raw restor
 
 Internal development-branch experiments include Python and Node.js. Do not publish as public-main benchmarks until raw logs, exact commits, environment, workload, sample counts and repeatability are documented. Prefer Java integration testing as the first matched baseline against optimized test setups.
 
-## Caveats (honest)
+## Limitations of historical agent measurements
 
-1. **In-memory snapshot.** `hv.snapshot(golden)` references memory
-   still in the host page cache; the restore path hits that cache.
-   Cold-disk restore (filesystem snapshot read back) is a separate
-   benchmark not run here.
-2. **1-core host.** Fork parallelism is bounded by host CPU count.
-   Numbers from a many-core server would show tighter per-fork
-   distribution and better speed-up at larger N.
+1. **Cache state.** The earlier results used recently written snapshot files. No controlled cold-disk comparison was performed.
+2. **CPU count.** Host CPU availability limits fork parallelism. Rerun on the target server before making scaling claims.
 3. **Minimal guest.** 128 MiB with only `nanovm-agent` as PID 1.
-   Spring Boot / Quarkus boot slower; Petclinic end-to-end
-   numbers are in **section 4** below.
+   Spring Boot / Quarkus boot slower; historical Petclinic JVM
+   numbers are in **section 4** above.
 4. **Variance from 100-run restore.** p99 at 3.9 ms is from one 100-
    run session. A different host / kernel / power-state (laptop
    battery vs AC) could shift the tail. Re-run the harness locally
    to recheck on your own hardware.
 
-## Reproduction on reviewed main
+## Reproduction
 
-Use [Java quickstart](docs/java-cold-start-quickstart.md) for preflight, prerequisites and portable tests. Real benchmarks require Linux x86_64 KVM and built guest artifacts. These are source-checked commands, not executed clean-clone acceptance results.
+Use [Java quickstart](docs/java-cold-start-quickstart.md) for preflight, prerequisites and portable tests. Real benchmarks require Linux x86_64 KVM and built guest artifacts. The acceptance record identifies which commands were actually run.
 
 ```sh
 KERNEL_PROFILE=tiny tools/kernel/build-tiny-kernel.sh
@@ -321,7 +293,7 @@ tools/java-demo/run.sh --forks 3
 cargo run --locked -p bench --release --features kvm --bin nanovm-jvm-bench -- \
     --kernel tools/kernel/cache/bzImage-jvm \
     --initramfs tools/java-rootfs/cache/initramfs.cpio.gz \
-    --memory-mib 2048 --snapshot-at warm --forks 20 --warmup 3
+    --memory-mib 2048 --snapshot-at warm --forks 20 --warmup 3 --progress-every 1
 ```
 
-The Java demo builds prerequisites and probes each fork's HTTP response. Exit zero and HTTP 200 from each requested fork are necessary for the smoke test. Reviewed main does not yet enforce the full Java fork-hook acknowledgment. Retain logs and report failures/skipped tests explicitly.
+The Java demo builds prerequisites and probes each fork's HTTP response. Exit zero and HTTP 200 from each requested fork are necessary for the smoke test. The reference flow also requires matching Java hook acknowledgments and checks H2 isolation. Retain logs and report failures/skipped tests explicitly.
