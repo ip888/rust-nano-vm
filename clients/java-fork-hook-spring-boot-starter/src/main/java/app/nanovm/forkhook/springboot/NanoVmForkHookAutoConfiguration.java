@@ -118,6 +118,8 @@ public class NanoVmForkHookAutoConfiguration {
      */
     @EventListener(ContextRefreshedEvent.class)
     public void startWatcher(ContextRefreshedEvent event) {
-        event.getApplicationContext().getBean(ForkIdWatcher.class).start();
+        // A cold snapshot can resume after NotifyFork has already published the ID.
+        // No listener in this JVM has handled it yet. Never adopt it as a silent baseline.
+        event.getApplicationContext().getBean(ForkIdWatcher.class).startIncludingCurrent();
     }
 }

@@ -98,6 +98,22 @@ final class ForkIdWatcherTest {
     }
 
     @Test
+    void includesExistingIdOnceThenObservesReplacements(@TempDir Path tmp) throws Exception {
+        Path target = tmp.resolve("fork_id");
+        atomicRewrite(target, "early");
+        List<String> seen = new CopyOnWriteArrayList<>();
+        try (ForkIdWatcher w = ForkIdWatcher.forTest(target, Duration.ofMillis(5))) {
+            w.addListener(event -> seen.add(event.forkId()));
+            w.startIncludingCurrent();
+            waitUntil(() -> seen.contains("early"), Duration.ofSeconds(2));
+            w.startIncludingCurrent();
+            atomicRewrite(target, "next");
+            waitUntil(() -> seen.contains("next"), Duration.ofSeconds(2));
+        }
+        assertEquals(List.of("early", "next"), seen);
+    }
+
+    @Test
     void doubleStartIsHarmless(@TempDir Path tmp) throws Exception {
         Path target = tmp.resolve("fork_id");
         Files.writeString(target, "fork-0\n");
