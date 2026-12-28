@@ -915,6 +915,15 @@ fn wait_for_fork_hook(
     }
 }
 
+/// A new fleet worker starts its own VmId counter. Never use that counter
+/// as an acknowledgment token, especially when snapshotting a restored VM.
+#[cfg(feature = "kvm")]
+fn new_fork_id() -> VmResult<String> {
+    let mut bytes = [0u8; 16];
+    read_host_entropy(&mut bytes)?;
+    Ok(format!("nanovm-fork-{:032x}", u128::from_be_bytes(bytes)))
+}
+
 /// Read N bytes from host `/dev/urandom`. Uses the file interface
 /// rather than `getrandom(2)` to avoid pulling in a new dependency —
 /// `/dev/urandom` has been non-blocking since Linux 1.3.30 and is
@@ -2751,6 +2760,9 @@ impl Hypervisor for KvmHypervisor {
             config.expect_fork_hook,
             runtime.vsock.is_some(),
         )?;
+        // Allocate before launching the vCPU so a host entropy error leaves
+        // no running guest. NotifyFork and WaitForForkHookDone share this id.
+        let fork_id = runtime.vsock.as_ref().map(|_| new_fork_id()).transpose()?;
         let id = VmId::next();
         let thread = self.spawn_vcpu_thread(id, vcpu, &runtime);
         timing.mark("vcpu_spawned");
@@ -2765,9 +2777,8 @@ impl Hypervisor for KvmHypervisor {
         // `fork_id`. The opt-out path exists only for lab harnesses
         // (unit tests, benchmarks) that explicitly accept that
         // trade-off.
-        if let Some(backend) = runtime.vsock.clone() {
-            let fork_id = format!("nanovm-fork-{}", id.0);
-            if let Err(e) = post_fork_reseed(&backend, &fork_id) {
+        if let (Some(backend), Some(fork_id)) = (&runtime.vsock, &fork_id) {
+            if let Err(e) = post_fork_reseed(backend, fork_id) {
                 if config.require_fork_entropy_seal {
                     // Snapshot whatever the forked guest printed to
                     // serial before we tear it down, so the laptop
@@ -2822,9 +2833,8 @@ impl Hypervisor for KvmHypervisor {
         // and bench binaries that ship a hook flip this on at the
         // entry point. See `docs/fork-entropy-design.md` §7.
         if config.expect_fork_hook {
-            if let Some(backend) = runtime.vsock.clone() {
-                let fork_id = format!("nanovm-fork-{}", id.0);
-                if let Err(e) = wait_for_fork_hook(&backend, &fork_id, config.fork_hook_timeout) {
+            if let (Some(backend), Some(fork_id)) = (&runtime.vsock, &fork_id) {
+                if let Err(e) = wait_for_fork_hook(backend, fork_id, config.fork_hook_timeout) {
                     let serial_tail = Self::drain_serial_tail(&runtime, 16 * 1024);
                     Self::shutdown_runtime(thread, runtime, self.kick_signal);
                     return Err(VmError::Backend(format!(
@@ -4091,6 +4101,19 @@ fn kvm_segment_from_gdt(entry: u64, table_index: u8) -> kvm_segment {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "kvm")]
+    #[test]
+    fn fork_notification_ids_do_not_depend_on_vm_counters() {
+        let a = new_fork_id().unwrap();
+        let b = new_fork_id().unwrap();
+        assert_ne!(a, b);
+        for id in [a, b] {
+            let suffix = id.strip_prefix("nanovm-fork-").unwrap();
+            assert_eq!(suffix.len(), 32);
+            assert!(suffix.bytes().all(|b| b.is_ascii_hexdigit()));
+        }
+    }
 
     #[test]
     fn preflight_refuses_seal_without_vsock() {
