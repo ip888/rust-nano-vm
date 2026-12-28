@@ -133,50 +133,11 @@ fi
 #
 # SKIP_JAVA_LIBS_BUILD=1 reuses whatever is already in
 # cache/nanovm-libs/ (mirrors SKIP_AGENT_BUILD=1).
-JAVA_LIBS_DIR="${CACHE_DIR}/nanovm-libs"
+source "$SCRIPT_DIR/hook-jars.sh"
 if [[ "${SKIP_JAVA_LIBS_BUILD:-0}" == "1" ]]; then
-    if ! ls "${JAVA_LIBS_DIR}"/nanovm-fork-hook-*.jar >/dev/null 2>&1 \
-       || ! ls "${JAVA_LIBS_DIR}"/nanovm-fork-hook-spring-boot-starter-*.jar >/dev/null 2>&1; then
-        echo "✗ SKIP_JAVA_LIBS_BUILD=1 but ${JAVA_LIBS_DIR}/ is missing JARs" >&2
-        echo "  pre-place nanovm-fork-hook-*.jar + starter JAR there, or unset the flag" >&2
-        exit 2
-    fi
-    echo "✓ reusing pre-placed ${JAVA_LIBS_DIR}/ (SKIP_JAVA_LIBS_BUILD=1)"
+    check_hook_jars "$CACHE_DIR/nanovm-libs"
 else
-    # `mvn --version` also fails when Maven is present but has no JDK.
-    if mvn --version >/dev/null 2>&1; then
-        run_mvn() { (cd "${WORKSPACE_ROOT}/clients/$1" && shift && mvn "$@"); }
-    else
-        MAVEN_IMAGE="${MAVEN_IMAGE:-maven:3.9-eclipse-temurin-21}"
-        echo "➜ no working Maven on the host; using ${MAVEN_IMAGE}"
-        mkdir -p "${CACHE_DIR}/m2"
-        run_mvn() {
-            local module="$1"
-            shift
-            "${DOCKER_BIN}" run --rm --user "$(id -u):$(id -g)" \
-                -v "${WORKSPACE_ROOT}/clients:/clients" \
-                -v "${CACHE_DIR}/m2:/m2" \
-                -w "/clients/${module}" \
-                "${MAVEN_IMAGE}" mvn -Duser.home=/tmp -Dmaven.repo.local=/m2 "$@"
-        }
-    fi
-    echo "➜ building nanovm-fork-hook + Spring Boot starter JARs"
-    run_mvn java-fork-hook -q -DskipTests install
-    run_mvn java-fork-hook-spring-boot-starter -q -DskipTests package
-    rm -rf "${JAVA_LIBS_DIR}"
-    mkdir -p "${JAVA_LIBS_DIR}"
-    # The core library install already put its JAR in the local
-    # Maven repo; copy from the module's own target/ for a stable
-    # filename (the local repo name is version-dependent).
-    cp "${WORKSPACE_ROOT}/clients/java-fork-hook/target/"nanovm-fork-hook-*.jar \
-       "${JAVA_LIBS_DIR}/"
-    cp "${WORKSPACE_ROOT}/clients/java-fork-hook-spring-boot-starter/target/"nanovm-fork-hook-spring-boot-starter-*.jar \
-       "${JAVA_LIBS_DIR}/"
-    # Drop source/javadoc JARs — useful at build time, dead weight
-    # in the rootfs.
-    find "${JAVA_LIBS_DIR}" -name '*-sources.jar' -delete
-    find "${JAVA_LIBS_DIR}" -name '*-javadoc.jar' -delete
-    echo "✓ ${JAVA_LIBS_DIR}/ ($(ls "${JAVA_LIBS_DIR}" | wc -l) JARs)"
+    build_hook_jars "$WORKSPACE_ROOT" "$CACHE_DIR"
 fi
 
 # ---- 2. multi-stage build -------------------------------------------
