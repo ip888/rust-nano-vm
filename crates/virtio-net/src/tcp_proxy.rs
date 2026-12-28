@@ -67,7 +67,7 @@
 //! sibling [`crate::smoltcp_backend`]).
 
 use std::io::{self, ErrorKind, Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::{Shutdown, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread;
@@ -356,6 +356,7 @@ impl TcpProxy {
         let mut buf = [0u8; BRIDGE_BUFFER_BYTES];
         let mut pending_to_smoltcp: Vec<u8> = Vec::new();
         let mut external_eof = false;
+        let mut guest_eof = false;
 
         loop {
             if stop.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
@@ -420,10 +421,26 @@ impl TcpProxy {
             // Direction 2: smoltcp → external. `write_all_nonblocking`
             // retries internally on `WouldBlock`, so a slow external
             // reader doesn't tear the bridge down.
+            //
+            // The state is sampled before the read: once the guest's FIN
+            // has arrived nothing can follow it, so an empty read then
+            // means everything was delivered.
+            let guest_finished = self.backend.socket_state(handle) == tcp::State::CloseWait;
             let n = self.backend.socket_recv(handle, &mut buf)?;
             if n > 0 {
                 write_all_nonblocking(&mut stream, &buf[..n], stop)?;
                 did_work = true;
+            } else if guest_finished && !guest_eof {
+                // Pass the guest's FIN on. Without it a client that reads
+                // until end-of-stream (HTTP/1.0, `Connection: close`)
+                // waits forever for a server that has already hung up.
+                guest_eof = true;
+                match stream.shutdown(Shutdown::Write) {
+                    Err(e) if e.kind() != ErrorKind::NotConnected => {
+                        return Err(VirtioNetError::Io(e));
+                    }
+                    _ => {}
+                }
             }
 
             // Teardown condition: external already EOF'd, pending
@@ -651,6 +668,55 @@ mod tests {
 
         stop.store(true, Ordering::Relaxed);
         shuttle.join().expect("frame shuttle must not panic");
+    }
+
+    #[test]
+    fn guest_close_reaches_the_external_client() {
+        let host_backend = Arc::new(SmoltcpBackend::with_config(BackendConfig {
+            listen_port: 0,
+            ..BackendConfig::default()
+        }));
+        let guest_backend = Arc::new(SmoltcpBackend::with_config(BackendConfig {
+            host_ipv4: DEFAULT_GUEST_IPV4,
+            host_mac: [0x52, 0x54, 0x00, 0x12, 0x34, 0x56],
+            gateway_ipv4: DEFAULT_HOST_IPV4,
+            listen_port: DEFAULT_LISTEN_PORT,
+        }));
+        let stop = Arc::new(AtomicBool::new(false));
+        let shuttle =
+            spawn_frame_shuttle(host_backend.clone(), guest_backend.clone(), stop.clone());
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+        let address = listener.local_addr().expect("local_addr");
+        let [a, b, c, d] = DEFAULT_GUEST_IPV4;
+        let proxy = TcpProxy::new(
+            host_backend,
+            IpEndpoint::new(IpAddress::v4(a, b, c, d), DEFAULT_LISTEN_PORT),
+        );
+        let server = thread::spawn(move || {
+            let (accepted, _) = listener.accept().expect("accept external connection");
+            proxy.bridge_connection(accepted)
+        });
+
+        let mut client = TcpStream::connect(address).expect("connect");
+        client
+            .set_read_timeout(Some(StdDuration::from_secs(5)))
+            .expect("set read timeout");
+        client.write_all(b"response").expect("write");
+        let mut echoed = [0u8; 8];
+        client.read_exact(&mut echoed).expect("read echo");
+
+        // The client keeps its write side open and waits for the end.
+        guest_backend.close_echo_connection();
+        let mut rest = Vec::new();
+        client
+            .read_to_end(&mut rest)
+            .expect("the guest's close must end the client's stream");
+        assert!(rest.is_empty());
+
+        drop(client);
+        server.join().expect("server thread").expect("bridge");
+        stop.store(true, Ordering::Relaxed);
+        shuttle.join().expect("frame shuttle");
     }
 
     #[test]

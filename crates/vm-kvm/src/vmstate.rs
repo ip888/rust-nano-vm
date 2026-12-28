@@ -89,8 +89,13 @@ impl VcpuState {
     }
 
     /// Restore this state onto a freshly created `vcpu`. Ordering follows
-    /// common VMM practice: sregs before regs, MSRs before lapic, events
+    /// common VMM practice: sregs before regs, lapic before MSRs, events
     /// and mp_state last, so dependent state lands consistently.
+    ///
+    /// The lapic has to precede the MSRs: KVM silently ignores a write to
+    /// `IA32_TSC_DEADLINE` unless the local APIC timer is already in
+    /// TSC-deadline mode. With the order reversed the guest resumes with
+    /// no timer armed, and sleeping threads stay asleep.
     pub fn restore(&self, vcpu: &VcpuFd) -> VmResult<()> {
         vcpu.set_sregs(&pod_from_bytes::<kvm_sregs>(&self.sregs, "sregs")?)
             .map_err(kvm_err("set_sregs"))?;
@@ -105,10 +110,10 @@ impl VcpuState {
             "debug_regs",
         )?)
         .map_err(kvm_err("set_debug_regs"))?;
-        restore_msrs(vcpu, &self.msrs)?;
         restore_xsave(vcpu, &self.xsave)?;
         vcpu.set_lapic(&pod_from_bytes::<kvm_lapic_state>(&self.lapic, "lapic")?)
             .map_err(kvm_err("set_lapic"))?;
+        restore_msrs(vcpu, &msrs_in_restore_order(&self.msrs))?;
         vcpu.set_vcpu_events(&pod_from_bytes::<kvm_vcpu_events>(
             &self.vcpu_events,
             "vcpu_events",
@@ -234,6 +239,33 @@ fn capture_msrs(vcpu: &VcpuFd, indices: &[u32]) -> VmResult<Vec<MsrEntry>> {
             value: e.data,
         })
         .collect())
+}
+
+/// `IA32_TSC`: the guest's time-stamp counter.
+const MSR_IA32_TSC: u32 = 0x10;
+/// `IA32_TSC_DEADLINE`: the TSC value at which the local APIC timer fires.
+const MSR_IA32_TSC_DEADLINE: u32 = 0x6e0;
+
+/// Order captured MSRs for restore: `IA32_TSC_DEADLINE` last, because KVM
+/// converts it to a host timer relative to the TSC in force at that moment.
+///
+/// A captured deadline of 0 means the timer is disarmed, which is also what
+/// KVM reports when it expired just before the capture and its interrupt was
+/// not delivered yet. That interrupt would be lost, so re-arm the timer to
+/// fire immediately; a guest that was not waiting for it ignores the extra tick.
+fn msrs_in_restore_order(msrs: &[MsrEntry]) -> Vec<MsrEntry> {
+    let tsc = msrs.iter().find(|m| m.index == MSR_IA32_TSC);
+    let (deadline, mut ordered): (Vec<MsrEntry>, Vec<MsrEntry>) = msrs
+        .iter()
+        .copied()
+        .partition(|m| m.index == MSR_IA32_TSC_DEADLINE);
+    ordered.extend(deadline.into_iter().map(|mut m| {
+        if m.value == 0 {
+            m.value = tsc.map_or(0, |t| t.value);
+        }
+        m
+    }));
+    ordered
 }
 
 /// Write captured MSRs back to the vCPU.
@@ -362,5 +394,81 @@ mod tests {
     fn pod_from_bytes_rejects_wrong_length() {
         let err = pod_from_bytes::<Sample>(&[0u8; 4], "sample").unwrap_err();
         assert!(matches!(err, VmError::Backend(_)));
+    }
+
+    #[test]
+    fn tsc_deadline_is_restored_last_and_rearmed_when_expired() {
+        let entry = |index, value| MsrEntry { index, value };
+        let ordered = msrs_in_restore_order(&[
+            entry(MSR_IA32_TSC_DEADLINE, 0),
+            entry(MSR_IA32_TSC, 500),
+            entry(0xc000_0080, 7),
+        ]);
+        let pairs: Vec<_> = ordered.iter().map(|m| (m.index, m.value)).collect();
+        assert_eq!(
+            pairs,
+            [
+                (MSR_IA32_TSC, 500),
+                (0xc000_0080, 7),
+                (MSR_IA32_TSC_DEADLINE, 500)
+            ]
+        );
+    }
+
+    /// Without an armed deadline a restored guest never wakes its sleepers.
+    #[test]
+    fn restored_vcpu_keeps_its_armed_apic_timer() {
+        // LVT timer register, and the TSC-deadline mode with vector 0x20.
+        const APIC_LVTT: usize = 0x320;
+        const LVTT_TSC_DEADLINE: u32 = (0b10 << 17) | 0x20;
+        // Spurious-interrupt register: bit 8 software-enables the APIC.
+        const APIC_SPIV: usize = 0xf0;
+        const DEADLINE: u64 = u64::MAX / 4;
+
+        let Ok(kvm) = Kvm::new() else {
+            eprintln!("SKIP: /dev/kvm is not available");
+            return;
+        };
+        let new_vcpu = || {
+            let vm = kvm.create_vm().expect("create vm");
+            vm.create_irq_chip().expect("create irqchip");
+            let vcpu = vm.create_vcpu(0).expect("create vcpu");
+            let cpuid = kvm
+                .get_supported_cpuid(kvm_bindings::KVM_MAX_CPUID_ENTRIES)
+                .expect("supported cpuid");
+            vcpu.set_cpuid2(&cpuid).expect("set cpuid");
+            (vm, vcpu)
+        };
+        let deadline = |vcpu: &VcpuFd| {
+            capture_msrs(vcpu, &[MSR_IA32_TSC_DEADLINE])
+                .expect("read deadline")
+                .first()
+                .map(|m| m.value)
+        };
+
+        let (_golden_vm, golden) = new_vcpu();
+        let mut lapic = golden.get_lapic().expect("get lapic");
+        for (offset, value) in [(APIC_SPIV, 0x1ff_u32), (APIC_LVTT, LVTT_TSC_DEADLINE)] {
+            for (i, byte) in value.to_le_bytes().into_iter().enumerate() {
+                lapic.regs[offset + i] = byte as _;
+            }
+        }
+        golden.set_lapic(&lapic).expect("set lapic");
+        restore_msrs(
+            &golden,
+            &[MsrEntry {
+                index: MSR_IA32_TSC_DEADLINE,
+                value: DEADLINE,
+            }],
+        )
+        .expect("arm timer");
+        assert_eq!(deadline(&golden), Some(DEADLINE), "golden timer armed");
+
+        let indices = snapshotable_msr_indices(&kvm).expect("msr indices");
+        assert!(indices.contains(&MSR_IA32_TSC_DEADLINE));
+        let state = VcpuState::capture(&golden, &indices).expect("capture");
+        let (_fork_vm, fork) = new_vcpu();
+        state.restore(&fork).expect("restore");
+        assert_eq!(deadline(&fork), Some(DEADLINE), "fork timer armed");
     }
 }
