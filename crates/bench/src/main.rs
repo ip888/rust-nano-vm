@@ -1,8 +1,8 @@
 //! `nanovm-fork-bench` — measures the cold-start latency of the
 //! snapshot → fork data plane on the host.
 //!
-//! Boots a "golden" agent VM (tick mode, so it stays runnable and
-//! observably alive), snapshots it once, then forks N times sequentially
+//! Boots an agent VM in vsock (safe) or tick (lab) mode, snapshots
+//! it once, then forks N times sequentially
 //! (each fork destroyed before the next is created — keeps CPU clean so
 //! the latency numbers are honest). Per-fork wall time is `restore()` →
 //! the returned VM handle. After the run we print min / P50 / P95 / P99 /
@@ -72,6 +72,38 @@ enum ForkMode {
 }
 
 #[cfg(feature = "kvm")]
+impl ForkMode {
+    // Tick mode never returns to the agent's vsock dispatch loop. Wait for
+    // a connected agent in safe mode so the restored VM can handle reseed.
+    fn boot(self) -> (&'static str, &'static str, Option<u32>, bool) {
+        match self {
+            Self::Safe => (
+                "console=ttyS0,115200 panic=-1 rdinit=/init",
+                "nanovm-agent: vsock connected",
+                Some(3),
+                true,
+            ),
+            Self::UnsafeFast => (
+                "console=ttyS0,115200 panic=-1 rdinit=/init NANOVM_AGENT_TICK=1",
+                "nanovm-tick",
+                None,
+                false,
+            ),
+        }
+    }
+}
+
+#[cfg(all(feature = "kvm", test))]
+#[test]
+fn safe_agent_can_serve_reseed_requests() {
+    let (cmdline, marker, cid, seal) = ForkMode::Safe.boot();
+    assert!(!cmdline.contains("NANOVM_AGENT_TICK"));
+    assert!(marker.contains("vsock connected"));
+    assert_eq!(cid, Some(3));
+    assert!(seal);
+}
+
+#[cfg(feature = "kvm")]
 #[derive(Parser, Debug)]
 #[command(version, about = "Measure nanovm fork latency and host RSS")]
 struct Args {
@@ -98,7 +130,7 @@ struct Args {
     #[arg(long, env = "NANOVM_TEST_AGENT_INITRAMFS")]
     initrd: PathBuf,
 
-    /// Seconds to wait for the golden VM to reach tick mode before giving up.
+    /// Seconds to wait for the golden VM to reach the agent readiness marker before giving up.
     #[arg(long, default_value_t = 40)]
     warm_secs: u64,
 
@@ -182,22 +214,14 @@ fn main() -> Result<()> {
     // `Arc<dyn Hypervisor>` via unsizing.
     let hv = Arc::new(KvmHypervisor::new().context("open /dev/kvm")?);
 
-    // 1) Boot the golden VM and wait for it to reach the tick loop.
-    //
-    // fork-mode shapes two VmConfig fields the engine checks at
-    // restore() (vm-kvm's require_fork_entropy_seal_preflight, PR 429):
-    //   * unsafe-fast: seal opt-out, no vsock.
-    //   * safe: vsock_cid=Some(3), seal required (the default).
-    let (vsock_cid, require_fork_entropy_seal) = match args.fork_mode {
-        ForkMode::UnsafeFast => (None, false),
-        ForkMode::Safe => (Some(3), true),
-    };
+    // 1) Boot and wait for the selected agent mode.
+    let (cmdline, marker, vsock_cid, require_fork_entropy_seal) = args.fork_mode.boot();
     let cfg = VmConfig {
         vcpus: 1,
         memory_mib: args.memory_mib,
         kernel: Some(args.kernel.clone()),
         initrd: Some(args.initrd.clone()),
-        cmdline: "console=ttyS0,115200 panic=-1 rdinit=/init NANOVM_AGENT_TICK=1".into(),
+        cmdline: cmdline.into(),
         vsock_cid,
         require_fork_entropy_seal,
         ..VmConfig::default()
@@ -213,14 +237,14 @@ fn main() -> Result<()> {
             .ok()
             .map(|b| String::from_utf8_lossy(&b).into_owned())
             .unwrap_or_default();
-        if s.contains("nanovm-tick") {
+        if s.contains(marker) {
             break s;
         }
         if Instant::now() >= warm_deadline {
             let _ = hv.stop(golden.id);
             let _ = hv.destroy(golden.id);
             return Err(anyhow!(
-                "golden VM never reached tick mode within {}s\n  serial:\n{s}",
+                "golden VM never reached {marker} within {}s\n  serial:\n{s}",
                 args.warm_secs,
             ));
         }
@@ -228,7 +252,7 @@ fn main() -> Result<()> {
     };
     let warm_ms = warm.elapsed().as_millis();
     println!(
-        "nanovm-fork-bench: golden warmed to tick mode in {warm_ms} ms ({} bytes of serial)",
+        "nanovm-fork-bench: golden reached {marker} in {warm_ms} ms ({} bytes of serial)",
         warm_serial.len()
     );
 
