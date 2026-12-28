@@ -87,6 +87,13 @@ COPY --from=petclinic-builder   /petclinic.jar  /opt/petclinic.jar
 # reseed over virtio-vsock; without it the engine refuses the restore
 # (see docs/threat-model.md G4).
 COPY cache/nanovm-agent /sbin/nanovm-agent
+# nanovm-fork-hook library + its Spring Boot starter are loaded into
+# the Petclinic JVM at launch via Spring Boot's PropertiesLauncher
+# (`-Dloader.path=/opt/nanovm-libs/`, see init.sh). The library
+# writes `/run/nanovm/fork_hook_done` after SecureRandomReseeder.onFork
+# returns, which the host-side engine's `WaitForForkHookDone` gate
+# polls (see docs/fork-entropy-design.md §7).
+COPY cache/nanovm-libs /opt/nanovm-libs
 COPY init.sh    /sbin/init
 COPY warmup.sh  /warmup.sh
 # `/sbin/init` is what Linux expects to exec when the kernel command
