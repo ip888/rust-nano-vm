@@ -44,7 +44,9 @@ The following numbers are synthetic and only demonstrate the format.
 
 Set `verified` only if both batches passed equivalent application,
 isolation and cleanup checks. The CLI relies on the supplied assertion.
-Keep failed attempts in the evidence. Supply one pair per tested count,
+Keep failed attempts in the raw logs. The input JSON accepts only verified
+pairs and rejects the entire file if any pair failed verification.
+Supply one pair per tested count,
 strictly increasing, and run the tool separately for repeated series.
 
 In this example the snapshot path costs 65 extra microseconds for one case

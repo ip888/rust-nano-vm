@@ -211,7 +211,7 @@ fn main() -> ExitCode {
         )
         .try_init();
 
-    let client = Client::new(cli.server.clone(), cli.token.clone());
+    let client = std::cell::LazyCell::new(|| Client::new(cli.server, cli.token));
     match cli.command {
         Command::Run {
             image,

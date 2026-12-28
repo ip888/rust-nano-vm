@@ -110,7 +110,15 @@ fn compare(evidence: Evidence) -> Result<Report, String> {
 
 fn analyze(path: &Path) -> Result<String, String> {
     const LIMIT: u64 = 4 * 1024 * 1024;
-    let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // Opening a FIFO can hang before we can inspect the opened descriptor.
+        options.custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY);
+    }
+    let file = options.open(path).map_err(|e| e.to_string())?;
     if !file.metadata().map_err(|e| e.to_string())?.is_file() {
         return Err("expected a regular JSON evidence file".into());
     }
@@ -141,6 +149,24 @@ pub(super) fn run(path: &Path) -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn rejects_a_pipe_without_waiting_for_a_writer() {
+        use std::os::fd::AsRawFd;
+        use std::sync::mpsc;
+        use std::time::Duration;
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(writer);
+        let (tx, rx) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let path = format!("/proc/self/fd/{}", reader.as_raw_fd());
+            tx.send(analyze(Path::new(&path))).unwrap();
+        });
+        let result = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        worker.join().unwrap();
+        assert_eq!(result.unwrap_err(), "expected a regular JSON evidence file");
+    }
+
     fn trial(n: usize, setup: u64) -> Pair {
         Pair {
             verified: true,
