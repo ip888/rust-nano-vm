@@ -45,12 +45,13 @@ class TrialTests(unittest.TestCase):
         self.assertNotEqual(result["exit"], 0)
 
     def test_failed_demo_is_preserved_with_separate_streams(self):
-        script = "import sys; print('ready'); print('failure', file=sys.stderr); sys.exit(7)"
+        script = ("import sys; sys.stdout.buffer.write(b'ready\\xff\\n'); "
+                  "print('failure', file=sys.stderr); sys.exit(7)")
         with patch("measure.sample", side_effect=lambda _: HEALTHY.copy()):
             result = measure.run(self.root, self.root, [sys.executable, "-c", script])
         self.assertEqual(result["exit"], 7)
         self.assertIsNone(result["abort"])
-        self.assertRegex((self.root / "demo.log").read_text(), r"^\d+\.\d+ ready\n$")
+        self.assertRegex((self.root / "demo.log").read_text(), r"^\d+\.\d+ ready\ufffd\n$")
         self.assertEqual((self.root / "worker.log").read_text(), "failure\n")
         rows = (self.root / "host.jsonl").read_text().splitlines()
         self.assertGreaterEqual(json.loads(rows[-1])["elapsed"], result["elapsed"])

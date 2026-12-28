@@ -75,15 +75,15 @@ def run(out, root, argv, stop=None):
             return {"refused": "cancelled"}
         start = time.monotonic()
         env = dict(os.environ, NANOVM_TIMING="1", NANOVM_SERIAL_STDERR="1")
-        with subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=err, env=env,
-                              text=True, errors="replace") as proc:
+        with subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=err, env=env) as proc:
             # Keep guest serial messages out of the demo's result lines.
             errors = []
 
             def capture():
                 try:
-                    for line in proc.stdout:
-                        print(f"{time.monotonic() - start:.6f} {line.rstrip()}",
+                    for raw in proc.stdout:
+                        line = raw.decode("utf-8", "replace").rstrip()
+                        print(f"{time.monotonic() - start:.6f} {line}",
                               file=log, flush=True)
                 except OSError as error:
                     errors.append(error)
