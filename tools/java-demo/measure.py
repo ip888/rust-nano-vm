@@ -8,6 +8,7 @@ from pathlib import Path
 import shutil
 import signal
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -136,6 +137,7 @@ def main():
     parser.add_argument("output", type=Path)
     parser.add_argument("--snapshot-parent", type=Path, default=Path("/var/tmp"))
     parser.add_argument("--worker", default="target/release/nanovm-vmm-child")
+    parser.add_argument("--api-server", help="exercise this control plane instead of the direct demo")
     parser.add_argument("--demo", default="target/release/nanovm-java-demo")
     parser.add_argument("--jailer", default="target/release/nanovm-jailer")
     parser.add_argument("--kernel", default="tools/kernel/cache/bzImage-jvm")
@@ -144,7 +146,7 @@ def main():
     out = args.output
     out.mkdir(mode=0o700)
     files = [str(Path(p).resolve(strict=True)) for p in
-             (args.demo, args.jailer, args.worker, args.kernel, args.initramfs)]
+             (args.api_server or args.demo, args.jailer, args.worker, args.kernel, args.initramfs)]
     hashes = {}
     for path in files:
         with open(path, "rb") as stream:
@@ -157,6 +159,11 @@ def main():
     cmd = [demo, "--kernel", kernel, "--initramfs", initramfs, "--jailer", jailer,
            "--vmm-child", worker, "--socket-dir", str(root / "sockets"),
            "--snapshot-root", str(root / "snapshots"), "--verify-state", "--forks", "3"]
+    if args.api_server:
+        client = Path(__file__).resolve().parents[1] / "demo" / "petclinic.py"
+        cmd = [sys.executable, "-B", "-u", str(client), str(root / "api"),
+               "--server", demo, "--kernel", kernel, "--archive", initramfs,
+               "--jailer", jailer, "--worker", worker]
     info = {"argv": cmd, "sha256": hashes, "start_unix": time.time(),
             "page_bytes": os.sysconf("SC_PAGE_SIZE")}
     path = out / "trial.json"
@@ -165,7 +172,13 @@ def main():
         info.update(run(out, root, cmd, stop))
     finally:
         # Never remove leftover snapshots or hide a teardown failure.
-        for directory in (root / "sockets", root / "snapshots", root):
+        if args.api_server and (root / "api").is_dir():
+            for name in ("server.log", "templates.json"):
+                artifact = root / "api" / name
+                if artifact.is_file():
+                    shutil.move(artifact, out / name)
+        for directory in (root / "sockets", root / "snapshots", root / "api" / "ipc",
+                          root / "api" / "snapshots", root / "api", root):
             if directory.exists() and not any(directory.iterdir()):
                 directory.rmdir()
         info["clean"] = not root.exists()

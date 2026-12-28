@@ -162,14 +162,18 @@ def main():
     for name, default in (("server", "control-plane"), ("jailer", "jailer"), ("worker", "vmm-child")):
         parser.add_argument("--" + name, type=Path, default=Path("target/release/nanovm-" + default))
     args = parser.parse_args()
+    memory = 384
+    headroom(args.output.absolute().parent, memory)
+    run_private(args, memory, "initramfs", exercise)
+
+
+def run_private(args, memory, kind, exercise):
     root = args.output.absolute()
     root.mkdir(mode=0o700)
-    memory = 384
     initial_oom = oom_count()
-    headroom(root, memory)
     registry = root / "templates.json"
     registry.write_text(json.dumps({"version": 2, "templates": [{
-        "name": args.app, "visibility": "public", "rootfs_kind": "initramfs",
+        "name": args.app, "visibility": "public", "rootfs_kind": kind,
         "kernel": str(args.kernel.resolve()), "kernel_sha256": digest(args.kernel),
         "rootfs": str(args.archive.resolve()), "rootfs_sha256": digest(args.archive),
         "cmdline": "console=ttyS0,115200 panic=1 rdinit=/init"
@@ -190,15 +194,20 @@ def main():
     start = time.monotonic()
     log = root / "server.log"
 
-    def api(path, method="GET", body=None):
+    def api(path, method="GET", body=None, *, raw_http=False, timeout=25):
         headers = {"Authorization": "Bearer " + token, "Content-Type": "application/json"}
-        data = json.dumps(body).encode() if body is not None else None
+        data = json.dumps(body).encode() if body is not None and not isinstance(body, bytes) else None
+        if isinstance(body, bytes):
+            headers["Content-Type"] = "application/x-www-form-urlencoded"
+            data = body
         request = Request("http://" + addr + "/v1" + path, data, headers, method=method)
-        with opener.open(request, timeout=25) as response:
+        with opener.open(request, timeout=timeout) as response:
             print(f"{time.monotonic()-start:.3f}s {method} {path} {response.status}", flush=True)
             if "/ports/" in path:
                 require(response.status == 200, "expected HTTP 200")
             raw = response.read()
+            if raw_http:
+                return raw
             return json.loads(raw) if raw else None
 
     with log.open("xb") as output:
