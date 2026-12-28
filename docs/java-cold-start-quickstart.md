@@ -1,10 +1,12 @@
 # Java cold-start quickstart
 
-Developer-preview reference flow: boot and warm Spring Petclinic in a Linux/KVM microVM, take a snapshot, fork it and probe HTTP. The public main reviewed on 2026-12-28 (`1523261`) passed portable CI, but a clean-clone hardware-backed run is pending. Known open fixes: [#461](https://github.com/ip888/rust-nano-vm/pull/461) and [#451](https://github.com/ip888/rust-nano-vm/pull/451). This is not a production deployment guide.
+This developer preview warms a pinned Spring Petclinic application in a Linux/KVM microVM, captures the running guest and checks three independent copies. Use a disposable test environment. The script **edits owner 1 in the sample H2 database**. It also builds a local Docker image tagged `nanovm-java-rootfs:local`.
+
+See the [Intel acceptance record](intel-kvm-acceptance.md) to reproduce the tested revision. The demo exercises ProcessFleet directly. The REST API, Testcontainers on KVM, external databases and production workloads need separate validation.
 
 ## Obtain and identify the source
 
-Install Git, Rustup, the repository-pinned Rust toolchain, JDK 17+ and Maven first.
+Install Git, Rustup, the repository-pinned Rust toolchain, JDK 17+ and Maven first. Start with a fresh checkout to avoid stale hook JARs in module target directories. Confirm that `mvn --version` reports Java 17 or newer.
 
 ```sh
 git clone https://github.com/ip888/rust-nano-vm.git
@@ -16,14 +18,14 @@ cargo test --workspace
 (cd clients/java-testcontainers && mvn -B verify)
 ```
 
-For the review baseline use commit `1523261d151ed146a77720784a3dd351ff0349c6`. The portable tests require Rust, JDK 17+ and Maven; they do not boot real guests.
+The portable commands exercise the default Rust workspace and Java clients. A successful mock run cannot establish hardware acceptance.
 
 ## Prerequisites and preflight
 
 - Linux x86_64 with accessible /dev/kvm.
 - Rustup, the pinned toolchain in rust-toolchain.toml (1.100.1 at the reviewed commit) and x86_64-unknown-linux-musl target.
 - Docker with Buildx; network access for the pinned kernel, images, JDK and Petclinic source.
-- Bash, git, make, gcc, ld, bc, bison, flex, perl, cpio, gzip, find, curl or wget. See [KVM host setup](kvm-host.md).
+- Bash, git, make, gcc, ld, bc, bison, flex, perl, cpio, gzip, find, tar, xz, sha256sum and curl. The JDK fetch requires curl even when the kernel download uses wget. See [KVM host setup](kvm-host.md).
 - Sufficient RAM and disk space for the kernel build, Docker layers and multiple 2 GiB guest snapshots. First builds may take substantially longer than cache-warm runs.
 
 ```sh
@@ -55,8 +57,11 @@ initramfs, `nanovm-jailer`, the KVM/smoltcp VMM, and the demo binary. It then
 boots a VM, warms it, snapshots it, forks three isolated workers from the
 snapshot, and prints restore, time-to-ready, and first-byte latency for each.
 
-Successful first run requires exit code 0 and HTTP 200 for each requested fork. Record the commit, host, restore time, readiness and HTTP response separately. The reviewed demo does not yet enforce the full Java-side fork-hook acknowledgment. If that fails, read
-[`docs/kvm-host.md`](kvm-host.md) and fix the host before continuing.
+Require exit 0, three distinct matching hook acknowledgments, HTTP 200 from both endpoints on every fork, isolated H2 updates and successful cleanup. The script changes the city from Madison to NanoSeed before capture. Each copy must inherit NanoSeed and retain its own subsequent edit. The original must still show NanoSeed after all edits.
+
+The fork timers all start before the restore call. Restore includes the worker launch, kernel reseed and Java hook gate. Readiness ends at the first byte of an HTTP 200 from `/nanovm-ready` on port 8081, a file created during warmup. The application timer ends at the first byte of a successful `/vets.html` response on port 8080. These durations overlap. The H2 checks run separately.
+
+For failures, see [KVM host setup](kvm-host.md). Keep both the kernel and Java checks enabled.
 
 ## 2. Bring your own Spring Boot application (development work)
 
@@ -68,8 +73,7 @@ The reference rootfs under `tools/java-rootfs/` is the integration point:
    hit `/actuator/health`, exercise the request handlers you care about, and
    wait until p99 latency stabilises. JIT state is captured by the snapshot;
    anything you do not exercise before the snapshot stays cold.
-4. Edit `init.sh` so the guest signals ready on `NANOVM_READY_PORT` once
-   your warmup is complete.
+4. Adapt `warmup.sh` to publish the readiness file on completion. The reference `init.sh` serves it on port 8081.
 5. Rebuild using the adapted directory's build script. Verify it emits the initramfs and test the custom launch and warmup paths. The unmodified Petclinic builder does not package an arbitrary application.
 
 For a stateful application (JDBC, Kafka, gRPC clients), see
@@ -80,7 +84,7 @@ are useless after a fork.
 
 A fork of a snapshotted JVM can inherit byte-identical
 `SecureRandom`/`DRBG`/`SHA1PRNG` state. Fresh kernel entropy alone is not
-enough; the JVM caches its seed. The Spring Boot starter exists as a library, but guest rootfs integration and enforcement of its acknowledgment are pending. Build the libraries locally first (publication of Maven artifacts is not established):
+enough; the JVM caches its seed. The reference rootfs bundles the Spring Boot starter and both Java harnesses require an acknowledgment. It confirms receipt of the fork event. Verify application-specific listener behavior separately. Build the libraries locally first (publication of Maven artifacts is not established):
 
 ```sh
 (cd clients/java-fork-hook && mvn -B -DskipITs install)
@@ -124,32 +128,23 @@ cargo run --locked --release --features kvm -p bench --bin nanovm-jvm-bench -- \
   --kernel tools/kernel/cache/bzImage-jvm \
   --initramfs tools/java-rootfs/cache/initramfs.cpio.gz \
   --snapshot-at warm \
-  --forks 20 --warmup 3
+  --forks 20 --warmup 3 --progress-every 1
 ```
 
-`--snapshot-at warm` tells the harness to drive the in-guest warmup to
-completion before taking the snapshot. Use `--snapshot-at both` to also
-capture a cold snapshot in the same run. The harness prints two tables per
-BENCHMARKS.md §4:
+The JVM benchmark waits for the original guest to reach `NANOVM_PETCLINIC_READY` before capture. It measures 20 restores after three discarded warmups. Each warm sample times `hv.restore()`, including kernel reseeding and the Java acknowledgment. Warm forks do not wait for a new READY marker or probe HTTP. Use step 1 for those HTTP measurements.
 
-- **Honest fork cost (restore only).** The raw `hv.restore()` wall-clock,
-  historically measured; it is not application latency.
-- **Time-to-ready.** `restore()` + wait for the guest's `READY` signal. This is a guest-side readiness measurement, not external HTTP readiness.
-
-The current JVM benchmark does not accept --fork-mode. It configures a vsock guest and the default engine entropy seal but does not enforce the Java fork-hook acknowledgment. The --forks count excludes additional --warmup iterations. Full application readiness includes state refresh, networking and a successful application probe. The JVM benchmark has no wired host HTTP endpoint by default; use the reference demo for its HTTP probe.
+Only cold snapshots wait for a fresh READY marker in the restored guest. Cold capture can race watcher startup and is outside this warm acceptance run. The JVM benchmark does not accept `--fork-mode`.
 
 ## 5. Fork on demand
 
 The `nanovm-jvm-bench` run from step 4 already forks `--forks` times off
-the warm snapshot it captured. For a pure fork-throughput measurement (no
-JVM workload required — small agent initramfs is enough), use
-`nanovm-fork-bench`:
+the warm snapshot it captured. For a separate agent-only test, reuse the JVM-capable kernel with a small agent initramfs. This exercises the vsock entropy seal without running Java.
 
 ```sh
-KERNEL_PROFILE=tiny tools/kernel/build-tiny-kernel.sh
+KERNEL_PROFILE=jvm tools/kernel/build-tiny-kernel.sh
 NANOVM_INIT=agent tools/initramfs/build-initramfs.sh
 cargo run --release --features kvm -p bench --bin nanovm-fork-bench -- \
-  --kernel tools/kernel/cache/bzImage \
+  --kernel tools/kernel/cache/bzImage-jvm \
   --initrd tools/initramfs/cache/initramfs-agent.cpio \
   --fork-mode safe \
   --forks 100 \
@@ -190,7 +185,7 @@ pressure. The harness prints enough detail to cite honestly.
   general consumption yet.
 - **Starters:** Spring Boot only. Micronaut and Quarkus users wire the core
   library by hand.
-- **No SLA.** Developer preview only. Full Java lifecycle gate, generic image flow, external dependencies, storage, networking and production readiness remain to be validated.
+- **No SLA.** Developer preview only. Application-specific state refresh, generic images, external dependencies, storage, networking and production readiness need separate validation.
 
 ## When *not* to use this
 
