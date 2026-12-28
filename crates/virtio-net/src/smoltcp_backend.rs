@@ -838,6 +838,18 @@ impl SmoltcpBackend {
         (s.device.guest_to_stack.len(), s.device.stack_to_guest.len())
     }
 
+    /// Close the echo listener's current connection from this side.
+    #[cfg(test)]
+    pub(crate) fn close_echo_connection(&self) {
+        let handle = self
+            .inner
+            .lock()
+            .expect("smoltcp backend state mutex poisoned")
+            .echo_handle
+            .expect("backend has an echo listener");
+        self.close_socket(handle);
+    }
+
     /// `true` if the backend has an echo listener and it's in
     /// `Listen` state. Test helper for asserting listener
     /// readiness after construction and after a connection fully
