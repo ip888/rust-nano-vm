@@ -26,6 +26,18 @@ class ImageAliases(unittest.TestCase):
         self.assertEqual(aliases("refs/tags/v1.10.0", "current", refs), ["1.10", "latest"])
         self.assertEqual(aliases("refs/tags/v2.0.0-rc1", "candidate", refs), [])
 
+    def test_stable_build_metadata_counts_for_both_aliases(self):
+        refs = {
+            "refs/tags/v1.2.3": "previous",
+            "refs/tags/v1.2.4+build.7-ci": "new",
+            "refs/tags/v1.2.5-rc.1+build.8": "pre",
+            "refs/tags/v1.2.6+bad..metadata": "invalid",
+        }
+        self.assertEqual(aliases("refs/tags/v1.2.3", "previous", refs), [])
+        self.assertEqual(aliases("refs/tags/v1.2.4+build.7-ci", "new", refs), ["1.2", "latest"])
+        self.assertEqual(aliases("refs/tags/v1.2.5-rc.1+build.8", "pre", refs), [])
+        self.assertEqual(aliases("refs/tags/v1.2.6+bad..metadata", "invalid", refs), [])
+
     def test_annotated_or_moved_tag(self):
         ref = "refs/tags/v0.0.3"
         refs = {ref: "object", ref + "^{}": "commit"}

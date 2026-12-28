@@ -5,7 +5,11 @@ import re
 import subprocess
 
 MAIN = "refs/heads/main"
-STABLE = re.compile(r"refs/tags/v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)")
+# Build metadata is valid on stable releases and does not affect precedence.
+STABLE = re.compile(
+    r"refs/tags/v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)"
+    r"(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?"
+)
 
 
 def aliases(ref, sha, refs):
