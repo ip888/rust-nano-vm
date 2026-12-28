@@ -57,6 +57,8 @@ def main():
     parser.add_argument("output", type=Path)
     for name in ("kernel", "archive", "server", "worker", "jailer"):
         parser.add_argument("--" + name, type=Path, required=True)
+    parser.add_argument("--snapshot-first", action="store_true",
+                        help="reverse the starting order at every tested batch size")
     args = parser.parse_args()
     args.app = "python"
     memory = 384
@@ -71,7 +73,8 @@ def main():
         for index, count in enumerate((1, 2, 4)):
             pair = {}
             # Keep the execution order in the log. Never skip a failed run.
-            for warm in ((False, True) if index % 2 == 0 else (True, False)):
+            first = args.snapshot_first if index % 2 == 0 else not args.snapshot_first
+            for warm in (first, not first):
                 headroom(root, memory)
                 require(oom_count() == initial, "host OOM event")
                 pair["snapshot" if warm else "baseline"] = batch(api, app, memory, count, warm)
