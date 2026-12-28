@@ -62,6 +62,8 @@ final class NanoVmContainerTest {
             assertEquals(
                     controlPlane.uri().resolve("/v1/vms/41/ports/8080/health?full=true"),
                     endpoint.proxyUri("/health?full=true"));
+            assertEquals(
+                    controlPlane.uri().resolve("/v1/vms/41/ports/8080"), endpoint.proxyUri("/"));
             assertEquals(URI.create("http://127.0.0.1:31041/health"), endpoint.hostUri("/health"));
             assertEquals(200, endpoint.request("GET", "/ready", null, null).statusCode());
             assertEquals("hostname-41", container.execInContainer("/bin/hostname").stdout());
@@ -94,6 +96,7 @@ final class NanoVmContainerTest {
                             .requestTimeout(Duration.ofSeconds(2))
                             .coldStartRequest(
                                     CreateVmRequest.builder()
+                                            .template("catalogue")
                                             .portForwards(
                                                     List.of(
                                                             new PortForward(
@@ -108,6 +111,7 @@ final class NanoVmContainerTest {
 
             container.start();
 
+            assertTrue(controlPlane.lastCreateBody().contains("\"template\":\"catalogue\""));
             assertEquals(8, container.getSnapshotId());
             assertEquals(77, container.getVmId());
             assertEquals(1, controlPlane.requests("POST /v1/vms"));

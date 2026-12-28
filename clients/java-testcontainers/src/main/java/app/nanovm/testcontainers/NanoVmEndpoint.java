@@ -15,8 +15,7 @@ public record NanoVmEndpoint(
         URI controlPlaneUri,
         NanoVmClient.Endpoint clientEndpoint) {
     public URI proxyUri(String pathAndQuery) {
-        String suffix = pathAndQuery.startsWith("/") ? pathAndQuery : "/" + pathAndQuery;
-        return controlPlaneUri.resolve("/v1/vms/" + vmId + "/ports/" + guestPort + suffix);
+        return clientEndpoint.proxyUri(pathAndQuery);
     }
 
     public URI hostUri(String pathAndQuery) {
