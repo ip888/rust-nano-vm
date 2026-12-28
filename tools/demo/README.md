@@ -40,6 +40,8 @@ requires Alpine's nobody account. Only the guest bootstrap and agent
 run as root. Volumes and alternate users are rejected. Do not put
 credentials in the image. The resulting archive includes its environment.
 
+For the Java client workflow, see [JUnit 5 on a private KVM fleet](junit.md).
+
 ## What the check proves
 
 The generated version 2 registry pins both boot artifacts by SHA-256.
