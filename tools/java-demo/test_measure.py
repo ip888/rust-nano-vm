@@ -44,6 +44,27 @@ class TrialTests(unittest.TestCase):
         self.assertEqual(result["abort"], "host OOM event")
         self.assertNotEqual(result["exit"], 0)
 
+    def test_demo_has_its_own_terminal_session(self):
+        script = "import os, sys; sys.exit(os.getsid(0) != os.getpid())"
+        with patch("measure.sample", side_effect=lambda _: HEALTHY.copy()):
+            result = measure.run(self.root, self.root, [sys.executable, "-c", script])
+        self.assertEqual(result["exit"], 0)
+        self.assertIsNone(result["abort"])
+
+    def test_final_oom_invalidates_a_zero_exit(self):
+        with patch("measure.sample", side_effect=[HEALTHY.copy(),
+                   HEALTHY | dict(oom_kill=2)]):
+            result = measure.run(self.root, self.root, [sys.executable, "-c", "pass"])
+        self.assertEqual(result["exit"], 0)
+        self.assertEqual(result["abort"], "host OOM event")
+
+    def test_final_sample_keeps_the_original_stop_reason(self):
+        with patch("measure.sample", side_effect=[HEALTHY.copy(),
+                   HEALTHY | dict(disk_mib=200), HEALTHY | dict(oom_kill=2)]):
+            result = measure.run(self.root, self.root,
+                                 [sys.executable, "-c", "import time; time.sleep(10)"])
+        self.assertEqual(result["abort"], "host under pressure")
+
     def test_failed_demo_is_preserved_with_separate_streams(self):
         script = ("import sys; sys.stdout.buffer.write(b'ready\\xff\\n'); "
                   "print('failure', file=sys.stderr); sys.exit(7)")

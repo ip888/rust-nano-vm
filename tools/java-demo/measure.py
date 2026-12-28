@@ -75,7 +75,20 @@ def run(out, root, argv, stop=None):
             return {"refused": "cancelled"}
         start = time.monotonic()
         env = dict(os.environ, NANOVM_TIMING="1", NANOVM_SERIAL_STDERR="1")
-        with subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=err, env=env) as proc:
+
+        def stop_reason(row):
+            if row.get("oom_kill", 0) > first.get("oom_kill", 0):
+                return "host OOM event"
+            if row["elapsed"] > 600:
+                return "trial budget exhausted"
+            if stop and stop.is_set():
+                return "cancelled"
+            return guard(row, False)
+
+        # Terminal Ctrl+C must reach only the recorder. The demo coordinates
+        # worker shutdown after the recorder requests cancellation via SIGTERM.
+        with subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=err, env=env,
+                              start_new_session=True) as proc:
             # Keep guest serial messages out of the demo's result lines.
             errors = []
 
@@ -100,12 +113,7 @@ def run(out, root, argv, stop=None):
                     try:
                         proc.wait(timeout=1)
                     except subprocess.TimeoutExpired:
-                        row = record()
-                        abort = guard(row, False)
-                        if row.get("oom_kill", 0) > first.get("oom_kill", 0):
-                            abort = "host OOM event"
-                        if row["elapsed"] > 600:
-                            abort = "trial budget exhausted"
+                        abort = stop_reason(record())
                         if abort:
                             break
             finally:
@@ -117,7 +125,9 @@ def run(out, root, argv, stop=None):
                 reader.join()
             if errors:
                 raise errors[0]
-            record()
+            # Include events between the last poll and exit, even for exit 0.
+            final = record()
+            abort = abort or stop_reason(final)
     return {"exit": rc, "elapsed": elapsed, "abort": abort}
 
 
