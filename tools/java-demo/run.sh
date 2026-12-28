@@ -87,4 +87,5 @@ run_child target/release/nanovm-java-demo \
     --jailer "$ROOT/target/release/nanovm-jailer" \
     --vmm-child "$ROOT/target/release/nanovm-vmm-child" \
     --socket-dir "$SOCKET_DIR" \
+    --verify-state \
     "$@"

@@ -5,17 +5,16 @@
 //! as an initramfs guest, waits for the in-guest warmup driver to
 //! emit `NANOVM_PETCLINIC_READY` on the serial console, snapshots
 //! the guest, then forks the snapshot N times and measures the
-//! per-fork "time to a ready guest" latency.
+//! per-fork restore latency, including the Java acknowledgment.
 //!
 //! ## Cold vs warm snapshot
 //!
 //! The bench supports three modes via `--snapshot-at`:
 //!
 //! - **`warm`** (default) — snapshot AFTER the ready marker. Each
-//!   restored fork is instantly serving; the reported latency is just
-//!   the `restore()` cost. This is the marketing number.
+//!   sample measures `restore()`. No new readiness marker is awaited.
 //!
-//! - **`cold`** — snapshot as soon as the guest kernel finishes boot
+//! - **`cold`** — snapshot when the JVM first accepts TCP
 //!   (before the ready marker). Each forked child still has to
 //!   complete Spring context init + warmup after the restore, so the
 //!   reported latency is `restore()` + wait-for-marker in the child.
@@ -416,9 +415,7 @@ mod inner {
     /// still has to redo its warmup after the restore, so the
     /// delta is the guest-side JIT warmup time.
     ///
-    /// Returns a [`PhasePair`] carrying both PhaseStats so the
-    /// final cross-phase summary can present the honest restore-
-    /// cost comparison alongside the time-to-ready comparison.
+    /// Compare only restore times across modes. Only cold forks wait for a new marker.
     #[allow(clippy::too_many_arguments)]
     fn bench_snapshot(
         hv: &KvmHypervisor,
@@ -433,7 +430,7 @@ mod inner {
         hold_fork_secs: u64,
         wait_http: Option<&str>,
         pre_fork_delay_ms: u64,
-    ) -> Result<PhasePair> {
+    ) -> Result<PhaseStats> {
         println!("\n=== {label} phase: {forks} measured forks (+{warmup} warmup) ===",);
 
         let total_iters = forks + warmup;
@@ -464,7 +461,9 @@ mod inner {
 
             if i >= warmup {
                 restore_samples.push(restore_lat);
-                total_samples.push(total_lat);
+                if wait_ready_in_fork {
+                    total_samples.push(total_lat);
+                }
             }
             if let Some(url) = wait_http {
                 match probe_http_until_200(url, Duration::from_secs(30)) {
@@ -494,45 +493,36 @@ mod inner {
             }
             finalize(hv, fork.id);
 
-            if progress_every > 0 && (i + 1) % progress_every == 0 {
+            if progress_every > 0 && (i == 0 || (i + 1) % progress_every == 0) {
                 eprintln!(
-                    "  {label} {}/{}: restore={:?} total={:?}",
+                    "  {label} {}/{}: restore={:?} total={:?} ({})",
                     i + 1,
                     total_iters,
                     restore_lat,
                     total_lat,
+                    if i < warmup { "discarded" } else { "measured" },
                 );
             }
         }
 
         let total = phase_start.elapsed();
         let restore_stats = PhaseStats::from_samples(
-            format!("{label} (restore only — honest fork cost)"),
+            format!("{label} (restore including Java acknowledgment)"),
             restore_samples,
             total,
         );
-        let total_stats = PhaseStats::from_samples(
-            format!("{label} (restore + wait-for-ready)"),
-            total_samples,
-            total,
-        );
         restore_stats.print_report();
-        total_stats.print_report();
-        Ok(PhasePair {
-            restore: restore_stats,
-            total: total_stats,
-        })
-    }
-
-    /// Pair of per-phase statistics: the raw `restore()` cost and
-    /// the time to a ready guest. `warm`-mode phases have the two
-    /// identical by construction (the guest is already ready at
-    /// snapshot time, so `wait_for_marker` returns immediately);
-    /// `cold`-mode phases have `total` > `restore` by the guest's
-    /// JIT warmup time.
-    pub(crate) struct PhasePair {
-        restore: PhaseStats,
-        total: PhaseStats,
+        if wait_ready_in_fork {
+            PhaseStats::from_samples(
+                format!("{label} (restore + wait for guest READY)"),
+                total_samples,
+                total,
+            )
+            .print_report();
+        } else {
+            println!("Warm restore does not poll a fresh guest READY marker.");
+        }
+        Ok(restore_stats)
     }
 
     /// Write the current serial transcript of `vm` to
@@ -663,7 +653,7 @@ mod inner {
         fn print_report(&self) {
             println!("--- {} results ---", self.label);
             println!("  n:      {}", self.n);
-            println!("  total:  {:?}", self.total);
+            println!("  phase wall time including warmups: {:?}", self.total);
             println!("  p50:    {:?}", self.p50);
             println!("  p95:    {:?}", self.p95);
             println!("  p99:    {:?}", self.p99);
@@ -681,62 +671,19 @@ mod inner {
         sorted[idx.min(sorted.len() - 1)]
     }
 
-    fn print_comparison(cold: &PhasePair, warm: &PhasePair) {
-        // Section 1: honest fork cost. This is the apples-to-apples
-        // restore()-only comparison — warm and cold measure the same
-        // thing, so a near-1.0× speedup here is CORRECT and important.
-        // It proves the MAP_PRIVATE fork mechanism costs the same
-        // regardless of guest-side state at snapshot time.
-        println!("\n=== cold vs warm — honest fork cost (restore only) ===");
-        println!("| metric | cold | warm | speedup |");
-        println!("|--------|------|------|---------|");
-        let row = |name: &str, c: Duration, w: Duration| {
-            let speedup = if w.as_nanos() > 0 {
-                c.as_secs_f64() / w.as_secs_f64()
-            } else {
-                0.0
-            };
-            println!("| {name:<6} | {c:?} | {w:?} | {speedup:.2}x |");
-        };
-        row("p50", cold.restore.p50, warm.restore.p50);
-        row("p95", cold.restore.p95, warm.restore.p95);
-        row("p99", cold.restore.p99, warm.restore.p99);
-        row("mean", cold.restore.mean, warm.restore.mean);
-        println!(
-            "\nnote: both columns measure `hv.restore()` wall-clock only. \
-             This is the honest fork-mechanism cost; expect ~1x speedup \
-             because the fork itself is the same MAP_PRIVATE operation \
-             regardless of snapshot age."
-        );
-
-        // Section 2: time-to-ready (what a product user actually sees).
-        // Here the speedup IS large because the warm snapshot captures
-        // a JIT-warmed JVM — the forked child is immediately serving.
-        // The cold snapshot captures the JVM just after it bound :8080,
-        // so each forked child redoes 30 s of JIT warmup before READY.
-        println!("\n=== cold vs warm — time-to-ready (product metric) ===");
-        println!("| metric | cold | warm | speedup |");
-        println!("|--------|------|------|---------|");
-        let row2 = |name: &str, c: Duration, w: Duration| {
-            let speedup = if w.as_nanos() > 0 {
-                c.as_secs_f64() / w.as_secs_f64()
-            } else {
-                0.0
-            };
-            println!("| {name:<6} | {c:?} | {w:?} | {speedup:.1}x |");
-        };
-        row2("p50", cold.total.p50, warm.total.p50);
-        row2("p95", cold.total.p95, warm.total.p95);
-        row2("p99", cold.total.p99, warm.total.p99);
-        row2("mean", cold.total.mean, warm.total.mean);
-        println!(
-            "\nnote: time-to-ready = `hv.restore()` + wait-for-{READY_MARKER}. \
-             Warm snapshots signal READY immediately on restore; cold \
-             snapshots force each forked child to rerun the 30 s JIT \
-             warmup loop. The huge speedup is the SNAPSHOT-STATE value, \
-             not the fork-mechanism value. Both are real but measure \
-             different things."
-        );
+    fn print_comparison(cold: &PhaseStats, warm: &PhaseStats) {
+        println!("\n=== cold vs warm snapshots — restore including Java acknowledgment ===");
+        println!("| metric | cold | warm |");
+        println!("|--------|------|------|");
+        for (name, c, w) in [
+            ("p50", cold.p50, warm.p50),
+            ("p95", cold.p95, warm.p95),
+            ("p99", cold.p99, warm.p99),
+            ("mean", cold.mean, warm.mean),
+        ] {
+            println!("| {name:<6} | {c:?} | {w:?} |");
+        }
+        println!("Use nanovm-java-demo for application HTTP measurements.");
     }
 }
 
