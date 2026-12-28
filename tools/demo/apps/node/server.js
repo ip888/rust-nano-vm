@@ -17,11 +17,19 @@ let requestsServed = 0;
 // Read the kernel generator directly. OpenSSL keeps its own generator state in
 // process memory, and that memory is copied into every fork.
 function kernelRandomHex(bytes) {
-  const fd = fs.openSync("/dev/urandom", "r");
   const buffer = Buffer.alloc(bytes);
-  fs.readSync(fd, buffer, 0, bytes, null);
-  fs.closeSync(fd);
-  return buffer.toString("hex");
+  const fd = fs.openSync("/dev/urandom", "r");
+  try {
+    let offset = 0;
+    while (offset < bytes) {
+      const count = fs.readSync(fd, buffer, offset, bytes - offset, null);
+      if (count === 0) throw new Error("unexpected end of /dev/urandom");
+      offset += count;
+    }
+    return buffer.toString("hex");
+  } finally {
+    fs.closeSync(fd);
+  }
 }
 
 http
