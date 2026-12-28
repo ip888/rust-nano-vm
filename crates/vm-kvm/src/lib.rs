@@ -4373,6 +4373,7 @@ mod tests {
         assert!(!cmdline.contains("1700000"), "{cmdline}");
     }
 
+    #[cfg(feature = "kvm")]
     #[test]
     fn boot_plan_derives_memory_and_cmdline() {
         let plan = KvmHypervisor::boot_plan(&VmConfig {
