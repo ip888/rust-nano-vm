@@ -89,11 +89,12 @@ def exercise(api, app, memory):
         result = api(f"/vms/{vm_id}/exec", "POST", {
             "program": "/nanovm/busybox", "args": ["sh", "-ec",
                 'pid=$(/nanovm/busybox cat /run/nanovm/app.pid); kill -0 "$pid"; '
+                '/nanovm/busybox grep -Eq "^Uid:[[:space:]]+65534[[:space:]]+65534[[:space:]]" /proc/"$pid"/status; '
                 'echo "$pid"; /nanovm/busybox date +%s; /nanovm/busybox cat /proc/uptime'],
             "timeout_ms": 3000})
         require(result["exit_code"] == 0, "guest app process missing")
         pid, epoch, uptime, _ = result["stdout"].split()
-        print(f"vm={vm_id} pid={pid} guest_epoch={epoch} host_epoch={int(time.time())} uptime={uptime}")
+        print(f"vm={vm_id} pid={pid} uid=65534 guest_epoch={epoch} host_epoch={int(time.time())} uptime={uptime}")
         require(abs(int(epoch) - int(time.time())) <= 2, "guest wall clock drift")
         return pid, float(uptime)
 

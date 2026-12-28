@@ -42,7 +42,9 @@ while [ ! -f /run/nanovm/clock-ready ]; do
     left=$((left - 1))
 done
 echo "[demo] starting the container command"
-$BB sh /nanovm/start >/run/nanovm/app.log 2>&1 &
+# Only PID 1 and the agent need guest root. Require the Alpine nobody UID.
+[ "$($BB id -u nobody)" = 65534 ] || exit 1
+$BB su -s /bin/sh -c 'exec /bin/sh /nanovm/start' nobody >/run/nanovm/app.log 2>&1 &
 APP=$!
 echo "$APP" >/run/nanovm/app.pid
 status=0

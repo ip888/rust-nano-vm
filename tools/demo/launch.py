@@ -9,8 +9,8 @@ def launcher(image):
     if (image["Os"], image["Architecture"]) != ("linux", "amd64"):
         raise ValueError("expected a linux/amd64 image")
     cfg = image["Config"]
-    if cfg.get("User") not in (None, "", "0", "root") or cfg.get("Volumes"):
-        raise ValueError("USER remapping and volumes are unsupported")
+    if cfg.get("User") != "nobody" or cfg.get("Volumes"):
+        raise ValueError("the catalogue requires USER nobody and no volumes")
     argv = (cfg.get("Entrypoint") or []) + (cfg.get("Cmd") or [])
     if not argv or not argv[0] or argv[0].startswith("-"):
         raise ValueError("expected an executable ENTRYPOINT or CMD")

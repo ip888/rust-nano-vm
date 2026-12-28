@@ -6,7 +6,7 @@ from launch import launcher
 
 class ImageConfigTests(unittest.TestCase):
     def image(self, **changes):
-        cfg = {"Cmd": ["python3", "-u", "app.py"], "WorkingDir": "/app"}
+        cfg = {"User": "nobody", "Cmd": ["python3", "-u", "app.py"], "WorkingDir": "/app"}
         return {"Os": "linux", "Architecture": "amd64", "Config": cfg | changes}
 
     def test_entrypoint_and_arguments_remain_separate(self):
@@ -21,7 +21,7 @@ class ImageConfigTests(unittest.TestCase):
         self.assertEqual(shlex.split(lines[2]), ["cd", "/a b"])
 
     def test_reject_incompatible_configs(self):
-        for changes in ({"Cmd": []}, {"Cmd": ["-bad"]}, {"User": "1001"},
+        for changes in ({"Cmd": []}, {"Cmd": ["-bad"]}, {"User": "1001"}, {"User": ""}, {"User": "root"},
                         {"WorkingDir": "relative"}, {"Env": ["invalid"]},
                         {"Volumes": {"/data": {}}}, {"Env": ["x;id=1"]}):
             with self.subTest(changes), self.assertRaises(ValueError):

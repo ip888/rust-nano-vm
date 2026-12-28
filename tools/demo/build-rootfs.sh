@@ -23,6 +23,7 @@ trap cleanup EXIT
 trap 'exit 130' INT TERM
 mkdir -m 755 "$stage/nanovm"
 docker image inspect "$image" | python3 "$here/launch.py" >"$stage/nanovm/start"
+chmod 644 "$stage/nanovm/start"
 install -m 755 "$2" "$stage/nanovm/agent"
 install -m 755 "$here/guest-init.sh" "$stage/init"
 install -m 755 "$here/guest-clock.sh" "$stage/nanovm/clock"

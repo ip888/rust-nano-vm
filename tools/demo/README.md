@@ -35,8 +35,9 @@ build. Record the printed image IDs and hashes. Rebuilding a floating base
 tag can change the resulting image. The packer exports stopped containers,
 streams the root filesystem into newc and adds the static agent, BusyBox
 and PID 1. It never extracts the image onto the host. It uses the image's
-environment, working directory and exec arguments. The supported fixture
-runs as guest root. Volumes and alternate users are rejected. Do not put
+environment, working directory and exec arguments. The fixture
+requires Alpine's nobody account. Only the guest bootstrap and agent
+run as root. Volumes and alternate users are rejected. Do not put
 credentials in the image. The resulting archive includes its environment.
 
 ## What the check proves
