@@ -1,0 +1,64 @@
+"""Promote signed image digests while holding the docker workflow's channel lock."""
+
+import os
+import re
+import subprocess
+
+MAIN = "refs/heads/main"
+STABLE = re.compile(r"refs/tags/v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)")
+
+
+def aliases(ref, sha, refs):
+    # Annotated tags point at a tag object. Compare its peeled commit with HEAD.
+    if refs.get(ref + "^{}", refs.get(ref)) != sha:
+        return []
+    if ref == MAIN:
+        return ["main", "edge"]
+    match = STABLE.fullmatch(ref)
+    if not match:
+        return []
+    version = tuple(map(int, match.groups()))
+    versions = [
+        tuple(map(int, tag.groups()))
+        for name in refs
+        if (tag := STABLE.fullmatch(name))
+    ]
+    result = []
+    if version == max(v for v in versions if v[:2] == version[:2]):
+        result.append(f"{version[0]}.{version[1]}")
+    if version == max(versions):
+        result.append("latest")
+    return result
+
+
+def promote(images, tags):
+    if not tags:
+        print("No current moving aliases for this commit")
+        return
+    for digest in images.values():
+        if not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
+            raise ValueError("missing or invalid build digest")
+    for image, digest in images.items():
+        # Preserve the signed digest even for a single-platform manifest.
+        command = ["docker", "buildx", "imagetools", "create", "--prefer-index=false"]
+        for tag in tags:
+            command.extend(["--tag", f"{image}:{tag}"])
+        subprocess.run([*command, f"{image}@{digest}"], check=True)
+
+
+if __name__ == "__main__":
+    output = subprocess.check_output(
+        ["git", "ls-remote", "origin", MAIN, "refs/tags/v*"], text=True, timeout=60
+    )
+    remote = {}
+    for line in output.splitlines():
+        oid, name = line.split("\t")
+        remote[name] = oid
+    if MAIN not in remote:
+        raise RuntimeError("incomplete remote ref listing")
+    commit = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+    base = os.environ["IMAGE"]
+    promote(
+        {base: os.environ["MOCK_DIGEST"], base + "-kvm": os.environ["KVM_DIGEST"]},
+        aliases(os.environ["GITHUB_REF"], commit, remote),
+    )

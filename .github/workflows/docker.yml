@@ -1,14 +1,10 @@
 name: docker
 
 # Publish a container image of `nanovm-control-plane` to GitHub
-# Container Registry on every semver tag push AND every push to
-# `main`. Two flavors of `:latest` are produced:
-#
-#   - On semver tag: `<tag>`, `<major.minor>`, and `latest` (the
-#     release channel; what customers pin).
-#   - On main push: `main` and `edge` (the continuous channel;
-#     `.github/workflows/deploy.yml` deploys `edge` so post-merge
-#     changes actually reach the SaaS Fly app without a manual tag).
+# Container Registry. Build only version or SHA tags first. Promote
+# signed, attested digests together after checking current remote refs.
+# main and edge follow main. Stable releases can update major.minor
+# and latest. Prereleases never move an alias.
 #
 # Every pushed image is:
 #   - signed with Sigstore cosign in keyless (OIDC) mode, so the
@@ -23,6 +19,12 @@ on:
   push:
     branches: [main]
     tags: ["v*.*.*"]
+
+# Queue all releases, even if a newer push arrives during a slow build.
+# Ordering alone cannot protect against reruns of an old commit.
+concurrency:
+  group: docker-publish-${{ github.ref_type }}
+  queue: max
 
 permissions:
   contents: read
@@ -56,23 +58,14 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      # Derives both the canonical `0.0.2` semver tag and a `latest`
-      # tag from the pushed git tag (e.g. `v0.0.2`). Stable
-      # `major.minor` aliases (e.g. `0.0`) are tagged too so callers
-      # can pin loosely.
       - name: Extract Docker metadata
         id: meta
         uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6
         with:
           images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          flavor: latest=false
           tags: |
             type=semver,pattern={{version}}
-            type=semver,pattern={{major}}.{{minor}}
-            # Only move `latest` on stable (non-prerelease) tags, so a
-            # `v0.0.4-rc1` smoke tag doesn't shift the pin customers use.
-            type=raw,value=latest,enable=${{ startsWith(github.ref, 'refs/tags/') && !contains(github.ref_name, '-') }}
-            type=raw,value=edge,enable=${{ github.ref == 'refs/heads/main' }}
-            type=raw,value=main,enable=${{ github.ref == 'refs/heads/main' }}
             type=sha,prefix=,enable=${{ github.ref == 'refs/heads/main' }}
 
       - name: Build and push (mock backend)
@@ -108,12 +101,9 @@ jobs:
         uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6
         with:
           images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}-kvm
+          flavor: latest=false
           tags: |
             type=semver,pattern={{version}}
-            type=semver,pattern={{major}}.{{minor}}
-            type=raw,value=latest,enable=${{ startsWith(github.ref, 'refs/tags/') && !contains(github.ref_name, '-') }}
-            type=raw,value=edge,enable=${{ github.ref == 'refs/heads/main' }}
-            type=raw,value=main,enable=${{ github.ref == 'refs/heads/main' }}
             type=sha,prefix=,enable=${{ github.ref == 'refs/heads/main' }}
 
       - name: Build and push (KVM backend)
@@ -139,5 +129,9 @@ jobs:
           syft scan "registry:${ref}" -o spdx-json=sbom-kvm.spdx.json
           cosign attest --yes --predicate sbom-kvm.spdx.json --type spdx "${ref}"
 
-      # NOTE: The Kubernetes operator was moved to the sibling repository
-      # ip888/rust-nano-vm-k8s. Its image is built there, not here.
+      - name: Promote current aliases from signed digests
+        env:
+          IMAGE: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          MOCK_DIGEST: ${{ steps.build-mock.outputs.digest }}
+          KVM_DIGEST: ${{ steps.build-kvm.outputs.digest }}
+        run: python3 -I tools/release/image_aliases.py

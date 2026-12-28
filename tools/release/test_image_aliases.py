@@ -1,0 +1,54 @@
+"""No registry, credentials or Docker daemon required."""
+
+import subprocess
+import unittest
+from unittest.mock import patch
+
+from image_aliases import MAIN, aliases, promote
+
+
+class ImageAliases(unittest.TestCase):
+    def test_current_and_out_of_order_main(self):
+        refs = {MAIN: "new"}
+        self.assertEqual(aliases(MAIN, "new", refs), ["main", "edge"])
+        self.assertEqual(aliases(MAIN, "old", refs), [])
+        self.assertEqual(aliases(MAIN, "old", {}), [])
+
+    def test_numeric_order_and_maintenance_branch(self):
+        refs = {
+            "refs/tags/v1.2.9": "old",
+            "refs/tags/v1.2.10": "patch",
+            "refs/tags/v1.10.0": "current",
+            "refs/tags/v2.0.0-rc1": "candidate",
+        }
+        self.assertEqual(aliases("refs/tags/v1.2.9", "old", refs), [])
+        self.assertEqual(aliases("refs/tags/v1.2.10", "patch", refs), ["1.2"])
+        self.assertEqual(aliases("refs/tags/v1.10.0", "current", refs), ["1.10", "latest"])
+        self.assertEqual(aliases("refs/tags/v2.0.0-rc1", "candidate", refs), [])
+
+    def test_annotated_or_moved_tag(self):
+        ref = "refs/tags/v0.0.3"
+        refs = {ref: "object", ref + "^{}": "commit"}
+        self.assertEqual(aliases(ref, "commit", refs), ["0.0", "latest"])
+        self.assertEqual(aliases(ref, "old", refs), [])
+
+    @patch("image_aliases.subprocess.run")
+    def test_suppressed_and_invalid_builds_never_push(self, run):
+        promote({"image": "ignored"}, [])
+        with self.assertRaises(ValueError):
+            promote({"image": "sha256:" + "a" * 64, "image-kvm": ""}, ["main"])
+        run.assert_not_called()
+
+    @patch("image_aliases.subprocess.run")
+    def test_uses_each_signed_digest_and_propagates_failure(self, run):
+        images = {"image": "sha256:" + "a" * 64, "image-kvm": "sha256:" + "b" * 64}
+        run.side_effect = [None, subprocess.CalledProcessError(1, "docker")]
+        with self.assertRaises(subprocess.CalledProcessError):
+            promote(images, ["main", "edge"])
+        self.assertEqual(run.call_count, 2)
+        for (image, digest), call in zip(images.items(), run.call_args_list):
+            self.assertTrue(call.kwargs["check"])
+            self.assertEqual(call.args[0], [
+                "docker", "buildx", "imagetools", "create", "--prefer-index=false",
+                "--tag", image + ":main", "--tag", image + ":edge", image + "@" + digest,
+            ])
