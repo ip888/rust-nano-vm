@@ -156,7 +156,7 @@ def shutdown(server, grace=15):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("output", type=Path)
-    parser.add_argument("app", choices=["python"])
+    parser.add_argument("app", choices=["python", "node"])
     parser.add_argument("--kernel", type=Path, required=True)
     parser.add_argument("--archive", type=Path, required=True)
     for name, default in (("server", "control-plane"), ("jailer", "jailer"), ("worker", "vmm-child")):
@@ -164,7 +164,7 @@ def main():
     args = parser.parse_args()
     root = args.output.absolute()
     root.mkdir(mode=0o700)
-    memory = 384
+    memory = 384 if args.app == "python" else 640
     initial_oom = oom_count()
     headroom(root, memory)
     registry = root / "templates.json"
