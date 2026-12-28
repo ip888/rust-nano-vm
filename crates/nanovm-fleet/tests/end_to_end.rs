@@ -414,3 +414,32 @@ fn repeated_cross_worker_restore_remains_stable() {
     assert_eq!(fleet.worker_count(), 0);
     assert_eq!(fleet.snapshot_route_count(), 0);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fleet_can_drop_inside_server_runtime() {
+    let dir = tempfile::tempdir().unwrap();
+    drop(make_fleet(dir.path()));
+    assert_eq!(
+        fs::read_dir(dir.path().join("snapshots")).unwrap().count(),
+        0
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fleet_serves_async_handlers() {
+    let dir = tempfile::tempdir().unwrap();
+    let fleet = make_fleet_with_warm(dir.path(), 1);
+    let vm = fleet.create_vm(&VmConfig::default()).unwrap();
+    fleet.start(vm.id).unwrap();
+    assert_eq!(fleet.state(vm.id).unwrap(), VmState::Running);
+    fleet.destroy(vm.id).unwrap();
+    assert!(fleet.list_vms().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn fleet_supports_a_current_thread_caller() {
+    let dir = tempfile::tempdir().unwrap();
+    let fleet = make_fleet(dir.path());
+    let vm = fleet.create_vm(&VmConfig::default()).unwrap();
+    fleet.destroy(vm.id).unwrap();
+}
