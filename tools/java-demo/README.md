@@ -7,11 +7,23 @@
 3. build `nanovm-jailer`, the KVM/smoltcp VMM child, and the demo
    binary;
 4. boot one VM through `ProcessFleet`;
-5. wait for the guest's readiness HTTP endpoint, exercise Petclinic
-   over a second smoltcp port proxy, and snapshot the warmed VM;
-6. restore multiple isolated fleet workers from that snapshot;
-7. verify readiness and a real `/vets.html` response for every fork,
-   then report restore, time-to-ready, and first-byte latency.
+5. wait for the readiness file, probe Petclinic over a second smoltcp
+   port proxy and edit owner 1 in the disposable H2 fixture before capture
+6. restore each worker with kernel reseeding and the Java acknowledgment
+   gate enabled, then verify HTTP 200 on both endpoints
+7. read each fork ID and acknowledgment via vsock, require distinct matching
+   IDs and check that every fork inherited the saved owner
+8. edit that owner differently on every fork, then verify all changes and
+   the unchanged original before teardown
+
+The wrapper enables `--verify-state` for pinned Petclinic. This check writes
+to the sample database. Only run it against disposable demo data. The
+direct binary always expects the Java hook and only edits data when this
+flag is set. Restore, readiness and application times are cumulative from
+the start of each restore. The HTTP timers stop at the first bytes of
+successful responses from `/nanovm-ready` and `/vets.html`, respectively.
+The first URL serves a file created before capture. The second exercises
+the JVM. The separate H2 checks are outside the reported HTTP timings.
 
 ## Prerequisites
 
