@@ -72,3 +72,24 @@ licensed components, including Linux and BusyBox (GPLv2), the Python
 runtime, Alpine packages and the application. This workflow builds locally
 and publishes nothing. Review the precise image contents, notices and
 source obligations before redistributing any guest artifacts.
+
+## Check snapshot deletion and guest file isolation
+
+After preparing the Python image above, run this separate check on an
+idle KVM host. It uses a fresh private server, one warm slot, the fleet
+worker with timing diagnostics and two 384 MiB guests at peak.
+
+```sh
+timeout -k 25s 160s python3 -B tools/demo/recovery.py "$work/recovery" \
+  --kernel tools/kernel/cache/bzImage-jvm --archive "$work/python.cpio.gz" \
+  --server target/release/nanovm-control-plane \
+  --worker target/release/nanovm-vmm-child --jailer target/release/nanovm-jailer
+```
+
+The seed writes a file in guest tmpfs, takes a snapshot, changes the file
+and exits. A worker keeps the snapshot available without running the seed.
+The first child changes its copy. The next request must use the prewarmed
+worker and still read the original file after snapshot deletion. Both
+guests must answer HTTP 200 with the inherited counter and distinct IDs.
+The check requires empty inventories and worker directories at teardown.
+It covers volatile guest storage only. Keep the pool disabled by default.
