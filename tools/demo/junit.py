@@ -7,6 +7,7 @@ import re
 import shutil
 import signal
 import subprocess
+import time
 
 from smoke import headroom, oom_count, require, run_private
 
@@ -27,6 +28,26 @@ def check_report(path, previous):
         + re.escape(CLASS), summaries[0]), "missing, skipped or failed JUnit tests")
 
 
+def wait_for_group(proc, timeout=240):
+    """Only for a fresh private session started by this process."""
+    deadline = time.monotonic() + timeout
+    try:
+        # Keep the leader unreaped until its descendants have been signalled.
+        # WNOWAIT prevents a recycled PID from identifying an unrelated group.
+        while os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is None:
+            if time.monotonic() >= deadline:
+                raise subprocess.TimeoutExpired(proc.args, timeout)
+            time.sleep(0.05)
+    finally:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        finally:
+            proc.wait(timeout=5)
+    return proc.returncode
+
+
 def junit(api, addr, token):
     require(api("/health")["backend"] == "fleet", "requires the KVM fleet server")
     report = EXAMPLE / "target/surefire-reports" / (CLASS + ".txt")
@@ -37,15 +58,7 @@ def junit(api, addr, token):
     # Only run the trusted, precompiled example. No network dependency resolution.
     cmd = ["mvn", "-o", "-B", "-Dtest=" + CLASS, "-DargLine=-Xmx192m", "surefire:test"]
     proc = subprocess.Popen(cmd, cwd=EXAMPLE, env=env, start_new_session=True)
-    try:
-        code = proc.wait(timeout=240)
-    finally:
-        if proc.poll() is None:
-            try:
-                os.killpg(proc.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-            proc.wait(timeout=5)
+    code = wait_for_group(proc)
     require(code == 0, f"Maven exited with {code}")
     check_report(report, previous)
     # Check ownership before the private server's fallback cleanup runs.
