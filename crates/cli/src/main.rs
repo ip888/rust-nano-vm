@@ -51,6 +51,8 @@ fn parse_cp_endpoint(s: &str) -> Result<CpEndpoint, String> {
     Ok(CpEndpoint::Local(s.to_owned()))
 }
 
+mod analyze;
+
 /// Ephemeral code-execution sandbox microVM for LLM agents.
 #[derive(Debug, Parser)]
 #[command(name = "nanovm", version, about, long_about = None)]
@@ -106,6 +108,11 @@ enum Command {
         /// Command + args to run inside the guest.
         #[arg(trailing_var_arg = true, required = true)]
         argv: Vec<String>,
+    },
+    /// Compare paired, verified CI trials locally and report measured break-even.
+    Analyze {
+        /// JSON evidence file in the format described in docs/analyze.md.
+        input: std::path::PathBuf,
     },
     /// Copy a file into or out of a sandbox.
     Cp {
@@ -214,6 +221,7 @@ fn main() -> ExitCode {
             no_start,
         } => cmd_run(&client, image, snapshot_dir, memory_mib, vcpus, no_start),
         Command::Exec { id, argv } => cmd_exec(&client, &id, argv),
+        Command::Analyze { input } => analyze::run(&input),
         Command::Cp { src, dst } => cmd_cp(&client, &src, &dst),
         Command::Snapshot { id, to } => cmd_snapshot(&client, &id, to),
         Command::Fork { snapshot, count } => cmd_fork(&client, &snapshot, count),
