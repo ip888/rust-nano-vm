@@ -431,13 +431,17 @@ async fn fleet_can_drop_inside_server_runtime() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn fleet_serves_async_handlers() {
-    let dir = tempfile::tempdir().unwrap();
-    let fleet = make_fleet_with_warm(dir.path(), 1);
-    let vm = fleet.create_vm(&VmConfig::default()).unwrap();
-    fleet.start(vm.id).unwrap();
-    assert_eq!(fleet.state(vm.id).unwrap(), VmState::Running);
-    fleet.destroy(vm.id).unwrap();
-    assert!(fleet.list_vms().unwrap().is_empty());
+    tokio::spawn(async {
+        let dir = tempfile::tempdir().unwrap();
+        let fleet = make_fleet_with_warm(dir.path(), 1);
+        let vm = fleet.create_vm(&VmConfig::default()).unwrap();
+        fleet.start(vm.id).unwrap();
+        assert_eq!(fleet.state(vm.id).unwrap(), VmState::Running);
+        fleet.destroy(vm.id).unwrap();
+        assert!(fleet.list_vms().unwrap().is_empty());
+    })
+    .await
+    .expect("REST worker task");
 }
 
 #[tokio::test]
