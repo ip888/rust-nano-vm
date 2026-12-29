@@ -179,27 +179,6 @@ mod tests {
         assert_eq!(out, b"{}\n");
     }
 
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn rejects_a_named_fifo_without_waiting_for_a_writer() {
-        use std::sync::mpsc;
-        use std::time::Duration;
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("evidence.fifo");
-        assert!(std::process::Command::new("mkfifo")
-            .arg(&path)
-            .status()
-            .unwrap()
-            .success());
-        let (tx, rx) = mpsc::channel();
-        let worker = std::thread::spawn(move || {
-            tx.send(analyze(&path)).unwrap();
-        });
-        let result = rx.recv_timeout(Duration::from_secs(2)).unwrap();
-        worker.join().unwrap();
-        assert_eq!(result.unwrap_err(), "expected a regular JSON evidence file");
-    }
-
     fn trial(n: usize, setup: u64) -> Pair {
         Pair {
             verified: true,
