@@ -31,7 +31,7 @@ to start**. The error is logged with the offending template name.
 
 ## File format
 
-Replace the abbreviated hashes below with the SHA-256 digests of your actual files.
+Replace the hash placeholders below with the SHA-256 digests of your actual files.
 Template names allow lowercase ASCII letters, digits and hyphens.
 
 ```jsonc
@@ -42,10 +42,10 @@ Template names allow lowercase ASCII letters, digits and hyphens.
       "name": "python-3-12-slim",
       "description": "Python 3.12 + uv + pip. 512 MiB.",
       "visibility": "public",
-      "kernel": "/var/lib/nanovm/img/vmlinux",
-      "kernel_sha256": "882fa4…cef",
+      "kernel": "/var/lib/nanovm/img/bzImage",
+      "kernel_sha256": "<kernel SHA-256>",
       "rootfs": "/var/lib/nanovm/img/python-3.12-slim.ext4",
-      "rootfs_sha256": "7a1c…",
+      "rootfs_sha256": "<rootfs SHA-256>",
       "cmdline": "console=ttyS0 reboot=k panic=1 pci=off",
       "default_vcpus": 1,
       "default_memory_mib": 512,
@@ -123,26 +123,27 @@ template.
 
 ## Sample
 
-`deploy/templates/templates.sample.json` ships one entry,
-`alpine-base`, pointing at the Firecracker "hello" kernel + rootfs
-that `tools/kvm-images/fetch.sh` lays down. Copy the file somewhere,
-point `NANOVM_TEMPLATES_PATH` at it, restart the control plane, and
-use `POST /v1/vms {"template":"alpine-base"}` to create the VM. Start it
-with `POST /v1/vms/{id}/start` and release it with `DELETE /v1/vms/{id}`.
+[`templates.sample.json`](../deploy/templates/templates.sample.json) contains
+one block template, `alpine-base`, for checking the registry and mock API.
+Set the paths to match the files visible to the server before enabling
+strict hash verification. The registry sample uses `/var/lib/nanovm/img/`
+while the container bundles the files under `/usr/local/share/nanovm/`.
+Set `NANOVM_TEMPLATES_PATH` to the registry file and restart the server.
+
+The Firecracker `vmlinux` is ELF and the KVM worker loads bzImage kernels.
+For a real guest follow the [catalogue instructions](../tools/demo/README.md)
+with the matching kernel profile and archive.
 
 ## Adding your own template
 
-1. Build or fetch a kernel + rootfs pair. The in-tree shape is a
-   Docker multi-stage build whose filesystem is exported, packed with
-   `mksquashfs` or `genext2fs`, and checked with SHA-256 — see
-   `tools/java-rootfs/` for a worked example, or
-   `tools/kvm-images/fetch.sh` for a minimal download + pin.
+1. Prepare a compatible bzImage and guest filesystem. Choose a disk for
+   block mode or a verified guest archive for either initramfs mode.
 2. Copy the two files to the on-host path the control plane runs
    under (typically `/var/lib/nanovm/img/`).
 3. Compute their SHA-256:
 
    ```sh
-   sha256sum /var/lib/nanovm/img/vmlinux /var/lib/nanovm/img/python-3.12-slim.ext4
+   sha256sum /var/lib/nanovm/img/bzImage /var/lib/nanovm/img/python-3.12-slim.ext4
    ```
 
 4. Add an entry to `templates.json` with the name, visibility, paths,
@@ -159,16 +160,14 @@ API an SDK would use:
 ```sh
 # List the templates the caller can see (public + their own org).
 nanovm templates list
-NAME                     VIS      VCPU     MEM   DESCRIPTION
-alpine-base              public      1  128 MiB  Minimal Alpine userspace…
 
 # Show paths and boot settings. Digests remain in the local registry.
 nanovm templates show alpine-base
 
-# Use a template name in place of an image path.
+# Exercise the sample on the mock backend.
 nanovm run --template alpine-base --memory-mib 128
 
-# For a registered web service, expose its guest ports on server loopback.
+# For a separately registered web service, expose ports on server loopback.
 nanovm run --template web --port 8080 --port 8081 --memory-mib 512
 ```
 

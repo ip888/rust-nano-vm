@@ -1,6 +1,6 @@
 #!/bin/sh
-# Fetch a Firecracker sample kernel + rootfs pair suitable for booting a
-# Linux microVM.
+# Fetch Firecracker sample artifacts. The ELF kernel is incompatible
+# with NanoVM's KVM bzImage loader. See tools/demo/README.md for guest boot.
 #
 # Both artifacts are pinned by SHA-256 below; a mismatch fails the build.
 # To rotate them, capture the new digests (`curl -L "$URL" | sha256sum`),
@@ -8,22 +8,15 @@
 # Docker cache rebuilds. `SKIP` is still honoured for local experiments
 # but `scripts/production-gate.sh` rejects it.
 #
-# Called from `Dockerfile.kvm`'s builder stage. Can also be run by an
-# operator on the host to populate a directory the KVM binary is
-# pointed at via `NANOVM_DEFAULT_KERNEL_PATH` / `NANOVM_DEFAULT_ROOTFS_PATH`.
+# Used by the Dockerfile.kvm packaging stage.
 #
 # Usage:
 #   ./fetch.sh <target-dir>
 #
 # Downloads:
-#   $target/vmlinux       — Firecracker "hello" sample kernel (~5 MiB)
-#   $target/rootfs.ext4   — Firecracker "hello" sample Alpine rootfs (~50 MiB)
+#   $target/vmlinux       — Firecracker "hello" sample kernel (~20 MiB)
+#   $target/rootfs.ext4   — Firecracker "hello" sample Alpine rootfs (30 MiB)
 #
-# The "hello" URLs have been stable at s3.amazonaws.com/spec.ccfc.min
-# since 2018 and are what the Firecracker "getting started" guide
-# uses. If AWS ever rotates them, update the URLs + checksums below
-# and bump `SCHEMA_VERSION` so a stale Docker cache rebuilds.
-
 set -eu
 
 SCHEMA_VERSION=2

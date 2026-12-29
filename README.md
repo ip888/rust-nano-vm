@@ -17,8 +17,8 @@ The first evaluation focus is Java integration testing and CI: measure whether r
 | KVM snapshot and copy-on-write restore | One vCPU per VM in the reference flow |
 | Spring Petclinic | Oracle JDK 21, in-memory H2, one host |
 | Java fork hook | The reference demo requires matching acknowledgments before serving traffic |
-| REST API, Java SDK and Testcontainers | Portable tests cover the clients. The fleet demo runs directly against ProcessFleet |
-| Generic OCI images, Python and Node.js | Development experiments |
+| REST API, Java SDK and Testcontainers | Portable client tests and an opt-in JUnit 5 catalogue example using the fleet API |
+| Python and Node.js | Two trusted local Linux/amd64 catalogue images with separate kernel profiles |
 | Outbound networking, persistent storage, distributed snapshots | Outside this acceptance test |
 | Kubernetes operator | Separate development project |
 
@@ -47,7 +47,27 @@ cargo test --workspace
 (cd clients/java-testcontainers && mvn -B verify)
 ```
 
-For the real-KVM reference demo, follow the [Java quickstart](docs/java-cold-start-quickstart.md). Mock tests do not boot guests.
+### Run a guest on Linux x86-64
+
+Start with the [host checks](docs/kvm-host.md#quick-check). Allow space for
+the kernel build, snapshot and all concurrent guests. A successful device
+check alone cannot confirm that the application will boot.
+
+| Goal | Start here | Check |
+|---|---|---|
+| Restore Spring Petclinic | [Java quickstart](docs/java-cold-start-quickstart.md) | Matching fork acknowledgment, readiness and application state |
+| Fork a Python catalogue | [Python instructions](tools/demo/README.md#run-from-the-repository-root) | JVM kernel profile, 384 MiB per VM |
+| Fork a Node.js catalogue | [Node 22 instructions](tools/demo/README.md#node-22-reference) | OCI kernel profile, 640 MiB per VM |
+| Use a fresh guest in a Java test | [JUnit 5 example](tools/demo/junit.md) | Python catalogue guest, Java test client and cleanup |
+
+The catalogue examples package trusted local images into guest archives.
+They check HTTP responses, distinct identities and independent counters.
+Use the [paired comparison](tools/demo/compare.md) to measure setup and
+cleanup on your own host. Arbitrary OCI images remain outside this scope.
+
+The KVM container image starts in mock mode. Its bundled Firecracker ELF
+sample cannot boot with NanoVM's bzImage loader. Use the kernel and
+archive in the selected guide for a real guest.
 
 ## Platform support
 
@@ -79,7 +99,8 @@ crates/
 The [clients/java](clients/java) module is the Java 17 REST client. The
 [clients/java-testcontainers](clients/java-testcontainers) module provides a
 `Startable` JUnit/Testcontainers driver that warms or forks snapshots without
-requiring Docker for API integration; real-KVM acceptance is pending.
+requiring Docker for API integration. The [hardware example](tools/demo/junit.md)
+uses Docker during image preparation.
 
 ## Development
 

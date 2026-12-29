@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1.6
 #
-# Production image with real KVM under the REST API.
+# Fleet-capable control plane. The backend defaults to mock.
 #
 # Differs from the default `Dockerfile` in four ways:
 #
@@ -16,31 +16,13 @@
 #      to `cc-debian12:debug-nonroot` so an operator can `exec` into
 #      the container during incident triage. (No package manager;
 #      busybox only.)
-#   4. Bundles a Firecracker sample vmlinux + Alpine rootfs.ext4 at
-#      `/usr/local/share/nanovm/`, with `NANOVM_DEFAULT_KERNEL_PATH`
-#      / `NANOVM_DEFAULT_ROOTFS_PATH` set. `POST /v1/vms {}` (empty
-#      body) succeeds and boots Alpine out of the box; explicit
-#      `kernel` / `rootfs` in the request still wins. See
-#      `tools/kvm-images/` for the fetch + pin workflow.
+#   4. Includes the pinned Firecracker sample under /usr/local/share/nanovm/.
+#      Its ELF vmlinux cannot boot with this worker's bzImage loader.
 #
-# Both images use the same uid 65532 (`nonroot`). The container needs
-# `/dev/kvm` mapped in at runtime:
-#
-#   docker run --rm -d \
-#     --device=/dev/kvm \
-#     -p 8080:8080 \
-#     -e NANOVM_API_TOKENS=acme:tok1 \
-#     -e NANOVM_BACKEND=fleet -e NANOVM_BACKEND_LABEL=kvm-fleet \
-#     ghcr.io/ip888/nanovm-control-plane-kvm:<version>
-#
-# Hosts that need `/dev/kvm`: AWS `*.metal` instances + every modern
-# Nitro family; Fly.io machines with `--vm-cpu-kind=performance` and
-# `--kernel-version=>=6.1`; any bare-metal Linux box with KVM kernel
-# module loaded.
-#
-# Operators that don't want KVM should keep using the default
-# `Dockerfile` (mock backend); this image is the production shape
-# for KVM-backed deployments (Helm chart: `deploy/helm/nanovm`).
+# For a real guest use a compatible bzImage and matching guest filesystem.
+# Check device access, cgroup delegation and snapshot storage before
+# selecting fleet. See tools/demo/README.md for the local guest path and
+# deploy/README.md for operator configuration.
 
 # Reproducibility: every base image is pinned by digest (the tag is kept
 # for humans; the digest is what the builder resolves), the Rust
@@ -70,12 +52,8 @@ RUN cargo build --release --locked \
     cargo build --release --locked --features production \
     -p nanovm-vmm-child --bin nanovm-vmm-child
 
-# ---- Stage 2: fetch a default kernel + rootfs ------------------------
-# Firecracker's `hello` sample (~55 MiB total) is enough to boot Alpine
-# under KVM. This makes `POST /v1/vms {}` succeed against the shipped
-# image out of the box; operators wanting a beefier userspace override
-# `NANOVM_DEFAULT_ROOTFS_PATH` at runtime with `-v` + `-e`.
-# See tools/kvm-images/README.md for the pinning workflow.
+# ---- Stage 2: fetch pinned Firecracker fixtures ----------------------
+# See tools/kvm-images/README.md for the artifact format and pinning workflow.
 FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e AS kvm-images
 RUN apt-get update && apt-get install -y --no-install-recommends curl ca-certificates \
     && rm -rf /var/lib/apt/lists/*
@@ -100,10 +78,7 @@ COPY --from=builder \
 COPY --from=builder \
      /src/target/release/nanovm-vmm-child \
      /usr/local/bin/nanovm-vmm-child
-# Default kernel + Alpine rootfs — makes `POST /v1/vms {}` succeed
-# out of the box. Callers that want their own userspace pass explicit
-# `kernel`/`rootfs` in the request body OR set
-# `NANOVM_DEFAULT_ROOTFS_PATH` at runtime.
+# Sample files for packaging checks. The kernel is ELF.
 COPY --from=kvm-images /kvm-images/vmlinux     /usr/local/share/nanovm/vmlinux
 COPY --from=kvm-images /kvm-images/rootfs.ext4 /usr/local/share/nanovm/rootfs.ext4
 COPY --from=kvm-images --chown=65532:65532 /state/var/lib/nanovm /var/lib/nanovm
@@ -125,12 +100,8 @@ ENV NANOVM_BACKEND=mock
 # volume/PVC there for durability. Sockets are per-VM and ephemeral.
 ENV NANOVM_FLEET_SOCKET_DIR=/var/run/nanovm
 ENV NANOVM_FLEET_SNAPSHOT_ROOT=/var/lib/nanovm/fleet-snapshots
-# Server-side defaults so `POST /v1/vms {}` (empty body) succeeds
-# against the bundled kernel + rootfs. Request-supplied `kernel` /
-# `rootfs` / `cmdline` always win (see
-# `crates/control-plane/src/api.rs::VmConfigDefaults::apply_to`).
-# Override at runtime with `-v /host/img:/img -e NANOVM_DEFAULT_ROOTFS_PATH=/img/rootfs.ext4`
-# to boot a customer-supplied userspace.
+# Historical sample paths. Override with compatible boot artifacts for
+# block guests or select a verified version 2 initramfs template.
 ENV NANOVM_DEFAULT_KERNEL_PATH=/usr/local/share/nanovm/vmlinux
 ENV NANOVM_DEFAULT_ROOTFS_PATH=/usr/local/share/nanovm/rootfs.ext4
 ENV NANOVM_DEFAULT_KERNEL_CMDLINE="console=ttyS0 reboot=k panic=1 pci=off root=/dev/vda rw"
@@ -142,11 +113,8 @@ EXPOSE 8080
 HEALTHCHECK --interval=10s --timeout=3s --start-period=5s --retries=3 \
     CMD ["/busybox/wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/healthz"]
 
-# `nonroot` user (uid 65532). Access to /dev/kvm requires either:
-#   - the `kvm` group on the host (we'd `usermod` here in production)
-#   - or a permissive `--device-cgroup-rule` on `docker run`
-# The Helm chart (`deploy/helm/nanovm/`) wires the right pod-security
-# context for both shapes.
+# Fleet needs both access to the device and filesystem permissions for
+# uid 65532. Match the host KVM group when configuring the runtime.
 USER nonroot
 
 ENTRYPOINT ["/usr/local/bin/nanovm-control-plane"]

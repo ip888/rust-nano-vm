@@ -18,7 +18,8 @@ Leave room for all three guests and the uncompressed snapshot.
 set -eu
 KERNEL_PROFILE=jvm tools/kernel/build-tiny-kernel.sh
 rustup target add x86_64-unknown-linux-musl
-cargo build --release --locked -p guest-agent --target x86_64-unknown-linux-musl
+CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_RUSTFLAGS="-C relocation-model=static" \
+  cargo build --release --locked -p guest-agent --target x86_64-unknown-linux-musl
 cargo build --release --locked -p nanovm-jailer -p control-plane --bins
 cargo build --release --locked -p nanovm-vmm-child --features kvm,virtio-net-smoltcp
 docker pull --platform linux/amd64 busybox:1.37-musl
