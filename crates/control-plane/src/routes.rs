@@ -952,6 +952,7 @@ struct TemplateView {
     visibility: templates::TemplateVisibility,
     kernel: std::path::PathBuf,
     rootfs: std::path::PathBuf,
+    rootfs_kind: templates::RootfsKind,
     cmdline: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     default_vcpus: Option<u32>,
@@ -971,6 +972,7 @@ impl From<&templates::Template> for TemplateView {
             visibility: t.visibility,
             kernel: t.kernel.clone(),
             rootfs: t.rootfs.clone(),
+            rootfs_kind: t.rootfs_kind,
             cmdline: t.cmdline.clone(),
             default_vcpus: t.default_vcpus,
             default_memory_mib: t.default_memory_mib,
@@ -1036,6 +1038,46 @@ async fn get_template(
     Ok(Json(TemplateView::from(template)))
 }
 
+fn apply_template(cfg: &mut vm_core::VmConfig, t: templates::Template) -> Result<(), ApiError> {
+    match t.rootfs_kind {
+        templates::RootfsKind::Initramfs | templates::RootfsKind::HookedInitramfs => {
+            // Keep the verified boot artifacts and init command together.
+            if cfg.kernel.is_some()
+                || cfg.rootfs.is_some()
+                || cfg.snapshot_dir.is_some()
+                || !cfg.cmdline.is_empty()
+            {
+                return Err(ApiError::Bad(
+                    "initramfs templates cannot override kernel, rootfs, snapshot_dir or cmdline"
+                        .into(),
+                ));
+            }
+            cfg.kernel = Some(t.kernel);
+            cfg.initrd = Some(t.rootfs);
+            cfg.cmdline = if t.cmdline.is_empty() {
+                "rdinit=/init".into()
+            } else {
+                t.cmdline
+            };
+            cfg.vsock_cid.get_or_insert(3);
+            if t.rootfs_kind == templates::RootfsKind::HookedInitramfs {
+                // Match the Java demo. The VMM waits for the guest to
+                // acknowledge this specific fork after entropy reseeding.
+                cfg.expect_fork_hook = true;
+                cfg.fork_hook_timeout = std::time::Duration::from_secs(60);
+            }
+        }
+        templates::RootfsKind::Block => {
+            cfg.kernel.get_or_insert(t.kernel);
+            cfg.rootfs.get_or_insert(t.rootfs);
+            if cfg.cmdline.is_empty() {
+                cfg.cmdline = t.cmdline;
+            }
+        }
+    }
+    Ok(())
+}
+
 async fn create_vm(
     State(state): State<AppState>,
     Extension(org): Extension<OrgId>,
@@ -1060,15 +1102,7 @@ async fn create_vm(
     // bundled kernel + rootfs.
     let mut cfg = VmConfig::try_from(req).map_err(ApiError::Bad)?;
     if let Some(t) = template_override {
-        if cfg.kernel.is_none() {
-            cfg.kernel = Some(t.kernel);
-        }
-        if cfg.rootfs.is_none() {
-            cfg.rootfs = Some(t.rootfs);
-        }
-        if cfg.cmdline.is_empty() && !t.cmdline.is_empty() {
-            cfg.cmdline = t.cmdline;
-        }
+        apply_template(&mut cfg, t)?;
     }
     state.vm_defaults.apply_to(&mut cfg);
     let handle = state.hypervisor.create_vm(&cfg)?;
@@ -1983,6 +2017,52 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tower::ServiceExt;
     use vm_core::VmConfig;
+
+    #[test]
+    fn initramfs_uses_verified_archive_without_inheriting_default_disk() {
+        let template = serde_json::from_value(serde_json::json!({
+            "name": "catalogue", "visibility": "public", "kernel": "/kernel",
+            "rootfs": "/image.cpio.gz", "rootfs_kind": "initramfs"
+        }))
+        .unwrap();
+        let request = serde_json::from_str::<CreateVmRequest>("{}").unwrap();
+        let mut cfg = VmConfig::try_from(request).unwrap();
+        apply_template(&mut cfg, template).unwrap();
+        crate::api::VmConfigDefaults {
+            kernel: Some("/other".into()),
+            rootfs: Some("/default.ext4".into()),
+            cmdline: Some("root=/dev/vda".into()),
+        }
+        .apply_to(&mut cfg);
+        assert_eq!(cfg.initrd, Some("/image.cpio.gz".into()));
+        assert_eq!(cfg.kernel, Some("/kernel".into()));
+        assert_eq!(cfg.rootfs, None);
+        assert_eq!(cfg.cmdline, "rdinit=/init");
+        assert_eq!(cfg.vsock_cid, Some(3));
+        assert!(cfg.require_fork_entropy_seal);
+        assert!(!cfg.expect_fork_hook);
+    }
+
+    #[test]
+    fn hooked_initramfs_enforces_ack_despite_request_flags() {
+        let template = serde_json::from_value(serde_json::json!({
+            "name": "petclinic", "visibility": "public", "kernel": "/kernel",
+            "rootfs": "/image.cpio.gz", "rootfs_kind": "initramfs+fork-hook"
+        }))
+        .unwrap();
+        let request = serde_json::from_value::<CreateVmRequest>(serde_json::json!({
+            "expect_fork_hook": false, "require_fork_entropy_seal": false,
+            "fork_hook_timeout": 0
+        }))
+        .unwrap();
+        let mut cfg = VmConfig::try_from(request).unwrap();
+        apply_template(&mut cfg, template).unwrap();
+        assert_eq!(cfg.initrd, Some("/image.cpio.gz".into()));
+        assert_eq!(cfg.vsock_cid, Some(3));
+        assert!(cfg.require_fork_entropy_seal);
+        assert!(cfg.expect_fork_hook);
+        assert_eq!(cfg.fork_hook_timeout, Duration::from_secs(60));
+    }
 
     #[tokio::test]
     async fn proxy_vm_http_preserves_path_query_method_and_body() {

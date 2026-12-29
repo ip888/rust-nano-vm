@@ -6,6 +6,7 @@
 //!
 //! ```sh
 //! nanovm run /path/to/kernel.bin
+//! nanovm run --template web --port 8080 --memory-mib 384
 //! nanovm run --snapshot-dir /var/lib/nanovm/snap-001
 //! nanovm ps
 //! nanovm snapshot vm-0000000000000001
@@ -16,6 +17,8 @@
 //! envelope produced by the control plane.
 
 #![forbid(unsafe_code)]
+
+mod doctor;
 
 use std::process::ExitCode;
 
@@ -81,26 +84,8 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
-    /// Boot a new sandbox VM. Cold-boots from `image` if given;
-    /// restores from `--snapshot-dir` if that's given (the snapshot's
-    /// recorded geometry overrides `--memory-mib` / `--vcpus`).
-    Run {
-        /// Path to the kernel/rootfs image. Optional when
-        /// `--snapshot-dir` is given.
-        image: Option<String>,
-        /// Restore from a saved snapshot directory instead of cold-booting.
-        #[arg(long)]
-        snapshot_dir: Option<String>,
-        /// Memory in MiB. Ignored when `--snapshot-dir` is set.
-        #[arg(long, default_value_t = 256)]
-        memory_mib: u64,
-        /// Virtual CPUs. Ignored when `--snapshot-dir` is set.
-        #[arg(long, default_value_t = 1)]
-        vcpus: u32,
-        /// Skip the implicit `start` after creating the VM.
-        #[arg(long)]
-        no_start: bool,
-    },
+    /// Boot a sandbox from a kernel, a named template or a snapshot.
+    Run(RunArgs),
     /// Execute a command inside an already-running sandbox.
     Exec {
         /// Target sandbox id (raw u64 or `vm-...` display form).
@@ -180,6 +165,8 @@ enum Command {
         #[command(subcommand)]
         action: TemplatesAction,
     },
+    /// Check this machine's KVM API and headroom without starting a VM.
+    Doctor(doctor::Options),
 }
 
 #[derive(Debug, Subcommand)]
@@ -211,20 +198,16 @@ fn main() -> ExitCode {
         )
         .try_init();
 
+    // Local diagnostics must also work without a configured HTTP client.
     let client = std::cell::LazyCell::new(|| Client::new(cli.server, cli.token));
     match cli.command {
-        Command::Run {
-            image,
-            snapshot_dir,
-            memory_mib,
-            vcpus,
-            no_start,
-        } => cmd_run(&client, image, snapshot_dir, memory_mib, vcpus, no_start),
+        Command::Run(args) => cmd_run(&client, args),
         Command::Exec { id, argv } => cmd_exec(&client, &id, argv),
         Command::Analyze { input } => analyze::run(&input),
         Command::Cp { src, dst } => cmd_cp(&client, &src, &dst),
         Command::Snapshot { id, to } => cmd_snapshot(&client, &id, to),
         Command::Fork { snapshot, count } => cmd_fork(&client, &snapshot, count),
+        Command::Doctor(options) => doctor::run(&options),
         Command::Ps => cmd_ps(&client),
         Command::Inspect { id } => cmd_inspect(&client, &id),
         Command::Start { id } => cmd_start(&client, &id),
@@ -381,31 +364,57 @@ fn parse_id(input: &str, expected_prefix: &str) -> Result<u64, String> {
 // Commands
 // ---------------------------------------------------------------------------
 
-fn cmd_run(
-    client: &Client,
+#[derive(Debug, clap::Args)]
+struct RunArgs {
+    /// Kernel path on the server.
+    #[arg(required_unless_present_any = ["snapshot_dir", "template"])]
     image: Option<String>,
+    /// Name from nanovm templates list. The server selects the boot files.
+    #[arg(long, conflicts_with_all = ["image", "snapshot_dir"], value_parser = clap::builder::NonEmptyStringValueParser::new())]
+    template: Option<String>,
+    /// Restore from a saved snapshot directory.
+    #[arg(long)]
     snapshot_dir: Option<String>,
+    /// Guest TCP port to forward on an ephemeral loopback port. Repeat for multiple ports.
+    #[arg(long = "port", value_parser = clap::value_parser!(u16).range(1..), conflicts_with = "snapshot_dir")]
+    ports: Vec<u16>,
+    /// Memory in MiB. Ignored for a snapshot.
+    #[arg(long, default_value_t = 256)]
     memory_mib: u64,
+    /// Virtual CPUs. Ignored for a snapshot.
+    #[arg(long, default_value_t = 1)]
     vcpus: u32,
+    /// Create without starting.
+    #[arg(long)]
     no_start: bool,
-) -> ExitCode {
-    if image.is_none() && snapshot_dir.is_none() {
-        eprintln!(
-            "nanovm run: provide either an image path or --snapshot-dir.\n  \
-             For mock-backed dev: `nanovm run /tmp/dummy.bin`"
-        );
-        return ExitCode::from(2);
+}
+
+impl RunArgs {
+    fn request(&self) -> Value {
+        let mut body = json!({"vcpus": self.vcpus, "memory_mib": self.memory_mib});
+        for (field, value) in [
+            ("kernel", &self.image),
+            ("snapshot_dir", &self.snapshot_dir),
+            ("template", &self.template),
+        ] {
+            if let Some(value) = value {
+                body[field] = json!(value);
+            }
+        }
+        if !self.ports.is_empty() {
+            body["port_forwards"] = Value::Array(
+                self.ports
+                    .iter()
+                    .map(|port| json!({"guest_port": port}))
+                    .collect(),
+            );
+        }
+        body
     }
-    let mut body = json!({
-        "vcpus": vcpus,
-        "memory_mib": memory_mib,
-    });
-    if let Some(img) = image {
-        body["kernel"] = Value::String(img);
-    }
-    if let Some(snap) = snapshot_dir {
-        body["snapshot_dir"] = Value::String(snap);
-    }
+}
+
+fn cmd_run(client: &Client, args: RunArgs) -> ExitCode {
+    let body = args.request();
     let created = match client.post("/v1/vms", Some(body)) {
         Ok(v) => v,
         Err(e) => return fail("run", &e),
@@ -419,7 +428,7 @@ fn cmd_run(
     };
     let display = created["display"].as_str().unwrap_or("?");
 
-    if no_start {
+    if args.no_start {
         println!("{display} created");
         return ExitCode::SUCCESS;
     }
@@ -853,6 +862,62 @@ fn cmd_templates_show(client: &Client, name: &str) -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn template_run_omits_boot_overrides_and_uses_server_loopback_defaults() {
+        let cli = Cli::try_parse_from([
+            "nanovm",
+            "run",
+            "--template",
+            "petclinic",
+            "--port",
+            "8080",
+            "--port",
+            "8081",
+            "--memory-mib",
+            "2048",
+        ])
+        .unwrap();
+        let Command::Run(args) = cli.command else {
+            panic!()
+        };
+        assert_eq!(
+            args.request(),
+            json!({"template":"petclinic", "memory_mib":2048,
+            "vcpus":1, "port_forwards":[{"guest_port":8080}, {"guest_port":8081}]})
+        );
+    }
+
+    #[test]
+    fn reject_ambiguous_template_or_invalid_port_before_sending() {
+        for args in [
+            vec!["--template", "web", "kernel"],
+            vec!["--template", "web", "--snapshot-dir", "saved"],
+            vec!["--template", ""],
+            vec!["--template", "web", "--port", "0"],
+            vec!["--template", "web", "--port", "65536"],
+            vec!["--port", "8080"],
+        ] {
+            assert!(Cli::try_parse_from(["nanovm", "run"].into_iter().chain(args)).is_err());
+        }
+    }
+
+    #[test]
+    fn preserve_kernel_and_snapshot_run_requests() {
+        for (args, field) in [
+            (vec!["file"], "kernel"),
+            (vec!["--snapshot-dir", "file"], "snapshot_dir"),
+        ] {
+            let cli = Cli::try_parse_from(["nanovm", "run"].into_iter().chain(args)).unwrap();
+            let Command::Run(run) = cli.command else {
+                panic!()
+            };
+            assert_eq!(
+                run.request(),
+                json!({(field):"file", "memory_mib":256, "vcpus":1})
+            );
+        }
+    }
 
     #[test]
     fn parse_id_accepts_raw_u64() {

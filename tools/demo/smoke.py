@@ -1,0 +1,248 @@
+#!/usr/bin/env python3
+"""Authenticated, local-only KVM acceptance for the catalogue templates."""
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import secrets
+import shutil
+import signal
+import socket
+import subprocess
+import time
+from urllib.error import HTTPError, URLError
+from urllib.request import build_opener, HTTPRedirectHandler, ProxyHandler, Request
+
+
+class NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, *args):
+        return None
+
+
+def require(ok, message):
+    if not ok:
+        raise RuntimeError(message)
+
+
+def digest(path):
+    with path.open("rb") as src:
+        return hashlib.file_digest(src, "sha256").hexdigest()
+
+
+def headroom(directory, memory):
+    info = dict(line.split()[:2] for line in Path("/proc/meminfo").read_text().splitlines())
+    available = int(info["MemAvailable:"]) // 1024
+    disk = shutil.disk_usage(directory).free // 2**20
+    print(f"available RAM={available} MiB disk={disk} MiB", flush=True)
+    require(available >= memory + 768 and disk >= memory + 768, "insufficient headroom")
+    pressure = Path("/proc/pressure/memory").read_text().splitlines()
+    full = next(line for line in pressure if line.startswith("full "))
+    require(float(full.split()[1].split("=")[1]) < 5, "host memory pressure")
+
+
+def oom_count():
+    for line in Path("/proc/vmstat").read_text().splitlines():
+        if line.startswith("oom_kill "):
+            return int(line.split()[1])
+    raise RuntimeError("missing OOM counter")
+
+
+def exercise(api, app, memory):
+    vm = api("/vms", "POST", {"template": app, "memory_mib": memory,
+                             "port_forwards": [{"guest_port": 8080}]})
+    golden = vm["id"]
+    api(f"/vms/{golden}/start", "POST")
+
+    def sync_clock(vm_id):
+        deadline = time.monotonic() + 20
+        while True:
+            try:
+                result = api(f"/vms/{vm_id}/exec", "POST", {
+                    "program": "/nanovm/clock", "args": [str(int(time.time()))],
+                    "timeout_ms": 3000})
+            except HTTPError as error:
+                if error.code < 500 or time.monotonic() >= deadline:
+                    raise
+                time.sleep(0.25)
+                continue
+            require(result["exit_code"] == 0, "guest clock failed: " + result["stderr"])
+            if abs(int(result["stdout"]) - int(time.time())) <= 2:
+                return
+            require(time.monotonic() < deadline, "guest clock deadline")
+
+    # Establish the vsock session before taking the time sample. The first
+    # call can spend seconds waiting for the kernel and agent to boot.
+    ready = api(f"/vms/{golden}/exec", "POST", {
+        "program": "/nanovm/busybox", "args": ["true"], "timeout_ms": 3000})
+    require(ready["exit_code"] == 0, "guest agent unavailable")
+    sync_clock(golden)
+
+    def probe(vm_id):
+        data = api(f"/vms/{vm_id}/ports/8080")
+        require(data["app"] == app and data["cheapest"] == "product-0"
+                and data["rows_in_memory"] == 300000, "invalid catalogue")
+        print(f'vm={vm_id} HTTP 200 requests={data["requests_served"]}', flush=True)
+        return data
+
+    def inspect(vm_id):
+        result = api(f"/vms/{vm_id}/exec", "POST", {
+            "program": "/nanovm/busybox", "args": ["sh", "-ec",
+                'pid=$(/nanovm/busybox cat /run/nanovm/app.pid); kill -0 "$pid"; '
+                '/nanovm/busybox grep -Eq "^Uid:[[:space:]]+65534[[:space:]]+65534[[:space:]]" /proc/"$pid"/status; '
+                'echo "$pid"; /nanovm/busybox date +%s; /nanovm/busybox cat /proc/uptime'],
+            "timeout_ms": 3000})
+        require(result["exit_code"] == 0, "guest app process missing")
+        pid, epoch, uptime, _ = result["stdout"].split()
+        print(f"vm={vm_id} pid={pid} uid=65534 guest_epoch={epoch} host_epoch={int(time.time())} uptime={uptime}")
+        require(abs(int(epoch) - int(time.time())) <= 2, "guest wall clock drift")
+        return pid, float(uptime)
+
+    deadline = time.monotonic() + 45
+    while True:
+        try:
+            probe(golden)
+            break
+        except (HTTPError, URLError, TimeoutError) as exc:
+            if isinstance(exc, HTTPError) and exc.code < 500:
+                raise
+            if time.monotonic() >= deadline:
+                raise RuntimeError("golden readiness deadline") from exc
+            time.sleep(0.25)
+    pid, uptime = inspect(golden)
+    seed = probe(golden)["requests_served"]
+    snap = api(f"/vms/{golden}/snapshot", "POST")["id"]
+    ids, tokens = set(), set()
+    expected = {golden: seed + 1}
+    for count in (1, 2):
+        fork = api(f"/snapshots/{snap}/fork", "POST")["vm"]["id"]
+        require(fork not in expected, "reused VM id")
+        identity = bytes(api(f"/vms/{fork}/files?path=/run/nanovm/fork_id")["content"]).strip()
+        require(identity and identity not in ids, "missing or reused fork id")
+        ids.add(identity)
+        sync_clock(fork)
+        for i in range(count):
+            response = probe(fork)
+            require(response["requests_served"] == seed + i + 1, "snapshot state mismatch")
+            require(response["token"] and response["token"] not in tokens, "reused token")
+            tokens.add(response["token"])
+        child_pid, now = inspect(fork)
+        require(child_pid == pid and now >= uptime, "process or monotonic clock regressed")
+        expected[fork] = seed + count + 1
+    visible = [row["id"] for row in api("/vms")["vms"]]
+    require(sorted(visible) == sorted(expected), "fleet listing lost instance identity")
+    for vm_id, value in expected.items():
+        require(probe(vm_id)["requests_served"] == value, "copies share mutable state")
+    print("two distinct fork IDs, inherited state and independent mutations verified")
+
+
+def kill_private_group(server):
+    try:
+        os.killpg(server.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        return False
+    return True
+
+
+def shutdown(server, grace=15):
+    # The server starts its own session. Only its private group belongs
+    # to this run, including workers that might be stuck during teardown.
+    if server.poll() is None:
+        server.terminate()
+    try:
+        code = server.wait(timeout=grace)
+    except subprocess.TimeoutExpired as exc:
+        kill_private_group(server)
+        server.wait(timeout=5)
+        raise RuntimeError("server shutdown deadline exceeded") from exc
+    # Even a successful session leader can leave a running worker behind.
+    leftovers = kill_private_group(server)
+    require(code == 0, "server failed, inspect server.log")
+    require(not leftovers, "server left workers running after shutdown")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("output", type=Path)
+    parser.add_argument("app", choices=["python", "node"])
+    parser.add_argument("--kernel", type=Path, required=True)
+    parser.add_argument("--archive", type=Path, required=True)
+    for name, default in (("server", "control-plane"), ("jailer", "jailer"), ("worker", "vmm-child")):
+        parser.add_argument("--" + name, type=Path, default=Path("target/release/nanovm-" + default))
+    args = parser.parse_args()
+    root = args.output.absolute()
+    root.mkdir(mode=0o700)
+    memory = 384 if args.app == "python" else 640
+    initial_oom = oom_count()
+    headroom(root, memory)
+    run_private(args, memory, "initramfs", exercise, initial_oom)
+
+
+def run_private(args, memory, kind, exercise, initial_oom):
+    """Use the caller's private, newly created run directory."""
+    root = args.output.absolute()
+    registry = root / "templates.json"
+    registry.write_text(json.dumps({"version": 2, "templates": [{
+        "name": args.app, "visibility": "public", "rootfs_kind": kind,
+        "kernel": str(args.kernel.resolve()), "kernel_sha256": digest(args.kernel),
+        "rootfs": str(args.archive.resolve()), "rootfs_sha256": digest(args.archive),
+        "cmdline": "console=ttyS0,115200 panic=1 rdinit=/init"
+    }]}, indent=2))
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        addr = "127.0.0.1:" + str(sock.getsockname()[1])
+    token = secrets.token_hex(24)
+    env = dict(PATH=os.defpath, NANOVM_CONTROL_PLANE_ADDR=addr,
+               NANOVM_BACKEND="fleet", NANOVM_API_TOKENS="local:" + token + "@admin",
+               NANOVM_FLEET_JAILER_BINARY=str(args.jailer.resolve(strict=True)),
+               NANOVM_FLEET_VMM_CHILD_BINARY=str(args.worker.resolve(strict=True)),
+               NANOVM_FLEET_SOCKET_DIR=str(root / "ipc"),
+               NANOVM_FLEET_SNAPSHOT_ROOT=str(root / "snapshots"),
+               NANOVM_TEMPLATES_PATH=str(registry), NANOVM_TEMPLATE_IMAGE_VERIFY="1",
+               NANOVM_TIMING="1", NANOVM_SERIAL_STDERR="1")
+    opener = build_opener(ProxyHandler({}), NoRedirect())
+    start = time.monotonic()
+    log = root / "server.log"
+
+    def api(path, method="GET", body=None, *, raw_http=False, timeout=25):
+        headers = {"Authorization": "Bearer " + token, "Content-Type": "application/json"}
+        data = json.dumps(body).encode() if body is not None and not isinstance(body, bytes) else None
+        if isinstance(body, bytes):
+            headers["Content-Type"] = "application/x-www-form-urlencoded"
+            data = body
+        request = Request("http://" + addr + "/v1" + path, data, headers, method=method)
+        with opener.open(request, timeout=timeout) as response:
+            print(f"{time.monotonic()-start:.3f}s {method} {path} {response.status}", flush=True)
+            if "/ports/" in path:
+                require(response.status == 200, "expected HTTP 200")
+            raw = response.read()
+            if raw_http:
+                return raw
+            return json.loads(raw) if raw else None
+
+    with log.open("xb") as output:
+        server = subprocess.Popen([args.server], env=env, stdout=output,
+                                  stderr=output, start_new_session=True)
+        try:
+            while b"nanovm-control-plane listening" not in log.read_bytes():
+                require(server.poll() is None and time.monotonic() - start < 10, "server startup failed")
+                time.sleep(0.05)
+            try:
+                exercise(api, args.app, memory)
+            finally:
+                # Only this freshly started private server belongs to the trial.
+                for kind in ("snapshots", "vms"):
+                    for item in api("/" + kind)[kind]:
+                        api(f"/{kind}/{item['id']}", "DELETE")
+                    require(not api("/" + kind)[kind], "cleanup failed for " + kind)
+        finally:
+            shutdown(server)
+    for name in ("ipc", "snapshots"):
+        require(not list((root / name).glob("*")), f"remaining {name}")
+    require(oom_count() == initial_oom, "host OOM during trial")
+    print(f"PASS {args.app} with cleanup in {time.monotonic()-start:.3f}s")
+
+
+if __name__ == "__main__":
+    signal.signal(signal.SIGTERM, signal.default_int_handler)
+    main()
