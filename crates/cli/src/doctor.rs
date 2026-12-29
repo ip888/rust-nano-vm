@@ -40,6 +40,17 @@ pub(super) fn run(options: &Options) -> ExitCode {
             }
         }
     }
+    match linux::cgroup_memory() {
+        Ok(Some(mib)) => match linux::capacity(mib, options.memory_mib) {
+            Ok(detail) => println!("PASS Visible cgroup v2  {detail}"),
+            Err(detail) => {
+                eprintln!("FAIL Visible cgroup v2  {detail}");
+                passed = false;
+            }
+        },
+        Ok(None) => println!("INFO No visible cgroup v2 memory.max limit"),
+        Err(reason) => eprintln!("WARN Cgroup memory headroom unknown ({reason})"),
+    }
     if std::fs::metadata("/dev/kvm").is_ok_and(|m| m.permissions().mode() & 0o002 != 0) {
         eprintln!("WARN /dev/kvm is world-writable. Review device access on shared hosts.");
     }
@@ -66,7 +77,7 @@ mod linux {
         Ok(format!("/dev/kvm API {version}"))
     }
 
-    fn capacity(available: u64, memory: u32) -> Result<String, String> {
+    pub(super) fn capacity(available: u64, memory: u32) -> Result<String, String> {
         let required = u64::from(memory) + 768;
         let detail =
             format!("{available} MiB available, {required} MiB requested including reserve");
@@ -88,6 +99,63 @@ mod linux {
         let info = std::fs::read_to_string("/proc/meminfo").map_err(|e| e.to_string())?;
         let available = available_mib(&info).ok_or("missing MemAvailable in /proc/meminfo")?;
         capacity(available, memory)
+    }
+
+    // A limit may be set on the container, a parent slice, or both.
+    // Each parent's current usage includes siblings, so compare headroom
+    // at each level instead of subtracting leaf usage from the lowest max.
+    fn cgroup_headroom(
+        membership: &str,
+        read: impl Fn(&Path) -> std::io::Result<String>,
+    ) -> Result<Option<u64>, String> {
+        let path = membership
+            .lines()
+            .find_map(|line| line.strip_prefix("0::"))
+            .ok_or("no unified cgroup entry")?;
+        let relative = Path::new(path)
+            .strip_prefix("/")
+            .map_err(|_| "invalid cgroup path")?;
+        if relative
+            .components()
+            .any(|part| !matches!(part, std::path::Component::Normal(_)))
+        {
+            return Err("cgroup path is outside the visible hierarchy".into());
+        }
+        let mut available: Option<u64> = None;
+        for level in relative.ancestors() {
+            let maximum = match read(&level.join("memory.max")) {
+                Ok(value) => value,
+                // The real hierarchy root normally exposes no memory.max.
+                Err(e)
+                    if level.as_os_str().is_empty() && e.kind() == std::io::ErrorKind::NotFound =>
+                {
+                    continue
+                }
+                Err(e) => return Err(format!("cannot read memory.max ({e})")),
+            };
+            if maximum.trim() == "max" {
+                continue;
+            }
+            let limit: u64 = maximum.trim().parse().map_err(|_| "invalid memory.max")?;
+            let usage: u64 = read(&level.join("memory.current"))
+                .map_err(|e| format!("cannot read memory.current ({e})"))?
+                .trim()
+                .parse()
+                .map_err(|_| "invalid memory.current")?;
+            let free = limit.saturating_sub(usage);
+            available = Some(available.map_or(free, |prior| prior.min(free)));
+        }
+        Ok(available.map(|bytes| bytes / (1024 * 1024)))
+    }
+
+    pub(super) fn cgroup_memory() -> Result<Option<u64>, String> {
+        let root = Path::new("/sys/fs/cgroup");
+        if !root.join("cgroup.controllers").is_file() {
+            return Err("cannot inspect the cgroup v2 mount at /sys/fs/cgroup".into());
+        }
+        let membership = std::fs::read_to_string("/proc/self/cgroup")
+            .map_err(|e| format!("cannot read cgroup membership ({e})"))?;
+        cgroup_headroom(&membership, |file| std::fs::read_to_string(root.join(file)))
     }
 
     fn check_storage(kind: u32, files: u64, available: u64) -> Result<(), &'static str> {
@@ -144,6 +212,55 @@ mod linux {
             assert!(capacity(1152, 384).is_ok());
             assert!(capacity(1151, 384).is_err());
             assert!(capacity(2048, u32::MAX).is_err());
+        }
+
+        #[test]
+        fn checks_usage_at_every_visible_level() {
+            let free = cgroup_headroom("0::/slice/child\n", |path| {
+                let bytes: u64 = match path.to_str().unwrap() {
+                    "slice/child/memory.max" => 3000,
+                    "slice/child/memory.current" => 200,
+                    "slice/memory.max" => 4000,
+                    "slice/memory.current" => 3000,
+                    "memory.max" => return Ok("max\n".into()),
+                    other => panic!("unexpected read {other}"),
+                };
+                Ok((bytes * 1024 * 1024).to_string())
+            })
+            .unwrap();
+            assert_eq!(free, Some(1000));
+        }
+
+        #[test]
+        fn handles_root_limits_unbounded_and_over_limit_usage() {
+            let free = cgroup_headroom("0::/", |path| {
+                Ok(if path.ends_with("memory.max") {
+                    "4096".into()
+                } else {
+                    "4097".into()
+                })
+            })
+            .unwrap();
+            assert_eq!(free, Some(0));
+            assert_eq!(
+                cgroup_headroom("0::/leaf", |_| Ok("max".into())).unwrap(),
+                None
+            );
+            assert_eq!(
+                cgroup_headroom("0::/", |_| Err(std::io::ErrorKind::NotFound.into())).unwrap(),
+                None
+            );
+        }
+
+        #[test]
+        fn refuses_hidden_paths_and_bad_counters() {
+            for path in ["1:memory:/v1", "0::relative", "0::/../outside"] {
+                assert!(cgroup_headroom(path, |_| panic!("unexpected read")).is_err());
+            }
+            assert!(cgroup_headroom("0::/a", |_| Ok("bogus".into())).is_err());
+            assert!(
+                cgroup_headroom("0::/a", |_| Err(std::io::ErrorKind::NotFound.into())).is_err()
+            );
         }
 
         #[test]
