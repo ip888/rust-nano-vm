@@ -1,6 +1,6 @@
 //! Compare complete, independent batches at observed case counts only.
 use serde::{Deserialize, Serialize};
-use std::io::Read;
+use std::io::{self, Read, Write};
 use std::path::Path;
 use std::process::ExitCode;
 
@@ -133,12 +133,17 @@ fn analyze(path: &Path) -> Result<String, String> {
     serde_json::to_string_pretty(&compare(evidence)?).map_err(|e| e.to_string())
 }
 
+fn write_report(mut output: impl Write, report: &str) -> io::Result<()> {
+    writeln!(output, "{report}")?;
+    output.flush()
+}
+
 pub(super) fn run(path: &Path) -> ExitCode {
-    match analyze(path) {
-        Ok(report) => {
-            println!("{report}");
-            ExitCode::SUCCESS
-        }
+    match analyze(path).and_then(|report| {
+        write_report(io::stdout().lock(), &report)
+            .map_err(|err| format!("cannot write report: {err}"))
+    }) {
+        Ok(()) => ExitCode::SUCCESS,
         Err(reason) => {
             eprintln!("nanovm analyze: {reason}");
             ExitCode::FAILURE
@@ -149,18 +154,46 @@ pub(super) fn run(path: &Path) -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn report_propagates_write_and_flush_errors() {
+        struct FailsOnFlush;
+        impl Write for FailsOnFlush {
+            fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+                Ok(data.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Err(io::ErrorKind::BrokenPipe.into())
+            }
+        }
+        assert_eq!(
+            write_report(&mut [0u8; 1][..], "{}").unwrap_err().kind(),
+            io::ErrorKind::WriteZero
+        );
+        assert_eq!(
+            write_report(FailsOnFlush, "{}").unwrap_err().kind(),
+            io::ErrorKind::BrokenPipe
+        );
+        let mut out = Vec::new();
+        write_report(&mut out, "{}").unwrap();
+        assert_eq!(out, b"{}\n");
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
-    fn rejects_a_pipe_without_waiting_for_a_writer() {
-        use std::os::fd::AsRawFd;
+    fn rejects_a_named_fifo_without_waiting_for_a_writer() {
         use std::sync::mpsc;
         use std::time::Duration;
-        let (reader, writer) = std::io::pipe().unwrap();
-        drop(writer);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("evidence.fifo");
+        assert!(std::process::Command::new("mkfifo")
+            .arg(&path)
+            .status()
+            .unwrap()
+            .success());
         let (tx, rx) = mpsc::channel();
         let worker = std::thread::spawn(move || {
-            let path = format!("/proc/self/fd/{}", reader.as_raw_fd());
-            tx.send(analyze(Path::new(&path))).unwrap();
+            tx.send(analyze(&path)).unwrap();
         });
         let result = rx.recv_timeout(Duration::from_secs(2)).unwrap();
         worker.join().unwrap();
