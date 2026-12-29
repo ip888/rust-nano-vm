@@ -131,3 +131,33 @@ backing file, so step 2 is sufficient.
   release artefacts (above). That path covers "did Anthropic / the
   nanovm maintainers build this binary?"; this path covers "has
   this per-tenant runtime artefact been tampered with on disk?".
+
+## Linux x86-64 KVM bundle
+
+For archives produced by the updated release workflow, verify the outer
+tarball checksum from a trusted source before extraction. Use an empty
+directory. From inside the extracted Linux x86-64 directory, run:
+
+```sh
+sha256sum --check --strict SHA256SUMS
+./nanovm --help
+./nanovm-vmm-child --help
+./nanovm-jailer --help
+```
+
+The inner manifest checks file integrity. It cannot authenticate an
+untrusted archive. The release workflow generates its SPDX inventory
+after adding the following files to the CLI and control plane:
+
+- `nanovm-vmm-child` built with the production KVM and smoltcp features
+- `nanovm-jailer` for launching the isolated worker
+- `guest/nanovm-agent`, the static musl guest binary to include in the
+  initramfs. Do not start it on the host.
+- `tools/kernel/build-tiny-kernel.sh` and its configuration fragments
+
+To build the JVM kernel locally, install the build dependencies listed in
+the script, then run `KERNEL_PROFILE=jvm tools/kernel/build-tiny-kernel.sh`.
+The builder verifies the Linux source tarball. The bundle excludes kernel
+binaries, container layers, the JDK and application images. These have
+separate provenance and licensing requirements. Older archives and other
+architectures can contain only the control plane and CLI.

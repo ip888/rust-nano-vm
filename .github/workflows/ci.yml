@@ -122,6 +122,8 @@ jobs:
           key: ${{ runner.os }}-cargo-test-${{ hashFiles('**/Cargo.lock', 'rust-toolchain.toml') }}
           restore-keys: |
             ${{ runner.os }}-cargo-test-
+      - name: Verify Linux KVM release staging with fixtures
+        run: bash scripts/test-stage-kvm-runtime.sh
       - name: cargo build
         run: cargo build --workspace --locked
       - name: cargo test
