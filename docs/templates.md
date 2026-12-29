@@ -160,6 +160,36 @@ the service. A running VM can still be waiting for the service to start.
 Specify memory and CPU counts appropriate for the guest. The CLI defaults
 to 256 MiB and one vCPU.
 
+## Select a registered OCI image
+
+An operator can label an existing, verified version 2 initramfs template
+with the exact OCI reference used to build its guest. For example, add
+this field to the template, substituting the manifest digest you recorded
+during import.
+
+```json
+{"labels": {"oci.image": "registry.example.org/team/catalogue@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}
+```
+
+Use the same reference when starting the service.
+
+```sh
+nanovm run --image registry.example.org/team/catalogue@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa \
+  --memory-mib 384 --port 8080
+```
+
+The CLI lists visible templates, requires exactly one matching label and
+sends that template name to the normal VM creation endpoint. Supported
+boot modes are `initramfs` and `initramfs+fork-hook`. Missing or duplicate
+matches, legacy entries and tag-only references fail before VM creation.
+
+This is a registry lookup. There is no image pull or automatic conversion.
+The operator vouches for the association between the OCI manifest and
+the guest archive. The server verifies the kernel and archive hashes on
+load. Keep template names immutable and consistent across replicas since
+lookup and launch are separate requests. Use `--template` to select a
+specific registered variant when several share an image.
+
 ## Reloading
 
 Phase 1 has no live-reload endpoint; a `SIGHUP`-driven reload is on
