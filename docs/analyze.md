@@ -17,6 +17,8 @@ wall time in integer microseconds. Charge all one-time work to `setup_us`,
 including boot, warming and snapshot creation when applicable. Put the
 full duration of each test, including provisioning, readiness, required
 state checks and per-test cleanup, into `cases_us` in execution order.
+Each case must take at least one microsecond. If your timer rounds a case to
+zero, measure a longer operation. Setup and cleanup may be zero.
 Include shared teardown in `cleanup_us`. Keep shared setup and teardown
 out of the per-case numbers. Use sequential cases. Summing overlapping
 parallel tests would overstate wall time.
