@@ -112,15 +112,56 @@ for await (const frame of nv.execStream(42, { program: "bash", args: ["-c", "for
 
 ### Named templates
 
+**Mock backend lifecycle example.** The sample registry (`deploy/templates/templates.sample.json`)
+defines one public block template, `alpine-base`. The example assumes the
+operator has installed its kernel and root filesystem and configured
+`NANOVM_TEMPLATES_PATH`. A server without a registry returns an empty list.
+The sample's Firecracker ELF `vmlinux` is incompatible with the KVM
+backend's bzImage loader.
+
+For real KVM, follow the repository's `tools/demo/README.md` to configure
+a trusted version 2 initramfs template with a matching bzImage. Use that
+template's name, memory, forwarded ports and readiness procedure. The
+Python catalogue, for example, needs 384 MiB, port 8080 and an initial
+clock update before it serves requests.
+
+The registry returns `public` for shared templates and `org` for templates
+visible only to their owning organization. Older servers can omit `rootfs_kind`.
+For `initramfs` and `initramfs+fork-hook`, leave `kernel`, `rootfs`, `cmdline`
+and `snapshot_dir` unset. Both archive modes require a version 2 registry
+and verified kernel and archive hashes. The sample uses version 1.
+For `initramfs+fork-hook` the guest must acknowledge each fork with its
+matching fork ID within 60 seconds. The fork fails if the acknowledgment
+is missing or stale, even when the parent started successfully.
+
+The SDK waits 30 seconds by default for response headers. For hooked
+forks, set `timeoutMs` on the client, for example
+`new NanoVM({ baseUrl, apiToken, timeoutMs: 120_000 })`. This allows
+120 seconds for the fetch to return headers. Choose a timeout that covers
+the server's full 60-second acknowledgment window plus restore and
+network overhead. A timed-out fork can still succeed. A child absent
+from the current VM inventory may appear later. Retry only after
+confirming that the original request failed. If the outcome remains
+unknown, avoid an automatic retry that could create a second VM.
+
 ```ts
 const templates = await nv.listTemplates();
-for (const t of templates) console.log(t.name, t.description, t.visibility);
+for (const t of templates) console.log(t.name, t.description, t.visibility, t.rootfs_kind);
 
-const vm = await nv.createVm({ template: "python-3.12", memory_mib: 2048 });
+const sample = await nv.getTemplate("alpine-base");
+const vm = await nv.createVm({ template: sample.name, memory_mib: 128 });
+try {
+  await nv.startVm(vm.id);
+} finally {
+  await nv.destroyVm(vm.id);
+}
 ```
 
-Unknown or out-of-tenancy template names return `NotFoundError` (never
-`AuthError`), so callers can't probe other orgs' template inventories.
+This example requests a start and then destroys the VM. It does not wait
+for an application to become ready. Looking up an unknown or inaccessible
+name raises `NotFoundError` (404). Creation requires a developer or
+administrator. A viewer receives `AuthError` (403). Authorization, VM
+capacity and budget checks can reject creation before template lookup.
 
 ### Cancellation
 

@@ -42,7 +42,7 @@ jobs:
       - name: Ruff
         run: ruff check src tests
       - name: Mypy
-        run: mypy src
+        run: mypy src tests/template_types.py
       - name: Pytest
         run: pytest -q
       - name: Build wheel

@@ -299,11 +299,11 @@ def test_list_and_get_template() -> None:
     body = {
         "templates": [
             {
-                "name": "python-3.12",
+                "name": "python-3-12",
                 "description": "Default Python sandbox",
                 "visibility": "public",
                 "kernel": "/kernels/bzImage",
-                "rootfs": "/rootfs/python-3.12.img",
+                "rootfs": "/rootfs/python-3-12.img",
                 "cmdline": "console=ttyS0 reboot=k panic=1",
                 "default_vcpus": 2,
                 "default_memory_mib": 1024,
@@ -319,18 +319,39 @@ def test_list_and_get_template() -> None:
     with NanoVM("http://example", api_token="t", transport=_mock(list_handler)) as nv:
         ts = nv.list_templates()
     assert len(ts) == 1
-    assert ts[0].name == "python-3.12"
+    assert ts[0].name == "python-3-12"
     assert ts[0].visibility == "public"
+    assert ts[0].rootfs_kind is None
     assert ts[0].default_vcpus == 2
     assert ts[0].labels == {"lang": "python"}
 
     def get_handler(request: httpx.Request) -> httpx.Response:
-        assert str(request.url).endswith("/v1/templates/python-3.12")
+        assert str(request.url).endswith("/v1/templates/python-3-12")
         return httpx.Response(200, json=body["templates"][0])
 
     with NanoVM("http://example", api_token="t", transport=_mock(get_handler)) as nv:
-        t = nv.get_template("python-3.12")
+        t = nv.get_template("python-3-12")
     assert t.description == "Default Python sandbox"
+
+
+@pytest.mark.parametrize("kind", ["block", "initramfs", "initramfs+fork-hook"])
+async def test_org_template(kind: str) -> None:
+    template = {
+        "name": "team", "description": "", "visibility": "org", "rootfs_kind": kind,
+        "kernel": "/kernel", "rootfs": "/rootfs", "cmdline": "",
+    }
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/templates":
+            return httpx.Response(200, json={"templates": [template]})
+        assert request.url.path == "/v1/templates/team"
+        return httpx.Response(200, json=template)
+
+    async with AsyncNanoVM("http://example", transport=_mock(handler)) as nv:
+        item = await nv.get_template("team")
+        assert item.visibility == "org"
+        assert item.rootfs_kind == kind
+        assert await nv.list_templates() == [item]
 
 
 def test_create_vm_sends_template() -> None:
@@ -344,8 +365,8 @@ def test_create_vm_sends_template() -> None:
         )
 
     with NanoVM("http://example", api_token="t", transport=_mock(handler)) as nv:
-        nv.create_vm(CreateVmRequest(template="python-3.12", vcpus=4))
-    assert bodies[0] == {"template": "python-3.12", "vcpus": 4}
+        nv.create_vm(CreateVmRequest(template="python-3-12", vcpus=4))
+    assert bodies[0] == {"template": "python-3-12", "vcpus": 4}
 
 
 def test_start_stop_vm_handle_204_no_content() -> None:

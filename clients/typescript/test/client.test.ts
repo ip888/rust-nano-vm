@@ -257,11 +257,11 @@ describe("NanoVM client", () => {
 
   it("listTemplates + getTemplate round-trip", async () => {
     const tmpl = {
-      name: "python-3.12",
+      name: "python-3-12",
       description: "Default Python sandbox",
       visibility: "public" as const,
       kernel: "/kernels/bzImage",
-      rootfs: "/rootfs/python-3.12.img",
+      rootfs: "/rootfs/python-3-12.img",
       cmdline: "console=ttyS0 reboot=k panic=1",
       default_vcpus: 2,
       default_memory_mib: 1024,
@@ -275,11 +275,29 @@ describe("NanoVM client", () => {
     const nv = new NanoVM({ baseUrl: "http://example", apiToken: "t", fetch: fn });
     const list = await nv.listTemplates();
     assert.equal(list.length, 1);
-    assert.equal(list[0]!.name, "python-3.12");
-    const t = await nv.getTemplate("python-3.12");
+    assert.equal(list[0]!.name, "python-3-12");
+    const t = await nv.getTemplate("python-3-12");
     assert.equal(t.default_vcpus, 2);
+    assert.equal(t.rootfs_kind, undefined);
     assert.equal(calls[0]!.url, "http://example/v1/templates");
-    assert.equal(calls[1]!.url, "http://example/v1/templates/python-3.12");
+    assert.equal(calls[1]!.url, "http://example/v1/templates/python-3-12");
+  });
+
+  it("retains org visibility and boot mode in list and get", async () => {
+    for (const kind of ["block", "initramfs", "initramfs+fork-hook"]) {
+      const template = {
+        name: "team", description: "", visibility: "org", rootfs_kind: kind,
+        kernel: "/kernel", rootfs: "/rootfs", cmdline: "",
+      };
+      const { fn } = fakeFetch(({ url }) => jsonResponse(200,
+        url.endsWith("/templates") ? { templates: [template] } : template,
+      ));
+      const nv = new NanoVM({ baseUrl: "http://example", fetch: fn });
+      const item = await nv.getTemplate("team");
+      assert.equal(item.visibility, "org");
+      assert.equal(item.rootfs_kind, kind);
+      assert.deepEqual(await nv.listTemplates(), [item]);
+    }
   });
 
   it("createVm forwards template", async () => {
@@ -287,8 +305,8 @@ describe("NanoVM client", () => {
       jsonResponse(200, { id: 1, display: "vm-1", state: "created", endpoints: [] }),
     );
     const nv = new NanoVM({ baseUrl: "http://example", apiToken: "t", fetch: fn });
-    await nv.createVm({ template: "python-3.12", vcpus: 4 });
-    assert.deepEqual(JSON.parse(calls[0]!.body!), { template: "python-3.12", vcpus: 4 });
+    await nv.createVm({ template: "python-3-12", vcpus: 4 });
+    assert.deepEqual(JSON.parse(calls[0]!.body!), { template: "python-3-12", vcpus: 4 });
   });
 
   it("startVm / stopVm handle 204 No Content", async () => {

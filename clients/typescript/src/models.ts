@@ -30,22 +30,25 @@ export interface CreateVmRequest {
   net_backend?: NetBackend;
   port_forwards?: PortForward[];
   /**
-   * Named sandbox template. The server resolves it to concrete
-   * kernel/rootfs/cmdline before dispatch; an explicit `kernel` or
-   * `rootfs` on the same request still wins. Unknown or out-of-tenancy
-   * names return `NotFoundError` (never `AuthError`) so callers can't
-   * probe other orgs' template inventories.
+   * For either initramfs kind, omit `kernel`, `rootfs`, `cmdline` and
+   * `snapshot_dir`. The server selects the boot files. A viewer receives
+   * `AuthError` (403) before template lookup. Capacity and budget checks
+   * also precede lookup. Unknown and inaccessible names both resolve to
+   * `NotFoundError` (404) at lookup.
    */
   template?: string;
 }
 
-export type TemplateVisibility = "public" | "private";
+export type TemplateVisibility = "public" | "org";
+export type RootfsKind = "block" | "initramfs" | "initramfs+fork-hook";
 
 /** One entry of the control-plane template registry. */
 export interface Template {
   name: string;
   description: string;
   visibility: TemplateVisibility;
+  /** Absent on servers predating the v2 registry. */
+  rootfs_kind?: RootfsKind;
   kernel: string;
   rootfs: string;
   cmdline: string;

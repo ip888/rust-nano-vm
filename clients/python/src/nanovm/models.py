@@ -49,11 +49,11 @@ class CreateVmRequest:
     Every field is optional so callers can lean on server-side defaults
     (``memory_mib=128``, ``vcpus=1``, ``net_backend=mock``).
 
-    ``template`` names a sandbox template that resolves on the server to
-    concrete kernel/rootfs/cmdline. An explicit ``kernel`` or ``rootfs`` on
-    the request still wins. Unknown or out-of-tenancy template names
-    resolve to 404 (:class:`NotFoundError`), never 403, so callers can't
-    probe other orgs' template inventories.
+    For either initramfs template kind, omit ``kernel``, ``rootfs``,
+    ``cmdline`` and ``snapshot_dir``. The server selects the boot files.
+    A viewer cannot create VMs and receives 403 before template lookup.
+    Capacity and budget checks also precede lookup. At lookup, unknown
+    and inaccessible names both resolve to 404 (:class:`NotFoundError`).
     """
 
     vcpus: Optional[int] = None
@@ -470,7 +470,8 @@ EnvPair = Tuple[str, str]
 # ----------------------------------------------------------- templates
 
 
-TemplateVisibility = Literal["public", "private"]
+TemplateVisibility = Literal["public", "org"]
+RootfsKind = Literal["block", "initramfs", "initramfs+fork-hook"]
 
 
 @dataclass
@@ -480,7 +481,7 @@ class Template:
     Returned by ``GET /v1/templates`` and ``GET /v1/templates/{name}``.
     Only ``name``, ``description``, ``visibility``, ``kernel``, ``rootfs``,
     and ``cmdline`` are guaranteed by the server; the rest are present
-    only when the template overrides them.
+    on newer servers or when the template overrides them.
     """
 
     name: str
@@ -493,6 +494,7 @@ class Template:
     default_memory_mib: Optional[int] = None
     base_snapshot_id: Optional[int] = None
     labels: dict[str, str] = field(default_factory=dict)
+    rootfs_kind: Optional[RootfsKind] = None
 
     @classmethod
     def _from_dict(cls, d: Mapping[str, Any]) -> "Template":
@@ -511,4 +513,5 @@ class Template:
             default_memory_mib=_opt(d, "default_memory_mib"),
             base_snapshot_id=_opt(d, "base_snapshot_id"),
             labels=dict(d.get("labels", {})),
+            rootfs_kind=_opt(d, "rootfs_kind"),
         )

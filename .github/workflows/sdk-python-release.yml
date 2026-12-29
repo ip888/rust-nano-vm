@@ -71,7 +71,7 @@ jobs:
           python -m pip install --upgrade pip build
           pip install -e '.[dev]'
           ruff check src tests
-          mypy src
+          mypy src tests/template_types.py
           pytest -q
       - name: Build
         run: python -m build --sdist --wheel
