@@ -147,7 +147,7 @@ export function AssessmentLeadForm({ webhookConfigured }: Props) {
       />
       <label className="flex items-start gap-3 text-sm leading-relaxed text-[var(--color-fg-dim)]">
         <input
-          className="mt-1"
+          className="size-6 shrink-0"
           type="checkbox"
           name="optIn"
           required
