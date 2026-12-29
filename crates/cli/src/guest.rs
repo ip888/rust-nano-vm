@@ -265,17 +265,32 @@ mod tests {
     #[test]
     fn only_retries_transient_agent_startup_errors() {
         // The final status must be returned immediately, not retried.
-        assert!(check_requests(&[500, 503, 401], true)
+        assert!(check_requests(&[500, 503, 401], Some("echo"))
             .unwrap_err()
             .contains("401"));
-        assert!(check_requests(&[400], true).unwrap_err().contains("400"));
+        assert!(check_requests(&[400], Some("echo"))
+            .unwrap_err()
+            .contains("400"));
     }
 
     fn check_statuses(statuses: &'static [u16]) -> Result<(), String> {
-        check_requests(statuses, false)
+        check_requests(statuses, None)
     }
 
-    fn check_requests(statuses: &'static [u16], clock: bool) -> Result<(), String> {
+    #[test]
+    fn sets_and_checks_guest_epoch_before_http() {
+        check_requests(&[500, 200, 200, 200], Some("echo")).unwrap();
+        for bad in ["", "0", "-1", "not a time", "18446744073709551616"] {
+            let error = check_requests(&[200, 200], Some(bad)).unwrap_err();
+            assert!(error.contains("catalogue clock check failed"), "{error}");
+        }
+    }
+
+    fn check_requests(
+        statuses: &'static [u16],
+        sample: Option<&'static str>,
+    ) -> Result<(), String> {
+        let clock = sample.is_some();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let client = Client::new(
             format!("http://{}", listener.local_addr().unwrap()),
@@ -284,6 +299,7 @@ mod tests {
         listener.set_nonblocking(true).unwrap();
         let server = std::thread::spawn(move || {
             let deadline = Instant::now() + Duration::from_secs(7);
+            let mut execs = 0;
             for status in statuses {
                 let mut socket = loop {
                     match listener.accept() {
@@ -304,7 +320,8 @@ mod tests {
                 let mut reader = BufReader::new(&socket);
                 let mut first = String::new();
                 reader.read_line(&mut first).unwrap();
-                let expected = if clock {
+                let is_exec = clock && execs < 2;
+                let expected = if is_exec {
                     "POST /v1/vms/42/exec HTTP/1.1"
                 } else {
                     "GET /v1/vms/42/ports/8080/ready HTTP/1.1"
@@ -318,7 +335,8 @@ mod tests {
                     .map(|l| l.to_ascii_lowercase())
                     .collect();
                 assert!(headers.iter().any(|l| l == "authorization: bearer test"));
-                if clock {
+                let mut reply = String::new();
+                if is_exec {
                     let len = headers
                         .iter()
                         .find_map(|l| l.strip_prefix("content-length: "))
@@ -326,9 +344,31 @@ mod tests {
                     let mut body = vec![0; len.parse().unwrap()];
                     reader.read_exact(&mut body).unwrap();
                     let command: serde_json::Value = serde_json::from_slice(&body).unwrap();
-                    assert_eq!(command["program"], "/nanovm/busybox");
+                    assert_eq!(command["args"].as_array().unwrap().len(), 1);
+                    let arg = command["args"][0].as_str().unwrap();
+                    let stdout = if execs == 0 {
+                        assert_eq!(command["program"], "/nanovm/busybox");
+                        assert_eq!(arg, "true");
+                        ""
+                    } else {
+                        assert_eq!(command["program"], "/nanovm/clock");
+                        let epoch = arg.parse::<u64>().unwrap();
+                        let now = SystemTime::now()
+                            .duration_since(UNIX_EPOCH)
+                            .unwrap()
+                            .as_secs();
+                        assert!(epoch.abs_diff(now) <= 2);
+                        match sample.unwrap() {
+                            "echo" => arg,
+                            bad => bad,
+                        }
+                    };
+                    if *status == 200 {
+                        execs += 1;
+                        reply = json!({"exit_code": 0, "stdout": stdout}).to_string();
+                    }
                 }
-                write!(socket, "HTTP/1.1 {status} Response\r\nLocation: /other\r\nConnection: close\r\nContent-Length: 0\r\n\r\n").unwrap();
+                write!(socket, "HTTP/1.1 {status} Response\r\nLocation: /other\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{reply}",reply.len()).unwrap();
             }
         });
         let result = probe(
