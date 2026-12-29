@@ -53,6 +53,7 @@ use crate::audit;
 use crate::auth;
 use crate::auth::{require_role, OrgId, Role};
 use crate::error::ApiError;
+use crate::metrics::ForkUsage;
 use crate::ownership::OwnershipMap;
 use crate::request_id;
 use crate::time::rfc3339_now;
@@ -64,15 +65,6 @@ struct VmEndpointState {
     active: bool,
     cancel: Arc<tokio_util::sync::CancellationToken>,
     operation: Arc<tokio::sync::Mutex<()>>,
-}
-
-/// Per-token fork usage — the basis for usage-based billing on the fork API.
-#[derive(Debug, Default, Clone, Copy)]
-pub struct ForkUsage {
-    /// Number of successful forks this token has performed.
-    pub count: u64,
-    /// Total wall-time (ms) spent restoring those forks.
-    pub total_ms: u64,
 }
 
 /// Shared state plumbed into every handler.
@@ -1652,8 +1644,7 @@ async fn fork_snapshot(
             .lock()
             .map_err(|_| ApiError::Internal("fork_usage mutex poisoned"))?;
         let entry = usage.entry(token).or_default();
-        entry.count = entry.count.saturating_add(1);
-        entry.total_ms = entry.total_ms.saturating_add(fork_ms);
+        entry.record(fork_ms);
         fork_count = entry.count;
         fork_total_ms = entry.total_ms;
     }
