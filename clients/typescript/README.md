@@ -139,8 +139,10 @@ forks, set `timeoutMs` on the client, for example
 `new NanoVM({ baseUrl, apiToken, timeoutMs: 120_000 })`. This allows
 120 seconds for the fetch to return headers. Choose a timeout that covers
 the server's full 60-second acknowledgment window plus restore and
-network overhead. A client timeout can hide the server result. Check
-the VM inventory before retrying to avoid creating a second child.
+network overhead. A timed-out fork can still succeed. A child absent
+from the current VM inventory may appear later. Retry only after
+confirming that the original request failed. If the outcome remains
+unknown, avoid an automatic retry that could create a second VM.
 
 ```ts
 const templates = await nv.listTemplates();

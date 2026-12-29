@@ -102,8 +102,10 @@ configure the client with `NanoVM(base_url=URL, api_token=TOKEN, timeout=120.0)`
 or use the same `timeout` option on `AsyncNanoVM`. This example allows
 120 seconds per network operation. Choose a timeout that covers
 the server's full 60-second acknowledgment window plus restore and
-network overhead. A client timeout can hide the server result. Check
-the VM inventory before retrying to avoid creating a second child.
+network overhead. A timed-out fork can still succeed. A child absent
+from the current VM inventory may appear later. Retry only after
+confirming that the original request failed. If the outcome remains
+unknown, avoid an automatic retry that could create a second VM.
 
 ```python
 from nanovm import NanoVM, CreateVmRequest
