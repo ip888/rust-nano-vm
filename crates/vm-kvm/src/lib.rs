@@ -836,37 +836,52 @@ fn post_fork_reseed(backend: &VsockBackend, fork_id: &str) -> VmResult<u64> {
     )?;
     timing.mark("reseed_rpc");
     let expected = seed.len() as u64;
-    let bytes = match body {
-        proto::ResponseBody::EntropyMixed { bytes } if bytes == expected => bytes,
-        proto::ResponseBody::EntropyMixed { bytes } => {
-            return Err(VmError::Backend(format!(
-                "vm-kvm: reseed_entropy mixed {bytes} bytes but sent {expected}"
-            )))
+    let notify = fork_notification(body, expected, fork_id)?;
+    let body = rpc_oneshot(backend, notify, Duration::from_secs(5))?;
+    match body {
+        proto::ResponseBody::ForkNotified => {
+            timing.mark("notify_fork_rpc");
+            timing.finish();
+            Ok(expected)
         }
+        other => Err(VmError::Backend(format!(
+            "vm-kvm: unexpected notify_fork response: {other:?}"
+        ))),
+    }
+}
+
+#[cfg(feature = "kvm")]
+fn fork_notification(
+    body: proto::ResponseBody,
+    expected: u64,
+    id: &str,
+) -> VmResult<proto::RequestBody> {
+    use proto::{RequestBody, ResponseBody};
+    let (bytes, needs_clock) = match body {
+        ResponseBody::EntropyMixed { bytes } => (bytes, false),
+        ResponseBody::EntropyMixedNeedsClock { bytes } => (bytes, true),
         other => {
             return Err(VmError::Backend(format!(
                 "vm-kvm: unexpected reseed_entropy response: {other:?}"
             )))
         }
     };
-
-    let body = rpc_oneshot(
-        backend,
-        proto::RequestBody::NotifyFork {
-            fork_id: fork_id.to_string(),
-        },
-        Duration::from_secs(5),
-    )?;
-    match body {
-        proto::ResponseBody::ForkNotified => {
-            timing.mark("notify_fork_rpc");
-            timing.finish();
-            Ok(bytes)
-        }
-        other => Err(VmError::Backend(format!(
-            "vm-kvm: unexpected notify_fork response: {other:?}"
-        ))),
+    if bytes != expected {
+        return Err(VmError::Backend(format!(
+            "vm-kvm: reseed_entropy mixed {bytes} bytes but sent {expected}"
+        )));
     }
+    let fork_id = id.to_string();
+    if !needs_clock {
+        return Ok(RequestBody::NotifyFork { fork_id });
+    }
+    let unix_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|e| VmError::Backend(format!("host wall clock: {e}")))?
+        .as_millis()
+        .try_into()
+        .map_err(|_| VmError::Backend("host time overflow".into()))?;
+    Ok(RequestBody::NotifyForkAt { fork_id, unix_ms })
 }
 
 /// Block on the guest-agent until the userspace fork hook has
@@ -4101,6 +4116,29 @@ fn kvm_segment_from_gdt(entry: u64, table_index: u8) -> kvm_segment {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "kvm")]
+    #[test]
+    fn fork_notification_negotiates_the_clock_without_accepting_a_short_reseed() {
+        use proto::{RequestBody, ResponseBody};
+        let plain = ResponseBody::EntropyMixed { bytes: 32 };
+        assert_eq!(
+            fork_notification(plain, 32, "id").unwrap(),
+            RequestBody::NotifyFork {
+                fork_id: "id".into()
+            }
+        );
+        let timed = ResponseBody::EntropyMixedNeedsClock { bytes: 32 };
+        assert!(matches!(fork_notification(timed, 32, "id").unwrap(),
+            RequestBody::NotifyForkAt { fork_id, unix_ms } if fork_id == "id" && unix_ms > 0));
+        for reply in [
+            ResponseBody::EntropyMixed { bytes: 1 },
+            ResponseBody::EntropyMixedNeedsClock { bytes: 1 },
+            ResponseBody::ForkNotified,
+        ] {
+            assert!(fork_notification(reply, 32, "id").is_err());
+        }
+    }
 
     #[cfg(feature = "kvm")]
     #[test]

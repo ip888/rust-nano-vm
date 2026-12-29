@@ -1319,6 +1319,7 @@ version = "0.0.3"
 dependencies = [
  "libc",
  "proto",
+ "rustix",
  "serde_json",
  "tempfile",
  "vsock",

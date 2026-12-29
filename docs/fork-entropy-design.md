@@ -129,37 +129,46 @@ note and threat-model.md both call it out until the shim ships.
 
 ### 2. Fork notification (`NotifyFork { fork_id }`)
 
-Host generates a per-fork UUID and sends it as `fork_id`. The
-guest-agent:
+The host generates a fresh opaque ID for each fork. The guest agent
+atomically replaces `/run/nanovm/fork_id` and logs the update without
+printing the ID. Applications can watch this file for recovery events.
+The Java starter polls it and writes a matching acknowledgment after
+running the configured listeners.
 
-1. Writes it to `/run/nanovm/fork_id` (atomic replace via write-new +
-   rename). Applications poll this file and re-seed their userspace
-   PRNGs when it changes — the same pattern the Linux kernel's
-   vmgenid netlink broadcast exposes, but as a filesystem artefact
-   that any language runtime can read without a native binding.
-2. Logs the new id to `/dev/kmsg` for host operator visibility.
+### Optional guest wall-clock refresh
 
-A JVM integration shim (`clients/java-fork-hook` — follow-up PR) will
-watch this file via `WatchService` and call
-`SecureRandom.getInstanceStrong().generateSeed(0)` on change, plus
-emit an application-level event that Spring Boot apps can observe
-through a `@ForkListener` bean. Out of scope for this PR.
+Set `NANOVM_AGENT_FORK_CLOCK=1` in the **guest agent's environment**
+before capturing a new snapshot. This option applies only to the vsock
+transport. Use a trusted host with a synchronized clock and a guest with
+permission to set its own realtime clock. Keep the default mandatory
+entropy seal enabled.
+
+1. The opted-in agent answers a successful entropy mix with
+   `EntropyMixedNeedsClock` and the actual byte count.
+2. The host checks the count, samples Unix time in milliseconds and sends
+   `NotifyForkAt` with the ID and time over the same connection.
+3. The agent checks the ID, sets guest `CLOCK_REALTIME`, then publishes
+   the fork ID. A failed update or missing time prevents publication
+   and fails the restore under the mandatory seal.
+
+The original `EntropyMixed` and `NotifyFork` exchange remains the default.
+Upgrade the VMM worker before enabling the option in an updated guest.
+An old worker rejects the new response under the mandatory seal.
+Old guest images cannot request the refresh. Rebuild the guest and
+recapture its snapshot. A successful restore alone does not establish
+that an older guest synchronized its clock.
+
+The sample precedes delivery and can lag by transport and scheduling
+time. Wall time may jump in either direction. Use monotonic time for
+durations. This option does not initialize boot time or synchronize
+application timers, cached deadlines or existing connections.
 
 ## Host-side wiring
 
-A new `post_fork_reseed(backend, fork_id)` helper composes both
-RPCs. `restore()` calls it after `spawn_vcpu_thread` — the guest
-kernel has to boot and the agent has to connect out over vsock
-before the RPCs can land, so running the call before the vCPU
-thread would always hit the 15s connect timeout. The RPCs land in
-the window before userspace does any long-lived read of
-`/dev/{u,}random` or any `WatchService` poll of `/run/nanovm/fork_id`.
-The snapshot path lifted its all-vsock refusal in PR #363 for
-**quiescent** vsock devices (no established connection, no
-pending I/O), so the hook now runs end-to-end on the common
-"boot → snapshot before the agent connects → fork" path.
-Live-connection snapshots are still refused pending Option A
-slice 2.
+`post_fork_reseed` runs after the vCPU starts and the agent can communicate
+over vsock. Guest code can execute before the notification. Gate external
+work on the matching application acknowledgment or an equivalent readiness
+check when recovery ordering matters.
 
 ### Fail-closed seal
 
