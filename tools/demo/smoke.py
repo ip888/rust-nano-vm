@@ -178,7 +178,7 @@ def main():
     run_private(args, memory, "initramfs", exercise, initial_oom)
 
 
-def run_private(args, memory, kind, exercise, initial_oom):
+def run_private(args, memory, kind, exercise, initial_oom, *, external=None):
     """Use the caller's private, newly created run directory."""
     root = args.output.absolute()
     registry = root / "templates.json"
@@ -228,7 +228,10 @@ def run_private(args, memory, kind, exercise, initial_oom):
                 require(server.poll() is None and time.monotonic() - start < 10, "server startup failed")
                 time.sleep(0.05)
             try:
-                exercise(api, args.app, memory)
+                if external is None:
+                    exercise(api, args.app, memory)
+                else:
+                    external(api, addr, token)
             finally:
                 # Only this freshly started private server belongs to the trial.
                 for kind in ("snapshots", "vms"):
