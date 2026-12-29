@@ -52,8 +52,8 @@ class CreateVmRequest:
     For either initramfs template kind, omit ``kernel``, ``rootfs``,
     ``cmdline`` and ``snapshot_dir``. The server selects the boot files.
     A viewer cannot create VMs and receives 403 before template lookup.
-    For authorized callers, unknown and inaccessible template names
-    both resolve to 404 (:class:`NotFoundError`).
+    Capacity and budget checks also precede lookup. At lookup, unknown
+    and inaccessible names both resolve to 404 (:class:`NotFoundError`).
     """
 
     vcpus: Optional[int] = None

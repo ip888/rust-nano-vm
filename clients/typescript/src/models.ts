@@ -32,8 +32,9 @@ export interface CreateVmRequest {
   /**
    * For either initramfs kind, omit `kernel`, `rootfs`, `cmdline` and
    * `snapshot_dir`. The server selects the boot files. A viewer receives
-   * `AuthError` (403) before template lookup. For authorized callers,
-   * unknown and inaccessible names both resolve to `NotFoundError` (404).
+   * `AuthError` (403) before template lookup. Capacity and budget checks
+   * also precede lookup. Unknown and inaccessible names both resolve to
+   * `NotFoundError` (404) at lookup.
    */
   template?: string;
 }

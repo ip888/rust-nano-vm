@@ -75,10 +75,17 @@ with NanoVM(base_url=URL, api_token=TOKEN) as nv:
 
 ### Named templates
 
+The repository's sample registry (`deploy/templates/templates.sample.json`)
+defines one public block template, `alpine-base`. The example assumes the
+operator has installed its kernel and root filesystem and configured
+`NANOVM_TEMPLATES_PATH`. A server without a registry returns an empty list.
+Use a name visible to your organization and choose memory for that guest.
+
 The registry returns `public` for shared templates and `org` for templates
-visible only to their owning organization. Older servers omit `rootfs_kind`.
+visible only to their owning organization. Older servers can omit `rootfs_kind`.
 For `initramfs` and `initramfs+fork-hook`, leave `kernel`, `rootfs`, `cmdline`
-and `snapshot_dir` unset. The server selects the verified boot files.
+and `snapshot_dir` unset. Both archive modes require a version 2 registry
+and verified kernel and archive hashes. The sample uses version 1.
 
 ```python
 from nanovm import NanoVM, CreateVmRequest
@@ -86,16 +93,19 @@ from nanovm import NanoVM, CreateVmRequest
 with NanoVM(base_url=URL, api_token=TOKEN) as nv:
     for t in nv.list_templates():
         print(t.name, t.description, t.visibility, t.rootfs_kind)
-    vm = nv.create_vm(CreateVmRequest(template="python-3-12", memory_mib=2048))
+    sample = nv.get_template("alpine-base")
+    vm = nv.create_vm(CreateVmRequest(template=sample.name, memory_mib=128))
     try:
         nv.start_vm(vm.id)
     finally:
         nv.destroy_vm(vm.id)
 ```
 
-Use a template name from the returned list. Unknown names and templates owned
-by another organization return `NotFoundError` on lookup. Creation requires a
-developer or administrator. Viewers receive `AuthError` on creation.
+This example requests a start and then destroys the VM. It does not wait
+for an application to become ready. Looking up an unknown or inaccessible
+name raises `NotFoundError` (404). Creation requires a developer or
+administrator. A viewer receives `AuthError` (403). Authorization, VM
+capacity and budget checks can reject creation before template lookup.
 
 ### Async
 
