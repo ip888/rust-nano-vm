@@ -1,6 +1,7 @@
 //! Compare complete, independent batches at observed case counts only.
 use serde::{Deserialize, Serialize};
 use std::io::Read;
+use std::num::{NonZeroU32, NonZeroU64};
 use std::path::Path;
 use std::process::ExitCode;
 
@@ -41,6 +42,49 @@ impl Batch {
     }
 }
 
+#[derive(Clone, Copy, Debug, Serialize)]
+pub(super) struct RunnerRate {
+    pub micros_per_hour: NonZeroU64,
+    pub billing_seconds: Option<NonZeroU32>,
+}
+
+#[derive(Debug, Serialize)]
+struct Estimate {
+    baseline_micros: u64,
+    snapshot_micros: u64,
+    saved_micros: i128,
+}
+
+impl RunnerRate {
+    fn cost(self, duration_us: u64) -> Result<u64, String> {
+        const HOUR_US: u128 = 3_600_000_000;
+        let billed_us = match self.billing_seconds {
+            Some(seconds) => {
+                let step = u64::from(seconds.get()) * 1_000_000;
+                duration_us
+                    .div_ceil(step)
+                    .checked_mul(step)
+                    .ok_or("rounded batch duration overflow")?
+            }
+            None => duration_us,
+        };
+        // Multiply before rounding. Two u64 factors plus half an hour fit u128.
+        let scaled = u128::from(billed_us) * u128::from(self.micros_per_hour.get());
+        u64::try_from((scaled + HOUR_US / 2) / HOUR_US)
+            .map_err(|_| "estimated runner cost overflow".into())
+    }
+
+    fn estimate(self, row: &Comparison) -> Result<Estimate, String> {
+        let baseline_micros = self.cost(row.baseline_total_us)?;
+        let snapshot_micros = self.cost(row.snapshot_total_us)?;
+        Ok(Estimate {
+            baseline_micros,
+            snapshot_micros,
+            saved_micros: i128::from(baseline_micros) - i128::from(snapshot_micros),
+        })
+    }
+}
+
 #[derive(Debug, Serialize)]
 struct Comparison {
     cases: usize,
@@ -48,6 +92,8 @@ struct Comparison {
     snapshot_total_us: u64,
     snapshot_first_case_us: u64,
     saved_us: i128,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    estimated_runner_cost: Option<Estimate>,
 }
 
 #[derive(Debug, Serialize)]
@@ -56,6 +102,8 @@ struct Report {
     baseline: String,
     first_break_even_cases: Option<usize>,
     break_even_through_last_tested_cases: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    runner_rate: Option<RunnerRate>,
     comparisons: Vec<Comparison>,
 }
 
@@ -71,6 +119,7 @@ fn compare(evidence: Evidence) -> Result<Report, String> {
         baseline: evidence.baseline,
         first_break_even_cases: None,
         break_even_through_last_tested_cases: None,
+        runner_rate: None,
         comparisons: Vec::new(),
     };
     let mut previous = 0;
@@ -102,13 +151,14 @@ fn compare(evidence: Evidence) -> Result<Report, String> {
             snapshot_total_us,
             snapshot_first_case_us: pair.snapshot.cases_us[0],
             saved_us,
+            estimated_runner_cost: None,
         });
         previous = cases;
     }
     Ok(report)
 }
 
-fn analyze(path: &Path) -> Result<String, String> {
+fn analyze(path: &Path, rate: Option<RunnerRate>) -> Result<String, String> {
     const LIMIT: u64 = 4 * 1024 * 1024;
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
@@ -130,11 +180,18 @@ fn analyze(path: &Path) -> Result<String, String> {
         return Err("input exceeds 4 MiB".into());
     }
     let evidence = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
-    serde_json::to_string_pretty(&compare(evidence)?).map_err(|e| e.to_string())
+    let mut report = compare(evidence)?;
+    if let Some(rate) = rate {
+        report.runner_rate = Some(rate);
+        for row in &mut report.comparisons {
+            row.estimated_runner_cost = Some(rate.estimate(row)?);
+        }
+    }
+    serde_json::to_string_pretty(&report).map_err(|e| e.to_string())
 }
 
-pub(super) fn run(path: &Path) -> ExitCode {
-    match analyze(path) {
+pub(super) fn run(path: &Path, rate: Option<RunnerRate>) -> ExitCode {
+    match analyze(path, rate) {
         Ok(report) => {
             println!("{report}");
             ExitCode::SUCCESS
@@ -160,7 +217,7 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         let worker = std::thread::spawn(move || {
             let path = format!("/proc/self/fd/{}", reader.as_raw_fd());
-            tx.send(analyze(Path::new(&path))).unwrap();
+            tx.send(analyze(Path::new(&path), None)).unwrap();
         });
         let result = rx.recv_timeout(Duration::from_secs(2)).unwrap();
         worker.join().unwrap();
@@ -229,5 +286,54 @@ mod tests {
         ] {
             assert!(compare(evidence(pairs)).is_err());
         }
+    }
+
+    #[test]
+    fn price_rounds_once_per_batch_and_preserves_negative_savings() {
+        let rate = RunnerRate {
+            micros_per_hour: NonZeroU64::new(3_600_000).unwrap(),
+            billing_seconds: NonZeroU32::new(60),
+        };
+        let mut pair = trial(1, 60_000_000);
+        pair.baseline.cases_us[0] = 59_999_998;
+        let report = compare(evidence(vec![pair])).unwrap();
+        let estimate = rate.estimate(&report.comparisons[0]).unwrap();
+        assert_eq!(estimate.baseline_micros, 60_000);
+        assert_eq!(estimate.snapshot_micros, 120_000);
+        assert_eq!(estimate.saved_micros, -60_000);
+        assert!(rate.cost(u64::MAX).is_err());
+    }
+
+    #[test]
+    fn faster_jobs_can_cost_the_same_after_rounding() {
+        let rate = RunnerRate {
+            micros_per_hour: NonZeroU64::new(3_600_000).unwrap(),
+            billing_seconds: NonZeroU32::new(60),
+        };
+        let report = compare(evidence(vec![trial(4, 10)])).unwrap();
+        let row = &report.comparisons[0];
+        assert!(row.saved_us > 0);
+        assert_eq!(rate.estimate(row).unwrap().saved_micros, 0);
+        let timing_only = serde_json::to_value(&report).unwrap();
+        assert!(timing_only.get("runner_rate").is_none());
+        assert!(timing_only["comparisons"][0]
+            .get("estimated_runner_cost")
+            .is_none());
+    }
+
+    #[test]
+    fn exact_duration_rounds_half_up_without_floating_point() {
+        let rate = RunnerRate {
+            micros_per_hour: NonZeroU64::new(3_600_000).unwrap(),
+            billing_seconds: None,
+        };
+        assert_eq!(rate.cost(499).unwrap(), 0);
+        assert_eq!(rate.cost(500).unwrap(), 1);
+        assert_eq!(rate.cost(3_600_000_000).unwrap(), 3_600_000);
+        let expensive = RunnerRate {
+            micros_per_hour: NonZeroU64::MAX,
+            ..rate
+        };
+        assert!(expensive.cost(u64::MAX).is_err());
     }
 }
