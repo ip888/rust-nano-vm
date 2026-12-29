@@ -21,3 +21,8 @@ export const legacy: Template = {
   rootfs: "rootfs",
   cmdline: "",
 };
+
+// Widening Template.visibility to include the obsolete private value must fail.
+export function visibility(template: Template): "public" | "org" {
+  return template.visibility;
+}

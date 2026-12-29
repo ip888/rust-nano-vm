@@ -1,5 +1,7 @@
 """Compile the public template constructor with every supported boot mode."""
 
+from typing import Literal
+
 from nanovm import RootfsKind, Template
 
 kinds: tuple[RootfsKind, ...] = ("block", "initramfs", "initramfs+fork-hook")
@@ -25,3 +27,8 @@ legacy: Template = Template(
     rootfs="rootfs",
     cmdline="",
 )
+
+
+def visibility(template: Template) -> Literal["public", "org"]:
+    """Fail type checking if the field widens to include the obsolete private value."""
+    return template.visibility
