@@ -181,3 +181,38 @@ Phase 1 has no live-reload endpoint; a `SIGHUP`-driven reload is on
 the roadmap. For now, restart the control plane. On Kubernetes the
 Helm chart's existing rolling update is sufficient — callers hit the
 old pod until the new one is ready.
+
+## Check readiness and inspect a reference guest
+
+Use the ID printed by `nanovm run`. For example, if the server has the
+trusted Python catalogue registered as `python` and returns VM 1:
+
+```sh
+nanovm run --template python --memory-mib 384 --port 8080
+nanovm wait 1 --port 8080 --catalogue-clock --timeout-secs 45
+nanovm logs 1 --lines 20
+```
+
+The catalogue waits up to 45 seconds for its initial time. Start the wait
+immediately after launch. The opt-in flag runs the reference guest's
+`/nanovm/clock` through authenticated guest exec and checks its response
+against the CLI host clock. Use a time-synchronized client and a trusted
+guest. Repeat after restore before using the service. This cannot correct
+the clock before the first restored instruction.
+
+Without this flag the check only issues HTTP GETs to the forwarded port.
+Each request may change application state, including a request counter.
+For a Petclinic VM with both ports forwarded, use its own warmup marker:
+
+```sh
+nanovm wait 1 --port 8081 --path /nanovm-ready --timeout-secs 240
+nanovm wait 1 --port 8080
+nanovm logs 1 --source petclinic
+```
+
+The check retries HTTP 404 and server errors until the deadline. Only
+HTTP 200 succeeds. Redirects are never followed. Validate response content
+separately. Logs read the catalogue's `/run/nanovm/app.log` or Petclinic's
+`/tmp/petclinic.log` via the guest file API. The client limits the encoded
+response to 4 MiB and prints the last 40 lines by default. Treat logs as
+private application data.
