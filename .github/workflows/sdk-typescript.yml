@@ -31,7 +31,7 @@ jobs:
           cache: npm
           cache-dependency-path: clients/typescript/package-lock.json
       - name: Install
-        run: npm ci
+        run: npm ci --engine-strict
       - name: Lint
         run: npm run lint
       - name: Typecheck
