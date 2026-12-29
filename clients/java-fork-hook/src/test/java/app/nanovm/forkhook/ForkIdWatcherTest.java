@@ -9,6 +9,7 @@ import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
+import java.security.SecureRandom;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
@@ -114,6 +115,52 @@ final class ForkIdWatcherTest {
     }
 
     @Test
+    void failedRecoveryCannotAcknowledgeButLaterForksCan(@TempDir Path tmp) throws Exception {
+        Path target = tmp.resolve("fork_id");
+        Path ack = tmp.resolve("fork_hook_done");
+        CountDownLatch first = new CountDownLatch(1);
+        CountDownLatch second = new CountDownLatch(1);
+        List<Boolean> previousAck = new CopyOnWriteArrayList<>();
+        SecureRandom rng =
+                new SecureRandom() {
+                    private boolean reject = true;
+
+                    @Override
+                    public void setSeed(byte[] seed) {
+                        if (reject) {
+                            reject = false;
+                            throw new IllegalStateException("provider rejected fresh seed");
+                        }
+                        super.setSeed(seed);
+                    }
+                };
+        try (ForkIdWatcher w = ForkIdWatcher.forTest(target, Duration.ofMillis(5))) {
+            w.addListener(new SecureRandomReseeder().register(rng));
+            w.addListener(
+                    event -> {
+                        // At this point the previous event has finished all callbacks.
+                        previousAck.add(Files.exists(ack));
+                        if (event.forkId().equals("provider-failure")) {
+                            first.countDown();
+                        } else if (event.forkId().equals("application-failure")) {
+                            second.countDown();
+                            throw new IllegalStateException("reconnect failed");
+                        }
+                    });
+            w.addListener(new ForkHookDoneWriter(ack));
+            w.start();
+            atomicRewrite(target, "provider-failure");
+            assertTrue(first.await(2, TimeUnit.SECONDS));
+            atomicRewrite(target, "application-failure");
+            assertTrue(second.await(2, TimeUnit.SECONDS));
+            atomicRewrite(target, "recovered");
+            waitUntil(() -> previousAck.size() == 3 && Files.exists(ack), Duration.ofSeconds(2));
+            assertEquals(List.of(false, false, false), previousAck);
+            assertEquals("recovered", Files.readString(ack));
+        }
+    }
+
+    @Test
     void doubleStartIsHarmless(@TempDir Path tmp) throws Exception {
         Path target = tmp.resolve("fork_id");
         Files.writeString(target, "fork-0\n");
@@ -132,6 +179,7 @@ final class ForkIdWatcherTest {
             if (cond.getAsBoolean()) return;
             Thread.sleep(5);
         }
+        assertTrue(cond.getAsBoolean(), "watcher did not complete before timeout");
     }
 
     private static void atomicRewrite(Path target, String content) throws IOException {

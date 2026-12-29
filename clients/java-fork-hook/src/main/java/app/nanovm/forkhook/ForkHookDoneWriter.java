@@ -15,9 +15,9 @@ import java.nio.file.StandardCopyOption;
  * only when its trimmed content equals the fork id it just advertised through {@code NotifyFork}.
  * See {@code docs/fork-entropy-design.md} §7 for the full gate.
  *
- * <p>Register this listener <em>after</em> the {@link SecureRandomReseeder} so the ack file is
- * written only once the userspace reseed has actually run. The {@code
- * java-fork-hook-spring-boot-starter} wires this automatically.
+ * <p>Register this writer directly with {@link ForkIdWatcher}. The watcher runs it only after all
+ * recovery listeners return successfully. A wrapper that calls the writer manually bypasses this
+ * ordering. The Spring Boot starter registers the writer directly.
  *
  * <p>Write is atomic (temp file + {@code move}) so a concurrent agent-side read never sees a torn
  * half-write. On IO error the listener logs to stderr and returns — the host-side {@code

@@ -172,20 +172,37 @@ public final class ForkIdWatcher implements AutoCloseable {
     }
 
     private void fire(ForkEvent event) {
-        for (ForkListener l : listeners) {
-            try {
-                l.onFork(event);
-            } catch (Throwable t) {
-                // Listener error must not stop the next listener; log to stderr. No logging
-                // framework dependency on purpose — we live below the application's logging.
-                System.err.println(
-                        "nanovm fork hook: listener "
-                                + l.getClass().getName()
-                                + " threw "
-                                + t.getClass().getName()
-                                + ": "
-                                + t.getMessage());
+        // Freeze the listener set for both phases. A failure must not prevent other recovery
+        // listeners from running, but it must prevent the host from accepting this fork.
+        ForkListener[] batch = listeners.toArray(ForkListener[]::new);
+        boolean successful = true;
+        for (ForkListener listener : batch) {
+            if (!(listener instanceof ForkHookDoneWriter)) {
+                successful &= invoke(listener, event);
             }
+        }
+        if (successful) {
+            for (ForkListener listener : batch) {
+                if (listener instanceof ForkHookDoneWriter) {
+                    invoke(listener, event);
+                }
+            }
+        }
+    }
+
+    private static boolean invoke(ForkListener listener, ForkEvent event) {
+        try {
+            listener.onFork(event);
+            return true;
+        } catch (Throwable t) {
+            System.err.println(
+                    "nanovm fork hook: listener "
+                            + listener.getClass().getName()
+                            + " threw "
+                            + t.getClass().getName()
+                            + ": "
+                            + t.getMessage());
+            return false;
         }
     }
 
