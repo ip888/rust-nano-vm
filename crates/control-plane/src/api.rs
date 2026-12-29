@@ -44,11 +44,9 @@ pub(crate) struct CreateVmRequest {
     /// Guest TCP ports exposed through process-local host proxies.
     #[serde(default)]
     pub port_forwards: Vec<PortForwardRequest>,
-    /// Named template to launch from. When set the control plane
-    /// resolves it to concrete `kernel` / `rootfs` / `cmdline` /
-    /// vcpu+mem defaults before dispatch. A set `kernel` or `rootfs`
-    /// on the request wins over the template (explicit override). A
-    /// template the caller's org cannot see resolves to 404.
+    /// Named template to launch. Block templates allow explicit kernel and
+    /// rootfs overrides. Verified initramfs templates keep the boot settings
+    /// together. A template outside the caller's organization returns 404.
     #[serde(default)]
     pub template: Option<String>,
 }
@@ -713,6 +711,45 @@ pub fn openapi_spec() -> Value {
                     }
                 }
             },
+            "/v1/templates": {
+                "get": {
+                    "operationId": "listTemplates",
+                    "summary": "List public templates and those owned by the caller's organization",
+                    "security": [{ "BearerAuth": [] }],
+                    "responses": {
+                        "200": {
+                            "description": "Visible templates, empty when no registry is configured",
+                            "content": {
+                                "application/json": { "schema": { "$ref": "#/components/schemas/TemplateListResponse" } }
+                            }
+                        },
+                        "401": { "description": "Missing or invalid credentials" }
+                    }
+                }
+            },
+            "/v1/templates/{name}": {
+                "get": {
+                    "operationId": "getTemplate",
+                    "summary": "Get a visible template by name",
+                    "security": [{ "BearerAuth": [] }],
+                    "parameters": [{
+                        "name": "name",
+                        "in": "path",
+                        "required": true,
+                        "schema": { "$ref": "#/components/schemas/TemplateName" }
+                    }],
+                    "responses": {
+                        "200": {
+                            "description": "Template details",
+                            "content": {
+                                "application/json": { "schema": { "$ref": "#/components/schemas/TemplateView" } }
+                            }
+                        },
+                        "401": { "description": "Missing or invalid credentials" },
+                        "404": { "description": "Template is unknown or outside the caller's organization" }
+                    }
+                }
+            },
             "/v1/vms": {
                 "get": {
                     "summary": "List VMs",
@@ -733,6 +770,7 @@ pub fn openapi_spec() -> Value {
                     }
                 },
                 "post": {
+                    "security": [{ "BearerAuth": [] }],
                     "summary": "Create VM",
                     "requestBody": {
                         "required": false,
@@ -741,6 +779,10 @@ pub fn openapi_spec() -> Value {
                         }
                     },
                     "responses": {
+                        "400": { "description": "Invalid VM configuration or disallowed boot override" },
+                        "401": { "description": "Missing or invalid credentials" },
+                        "403": { "description": "Developer or administrator role required" },
+                        "404": { "description": "Template is unknown or outside the caller's organization" },
                         "201": {
                             "description": "Created VM",
                             "content": {
@@ -1099,6 +1141,40 @@ pub fn openapi_spec() -> Value {
                 }
             },
             "schemas": {
+                "TemplateName": {
+                    "type": "string",
+                    "pattern": "^[a-z0-9][a-z0-9-]{0,62}$"
+                },
+                "TemplateView": {
+                    "type": "object",
+                    "required": ["name", "description", "visibility", "kernel", "rootfs", "rootfs_kind", "cmdline"],
+                    "properties": {
+                        "name": { "$ref": "#/components/schemas/TemplateName" },
+                        "description": { "type": "string" },
+                        "visibility": {
+                            "type": "string",
+                            "enum": [templates::TemplateVisibility::Public, templates::TemplateVisibility::Org]
+                        },
+                        "kernel": { "type": "string" },
+                        "rootfs": { "type": "string" },
+                        "rootfs_kind": {
+                            "type": "string",
+                            "enum": [templates::RootfsKind::Block, templates::RootfsKind::Initramfs, templates::RootfsKind::HookedInitramfs]
+                        },
+                        "cmdline": { "type": "string" },
+                        "default_vcpus": { "type": "integer", "minimum": 0, "description": "Advisory vCPU count. Pass vcpus explicitly when creating a VM." },
+                        "default_memory_mib": { "type": "integer", "minimum": 0, "description": "Advisory memory in MiB. Pass memory_mib explicitly when creating a VM." },
+                        "base_snapshot_id": { "type": "integer", "minimum": 0 },
+                        "labels": { "type": "object", "additionalProperties": { "type": "string" } }
+                    }
+                },
+                "TemplateListResponse": {
+                    "type": "object",
+                    "required": ["templates"],
+                    "properties": {
+                        "templates": { "type": "array", "items": { "$ref": "#/components/schemas/TemplateView" } }
+                    }
+                },
                 "CreateVmRequest": {
                     "type": "object",
                     "properties": {
@@ -1115,8 +1191,8 @@ pub fn openapi_spec() -> Value {
                             "items": { "$ref": "#/components/schemas/PortForwardRequest" }
                         },
                         "template": {
-                            "type": "string",
-                            "description": "Named sandbox template. Resolves to concrete kernel/rootfs/cmdline before dispatch. An explicit kernel or rootfs on the request still wins. A template the caller cannot see returns 404 (never 403)."
+                            "$ref": "#/components/schemas/TemplateName",
+                            "description": "Block templates allow explicit kernel and rootfs overrides. For initramfs and initramfs+fork-hook, omit kernel, rootfs, snapshot_dir and cmdline."
                         }
                     }
                 },
