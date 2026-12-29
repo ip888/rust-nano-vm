@@ -36,7 +36,13 @@
     "prepublishOnly": "npm run build"
   },
   "overrides": {
-    "esbuild": "0.28.2"
+    "esbuild": "0.28.2",
+    "@typescript-eslint/visitor-keys": {
+      "eslint-visitor-keys": "4.2.1"
+    },
+    "@typescript-eslint/typescript-estree": {
+      "minimatch": "6.2.3"
+    }
   },
   "devDependencies": {
     "@types/node": "^20.11.0",
