@@ -179,7 +179,7 @@ first live Stripe charge. 9b.4 before the first EU customer signs.
 | 10.4 | KVM host nodes patched on a cadence, documented. | — | 🔴 (depends on hosting choice). |
 | 10.5 | 2-person rule or MFA on infra console (hosting, DNS, payments). | — | 🔴 (depends on hosting choice). |
 | 10.6 | Game-day / DR drill on a cadence (quarterly minimum). | — | 🔴 |
-| 10.7 | Capacity-headroom alert before a host runs out of RAM or NVMe. | Metrics are there (`nanovm_up`, host-level cadvisor exporters); alert rule is not. | 🟡 |
+| 10.7 | Capacity-headroom alert before a host runs out of RAM or NVMe. | [Optional node_exporter rules](../deploy/prometheus/host-capacity.yaml) with [synthetic tests](../deploy/prometheus/tests/host-capacity.test.yaml). Validate thresholds, mount labels and delivery on the target hosts. | 🟡 |
 | 10.8 | Incident-comms plan separate from breach-notification (how we talk to customers during an outage). | — | 🔴 |
 
 **Launch gate:** 10.1-10.5 all required before public GA; a design-

@@ -215,6 +215,7 @@ Drop-in configs live under `deploy/prometheus/` and `deploy/grafana/`:
 | File                                            | Purpose                                       |
 |-------------------------------------------------|-----------------------------------------------|
 | `deploy/prometheus/prometheus-scrape.yaml`      | Static + Kubernetes-SD scrape job for nanovm  |
+| `deploy/prometheus/host-capacity.yaml` | Optional KVM host memory, snapshot space and telemetry warnings |
 | `deploy/prometheus/alerts.yaml`                 | 4 production alerts (down / latency / pool / throttle) |
 | `deploy/prometheus/slo-rules.yaml`              | SLO recording rules + multi-window burn-rate alerts (see [`docs/slo.md`](../docs/slo.md)) |
 | `deploy/grafana/dashboards/nanovm-overview.json`| Operator-facing dashboard with the headline 6 panels |
@@ -224,10 +225,40 @@ The Grafana dashboards expect a Prometheus datasource and a `job`
 template variable that defaults to `nanovm`. Import them via Grafana →
 Dashboards → New → Import → upload JSON.
 
-The alerting rules assume a scrape `job_name: nanovm` (matches the
+The control-plane alerting rules assume a scrape `job_name: nanovm` (matches the
 example scrape config). Rename if yours differs. The SLO burn-rate
 alerts depend on the recording rules in `slo-rules.yaml`; load both
 files together.
+
+### Optional KVM host capacity alerts
+
+Use `deploy/prometheus/host-capacity.yaml` with an existing private Linux
+node_exporter job. The rules evaluate each host individually. A warning
+fires after five minutes below the reserve, or after five minutes with an
+unreachable exporter or a missing memory or filesystem metric.
+
+1. Replace `nanovm-host` with the job name for your KVM hosts.
+2. Run `findmnt -T /path/to/your/snapshots -no TARGET` on the host. Replace
+   both `mountpoint="/"` selectors with the matching node_exporter label.
+   Choose separate rules for pools with different mounts.
+3. Adjust both thresholds to your workload. The example reserves 2,816 MiB
+   each for host RAM and available disk, enough to budget one 2,048 MiB guest
+   and one full snapshot with 768 MiB spare in each pool. Increase the reserve
+   for concurrent launches, snapshots and longer operator response times.
+4. Verify the rules before loading them into Prometheus. The test cases use
+   the sample job, mount and thresholds. Adapt a copy for local changes.
+
+```sh
+cd deploy/prometheus
+promtool check rules host-capacity.yaml
+promtool test rules tests/host-capacity.test.yaml
+```
+
+Continue checking admission limits before every launch. These alerts only
+see host-wide metrics. They cannot detect tighter cgroup limits, shared
+RAM-backed snapshot storage, exhausted inodes, or targets removed from
+service discovery. Monitor discovery separately. Test delivery in your own
+alert routing setup before relying on these warnings.
 
 ### Metrics reference
 
