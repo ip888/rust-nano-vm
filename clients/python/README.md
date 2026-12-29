@@ -135,6 +135,52 @@ async def main():
 asyncio.run(main())
 ```
 
+### Independent services from a Compose file
+
+For tests that need several independent guests, use an image-only Compose
+project and an explicit mapping from exact image references to trusted warm
+snapshot IDs on the current server. Pin each image as `repository@sha256:…`.
+Keep the mapping with your test setup. The client trusts this mapping and
+cannot verify how the snapshots were produced.
+
+Export a trusted local file with the Compose CLI, or pass an equivalent
+Python dictionary. This command leaves interpolation and normalization off.
+
+```sh
+docker compose -f compose.yaml config --no-normalize --no-interpolate --format json > services.json
+```
+
+For two services named `catalogue-a` and `catalogue-b` using the same pinned
+image, set `CATALOGUE_IMAGE` to the exact reference and `NANOVM_SNAPSHOT_ID`
+to the corresponding snapshot ID.
+
+```python
+import json
+import os
+from pathlib import Path
+
+from nanovm import NanoVM
+from nanovm.compose import fork_services
+
+project = json.loads(Path("services.json").read_text())
+bindings = {os.environ["CATALOGUE_IMAGE"]: int(os.environ["NANOVM_SNAPSHOT_ID"])}
+with NanoVM(os.environ["NANOVM_URL"], api_token=os.environ["NANOVM_TOKEN"]) as nv:
+    with fork_services(nv, project, bindings) as copies:
+        assert copies["catalogue-a"].vm.id != copies["catalogue-b"].vm.id
+```
+
+Only the top-level `services` mapping and each service's `image` field are
+accepted. Every entry gets its own VM. This helper does not run Docker,
+pull images, recreate Compose networks or connect services. Check readiness
+yourself. Ensure enough capacity for all children at the same time.
+Unsupported fields, such as volumes, secrets, environment overrides, ports
+or dependencies, fail validation before any fork.
+
+If acquisition or the test fails, teardown attempts each known child in
+reverse order. Source snapshots remain available. Check the server inventory
+after interrupted requests or cleanup errors. With `AsyncNanoVM`, use
+`async with async_fork_services(nv, project, bindings)` from the same module.
+
 ## Error handling
 
 Every non-2xx response raises a typed exception you can catch:
