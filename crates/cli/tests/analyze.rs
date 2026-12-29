@@ -68,13 +68,36 @@ fn documented_batches_are_charged_in_full_and_unverified_pairs_fail() {
 }
 
 fn example() -> &'static str {
-    include_str!("../../../docs/analyze.md")
-        .split_once("```json\n")
-        .unwrap()
-        .1
-        .split_once("```")
-        .unwrap()
-        .0
+    include_str!("trials.json")
+}
+
+#[test]
+fn rejects_positional_arrays_in_place_of_named_fields() {
+    use serde_json::{json, Value};
+
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("positional.json");
+    let original: Value = serde_json::from_str(example()).unwrap();
+    for (path, replacement) in [
+        ("", json!(["workload", "cold", original["trials"]])),
+        (
+            "/trials/0",
+            json!([
+                true,
+                original["trials"][0]["baseline"],
+                original["trials"][0]["snapshot"]
+            ]),
+        ),
+        ("/trials/0/baseline", json!([0, [100], 0])),
+        ("/trials/0/snapshot", json!([120, [40], 5])),
+    ] {
+        let mut malformed = original.clone();
+        *malformed.pointer_mut(path).unwrap() = replacement;
+        std::fs::write(&input, malformed.to_string()).unwrap();
+        let out = analyze(&input);
+        assert_eq!(out.status.code(), Some(1), "{path}");
+        assert!(out.stdout.is_empty());
+    }
 }
 
 #[test]
