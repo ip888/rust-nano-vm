@@ -356,7 +356,8 @@ public final class NanoVmContainer implements Startable {
                 coldStartRequest.vsockCid(),
                 coldStartRequest.snapshotDir(),
                 coldStartRequest.netBackend(),
-                forwards.isEmpty() ? null : forwards);
+                forwards.isEmpty() ? null : forwards,
+                coldStartRequest.template());
     }
 
     private void copyQueuedFiles() {
