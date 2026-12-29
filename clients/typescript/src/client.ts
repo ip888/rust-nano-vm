@@ -349,6 +349,32 @@ export class NanoVM {
     return this.#request({ method: "POST", path: `v1/snapshots/${id}/fork`, signal });
   }
 
+  /**
+   * Run one test against a new fork and delete only that child on exit.
+   * The optional signal controls acquisition. Cleanup must survive its cancellation.
+   */
+  async withForkedVm<T>(
+    snapshotId: number,
+    run: (fork: ForkResponse) => T | Promise<T>,
+    signal?: AbortSignal,
+  ): Promise<T> {
+    const fork = await this.forkSnapshot(snapshotId, signal);
+    const childId = fork.vm.id;
+    let result: T;
+    try {
+      result = await run(fork);
+    } catch (testError) {
+      try {
+        await this.destroyVm(childId);
+      } catch (cleanupError) {
+        throw new AggregateError([testError, cleanupError], "Test and fork cleanup failed");
+      }
+      throw testError;
+    }
+    await this.destroyVm(childId);
+    return result;
+  }
+
   // -------------------------------------------------------- templates
 
   /**
