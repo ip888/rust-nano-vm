@@ -160,10 +160,20 @@ alpine-base              public      1  128 MiB  Minimal Alpine userspace…
 # declared SHA-256s. A template the caller cannot see returns the
 # same 404 an SDK would see.
 nanovm templates show alpine-base
+
+# Use a template name in place of an image path.
+nanovm run --template alpine-base --memory-mib 128
+
+# For a registered web service, expose its guest ports on server loopback.
+nanovm run --template web --port 8080 --port 8081 --memory-mib 512
 ```
 
-Both pass through `NANOVM_SERVER` / `NANOVM_TOKEN` like the other
-subcommands.
+These commands use `NANOVM_SERVER` and `NANOVM_TOKEN`. Each `--port`
+requests an ephemeral listener on the server's loopback interface.
+Use the authenticated `/v1/vms/{id}/ports/{guest_port}` route to reach
+the service. A running VM can still be waiting for the service to start.
+Specify memory and CPU counts appropriate for the guest. The CLI defaults
+to 256 MiB and one vCPU.
 
 ## Reloading
 
