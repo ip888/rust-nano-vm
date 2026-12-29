@@ -830,10 +830,12 @@ dependencies = [
  "clap",
  "kvm-bindings",
  "kvm-ioctls",
+ "libc",
  "reqwest",
  "rustix",
  "serde",
  "serde_json",
+ "tempfile",
  "tracing",
  "tracing-subscriber",
 ]
