@@ -40,3 +40,7 @@ jobs:
         run: npm test
       - name: Build
         run: npm run build
+      - name: Check ESM and CommonJS package exports
+        run: |
+          node --input-type=module -e 'import { NanoVM } from "@nanovm/sdk"; new NanoVM({ baseUrl: "http://localhost" })'
+          node -e 'const { NanoVM } = require("@nanovm/sdk"); new NanoVM({ baseUrl: "http://localhost" })'
