@@ -147,7 +147,7 @@ export function AssessmentLeadForm({ webhookConfigured }: Props) {
       />
       <label className="flex items-start gap-3 text-sm leading-relaxed text-[var(--color-fg-dim)]">
         <input
-          className="mt-1"
+          className="size-6 shrink-0"
           type="checkbox"
           name="optIn"
           required
@@ -161,7 +161,7 @@ export function AssessmentLeadForm({ webhookConfigured }: Props) {
       {error && (
         <p
           role="alert"
-          className="rounded-md border border-red-800 bg-red-950/40 p-4 text-sm text-red-200"
+          className="rounded-md border border-[var(--color-warning)] bg-[var(--color-bg-elev)] p-4 text-sm text-[var(--color-warning)]"
         >
           {error}
         </p>
@@ -169,7 +169,7 @@ export function AssessmentLeadForm({ webhookConfigured }: Props) {
       {!webhookConfigured && emailOpened && (
         <p
           role="status"
-          className="rounded-md border border-emerald-800 bg-emerald-950/40 p-4 text-sm text-emerald-200"
+          className="rounded-md border border-[var(--color-accent)] bg-[var(--color-panel)] p-4 text-sm text-[var(--color-fg)]"
         >
           Your email client should open with a completed draft. Review it and
           send the email to support@nanovm.app to complete your submission.
@@ -178,7 +178,7 @@ export function AssessmentLeadForm({ webhookConfigured }: Props) {
       <button
         type="submit"
         disabled={submitting}
-        className="w-fit rounded-md bg-[var(--color-accent)] px-5 py-3 font-medium text-black transition hover:bg-[#6aaaff] disabled:cursor-wait disabled:opacity-60"
+        className="w-fit rounded-md bg-[var(--color-accent)] px-5 py-3 font-medium text-white transition hover:bg-[var(--color-hover)] disabled:cursor-wait disabled:bg-[var(--color-fg-dim)]"
       >
         {submitting
           ? "Preparing…"

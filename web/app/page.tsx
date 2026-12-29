@@ -1,181 +1,170 @@
-import GitHubStats from "./components/GitHubStats";
 import Link from "next/link";
+import GitHubStats from "./components/GitHubStats";
+import styles from "./home.module.css";
 
 export const revalidate = 300;
 
-export default function Home() {
+const repo = "https://github.com/ip888/rust-nano-vm";
+const file = repo + "/blob/main/";
+const tested = "f0bdf7aacc8ab103d5966285e988658472c5d613";
+const catalogue = file + "tools/demo/README.md";
+const guests = [
+  ["Spring Petclinic", "Java 21 · Release", "4.661877", "0.490066", "0.113473"],
+  ["Python catalogue", "Debug", "0.327851", "0.049683", null],
+  ["Node.js catalogue", "Debug", "0.232528", "0.099487", null],
+];
+
+function Snapshot() {
   return (
-    <>
-      <a
-        href="#main-content"
-        className="sr-only z-50 rounded bg-[var(--color-fg)] px-4 py-2 text-[var(--color-bg)] focus:not-sr-only focus:fixed focus:left-4 focus:top-4"
-      >
-        Skip to content
-      </a>
-      <main
-        id="main-content"
-        className="mx-auto min-h-screen max-w-4xl px-6 py-16 md:py-24"
-      >
-        <header className="mb-16 md:mb-24">
-          <div className="mb-4 inline-flex items-center gap-2 rounded-full border border-[var(--color-border)] bg-[var(--color-bg-elev)] px-3 py-1 text-xs font-medium text-[var(--color-fg-dim)]">
-            <span
-              className="h-1.5 w-1.5 rounded-full bg-[var(--color-accent)]"
-              aria-hidden="true"
-            />
-            Linux x86_64 + KVM
-          </div>
-          <h1 className="mb-6 text-5xl font-semibold leading-[1.05] tracking-tight md:text-6xl lg:text-7xl">
-            Sub-second JVM cold-start
-            <br />
-            <span className="text-[var(--color-fg-dim)]">
-              feasibility for enterprise Java.
-            </span>
-          </h1>
-          <p className="max-w-2xl text-lg leading-relaxed text-[var(--color-fg-dim)] md:text-xl">
-            KVM microVM snapshot/restore plus MAP_PRIVATE fork-many. Our
-            reproducible Spring Petclinic prototype restored a warmed Spring
-            Boot workload in{" "}
-            <span className="text-[var(--color-fg)]">3.37 ms p50</span>.
-            Assess whether the same approach fits your application and
-            operating environment.
-          </p>
-          <div className="mt-8 flex flex-wrap gap-3">
-            <Link
-              href="/assessment"
-              className="rounded-md bg-[var(--color-accent)] px-5 py-3 font-medium text-black transition hover:bg-[#6aaaff] focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-[var(--color-accent)]"
-            >
-              View the paid assessment
-            </Link>
-            <a
-              href="https://github.com/ip888/rust-nano-vm/blob/main/BENCHMARKS.md"
-              className="rounded-md border border-[var(--color-border)] px-5 py-3 font-medium transition hover:border-[var(--color-fg-faint)] focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-[var(--color-accent)]"
-            >
-              Read benchmark methodology
-            </a>
-          </div>
-        </header>
-
-        <section
-          aria-labelledby="prototype-results"
-          className="mb-16 grid grid-cols-1 gap-8 md:grid-cols-3"
-        >
-          <h2 id="prototype-results" className="sr-only">
-            Snapshot and fork prototype results
-          </h2>
-          <Metric
-            label="Warm restore, p50"
-            value="3.37 ms"
-            detail="Spring Petclinic, 20 forks, one host"
-          />
-          <Metric
-            label="Parallel restore"
-            value="< 1 s"
-            detail="50 tinyconfig guests, one prototype run"
-          />
-          <Metric
-            label="Incremental RSS per fork"
-            value="172 KiB"
-            detail="Tinyconfig guest, fresh host, prototype run"
-          />
-        </section>
-
-        <section className="mb-16" aria-labelledby="assessment-heading">
-          <div className="rounded-lg border border-[var(--color-border)] bg-[var(--color-bg-elev)] p-7 md:p-8">
-            <p className="mb-3 text-xs font-medium uppercase tracking-wider text-[var(--color-accent)]">
-              Paid, scoped engagement
-            </p>
-            <h2
-              id="assessment-heading"
-              className="mb-4 text-3xl font-semibold tracking-tight"
-            >
-              JVM Cold-Start Feasibility Assessment
-            </h2>
-            <p className="mb-6 max-w-2xl text-[var(--color-fg-dim)]">
-              A technical assessment to test one representative Java workload,
-              quantify cold-start behavior, and identify application, image, and
-              infrastructure constraints before you commit to an integration.
-              It is not a compatibility guarantee or a production deployment
-              engagement.
-            </p>
-            <div className="flex flex-wrap gap-3">
-              <Link
-                href="/assessment"
-                className="rounded-md bg-[var(--color-fg)] px-5 py-3 font-medium text-[var(--color-bg)] transition hover:bg-white focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-[var(--color-accent)]"
-              >
-                Prerequisites and deliverables
-              </Link>
-              <a
-                href="/jvm-cold-start-feasibility-assessment.txt"
-                download
-                className="rounded-md border border-[var(--color-border)] px-5 py-3 font-medium transition hover:border-[var(--color-fg-faint)] focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-[var(--color-accent)]"
-              >
-                Download one-page brief
-              </a>
-            </div>
-          </div>
-        </section>
-
-        <section className="mb-16" aria-labelledby="project-progress">
-          <h2
-            id="project-progress"
-            className="mb-6 text-2xl font-semibold tracking-tight"
-          >
-            Project progress
-          </h2>
-          <GitHubStats
-            owner="ip888"
-            repo="rust-nano-vm"
-            fallbackStars={0}
-            fallbackForks={0}
-          />
-        </section>
-
-        <footer className="mt-24 border-t border-[var(--color-border)] pt-8 text-sm text-[var(--color-fg-faint)]">
-          <nav aria-label="Footer" className="flex flex-wrap gap-x-6 gap-y-2">
-            <a
-              href="https://github.com/ip888/rust-nano-vm"
-              className="transition hover:text-[var(--color-fg)] focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-[var(--color-accent)]"
-            >
-              GitHub
-            </a>
-            <a
-              href="https://github.com/ip888/rust-nano-vm/tree/main/docs/prototypes"
-              className="transition hover:text-[var(--color-fg)] focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-[var(--color-accent)]"
-            >
-              Prototype docs
-            </a>
-            <Link
-              href="/assessment"
-              className="transition hover:text-[var(--color-fg)] focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-[var(--color-accent)]"
-            >
-              Assessment
-            </Link>
-            <span>Licensed Apache-2.0 OR MIT.</span>
-          </nav>
-        </footer>
-      </main>
-    </>
+    <figure className={styles.diagram}>
+      <figcaption>Spring Petclinic <span>H2 state</span></figcaption>
+      <div className={styles.source}>NanoSeed <span>Warm snapshot</span></div>
+      <svg viewBox="0 0 300 60" aria-hidden="true" preserveAspectRatio="none">
+        <path d="M150 0V60 M48 60V40Q48 30 58 30H242Q252 30 252 40V60"
+          stroke="currentColor" fill="none" strokeWidth="1.5" />
+        <circle cx="150" cy="30" r="4" fill="currentColor" />
+      </svg>
+      <div className={styles.copies}>
+        {[1, 2, 3].map(i => (
+          <div key={i}><span>VM 0{i}</span>NanoFork{i}</div>
+        ))}
+      </div>
+      <p>All three copies inherited the same city. Each kept its own edit.</p>
+    </figure>
   );
 }
 
-function Metric({
-  label,
-  value,
-  detail,
-}: {
-  label: string;
-  value: string;
-  detail: string;
-}) {
+export default function Home() {
   return (
-    <div className="rounded-lg border border-[var(--color-border)] bg-[var(--color-bg-elev)] p-6">
-      <div className="mb-1 text-xs uppercase tracking-wider text-[var(--color-fg-faint)]">
-        {label}
-      </div>
-      <div className="mb-2 text-3xl font-semibold tracking-tight">
-        {value}
-      </div>
-      <div className="text-sm text-[var(--color-fg-dim)]">{detail}</div>
+    <div className={styles.home}>
+      <a href="#main-content" className="sr-only focus:not-sr-only">Skip to content</a>
+      <header>
+        <Link href="/" className={styles.brand}>nano<span>vm</span></Link>
+        <nav aria-label="Main">
+          <a href="#results">Results</a>
+          <a href={file + "README.md"}>README</a>
+          <a href={repo}>GitHub ↗</a>
+        </nav>
+      </header>
+      <main id="main-content">
+        <section className={styles.hero}>
+          <div>
+            <p className={styles.label}>Rust + KVM / Developer preview</p>
+            <h1>Warm up once.<br /><span>Test in isolation.</span></h1>
+            <p>NanoVM is an open-source, language-independent application snapshot and execution runtime.
+              Start your app in a Linux microVM, capture its warmed state and restore
+              a fresh copy for each test on your own CI runner.</p>
+            <div className={styles.actions}>
+              <a href={file + "docs/java-cold-start-quickstart.md"}>Java quickstart →</a>
+              <a href={catalogue}>Python &amp; Node.js</a>
+            </div>
+          </div>
+          <Snapshot />
+        </section>
+
+        <section aria-labelledby="start">
+          <p className={styles.label}>Getting started</p>
+          <h2 id="start">Choose a workload</h2>
+          <p>Use a <a href={file + "docs/kvm-host.md"}>Linux x86-64 host</a> with
+            Intel VT-x or AMD-V and read/write access to <code>/dev/kvm</code>.
+            Allow space for the snapshot and RAM for every live guest. Mock tests skip guest boot.</p>
+          <div className={styles.columns}>
+            <article>
+              <h3>Java integration tests</h3>
+              <p>Warm Spring Petclinic on JDK 21. Check each fork acknowledgment,
+                readiness and HTTP response before testing independent H2 writes.</p>
+              <a href={file + "tools/demo/junit.md"}>Run JUnit on KVM ↗</a>
+            </article>
+            <article>
+              <h3>Python &amp; Node.js services</h3>
+              <p>Build the Python or <a href={catalogue + "#node-22-reference"}>Node.js 22</a> catalogue.
+                Fork twice via the REST API and verify distinct identities, counters and cleanup.</p>
+              <a href={catalogue + "#check-snapshot-deletion-and-guest-file-isolation"}>Test recovery and isolation ↗</a>
+            </article>
+            <article>
+              <h3>Self-hosted CI</h3>
+              <p>Share the initial setup across a test suite. Compare total job time
+                including warmup, snapshot, restores and teardown with your existing setup.</p>
+              <nav aria-label="Client libraries">
+                <a href={file + "docs/openapi.json"}>API</a>
+                {["Java", "Python", "TypeScript"].map(name =>
+                  <a key={name} href={file + "clients/" + name.toLowerCase() + "/README.md"}>{name}</a>)}
+              </nav>
+            </article>
+          </div>
+          <p><strong>Verified on KVM.</strong> One JUnit 5 test used the Java SDK and
+            Testcontainers driver to check two Python guests with independent counters.
+            A separate recovery test confirmed a prewarmed copy kept the original
+            temporary file after snapshot deletion. This covers volatile guest storage only.</p>
+          <p><strong>Experimental OCI support.</strong> Package trusted local images as
+            verified version 2 initramfs templates. Pin both kernel and archive hashes.
+            Arbitrary images and disk-backed root filesystems are outside this KVM path.
+            Copy-on-write memory isolates guest writes. External databases, credentials
+            and network connections need application-specific handling.</p>
+        </section>
+
+        <section id="results" aria-labelledby="measurements">
+          <p className={styles.label}>Intel KVM / 29 December 2026</p>
+          <h2 id="measurements">What the restore timer measured</h2>
+          <p>One successful run per workload on a Core i5-5250U with 2 cores,
+            4 threads and 7,835 MiB RAM. These worker spans exclude HTTP probes.
+            Build profiles and workloads differ. Each column is one observation in order.</p>
+          <table>
+            <caption>Worker restore duration in seconds</caption>
+            <thead><tr><th scope="col">Guest</th><th scope="col">First</th><th scope="col">Second</th><th scope="col">Third</th></tr></thead>
+            <tbody>{guests.map(([name, build, ...times]) => (
+              <tr key={name}>
+                <th scope="row">{name}<span>{build}</span></th>
+                {times.map((time, i) => <td key={i}>{time ?? <span aria-label="No third copy">—</span>}</td>)}
+              </tr>
+            ))}</tbody>
+          </table>
+          <p className={styles.commit}>Tested commit <a href={repo + "/commit/" + tested}>{tested}</a></p>
+          <h3>When did Petclinic answer?</h3>
+          <p>All times below are cumulative seconds from control-plane launch.
+            Parent readiness arrived at 66.327 s and the first HTTP 200 at 66.348 s.
+            The snapshot API returned 201 at 85.264 s. No separate snapshot duration was recorded.</p>
+          <p>Child readiness arrived at 90.236, 92.110 and 92.705 s.
+            Their first HTTP 200 responses arrived at 91.206, 92.354 and 92.790 s.
+            Three distinct hook acknowledgments matched the children.
+            Cleanup removed all four VMs and the snapshot.</p>
+          <h3>What failed before the successful retry?</h3>
+          <p>The debug server missed its 10-second startup deadline. Memory pressure
+            stopped the first release run after one restore. The same release artifacts
+            passed after closing applications. Child clocks lagged by 20, 26 and 26 seconds
+            before client correction. Correct time at the first resumed instruction remains unverified.</p>
+          <p>These samples cannot establish percentiles, a general speedup or production readiness.
+            The earlier Intel acceptance run used a different revision and timing method.</p>
+          <nav aria-label="Measurement sources">
+            <a href={file + "docs/intel-kvm-acceptance-2026-12-29.md"}>December 29 acceptance record</a>
+            <a href={file + "BENCHMARKS.md"}>Benchmark methodology</a>
+            <a href={file + "docs/intel-kvm-acceptance.md"}>Earlier Intel acceptance</a>
+            <a href={file + "tools/demo/petclinic.py"}>Petclinic recorder</a>
+          </nav>
+        </section>
+
+        <section>
+          <h2>Evaluate your JVM workload</h2>
+          <p>A paid feasibility assessment covers one application, its startup costs
+            and the constraints on safe reuse in your environment.</p>
+          <nav aria-label="Assessment">
+            <Link href="/assessment">Scope and prerequisites</Link>
+            <a href="/jvm-cold-start-feasibility-assessment.txt" download>Download the brief</a>
+          </nav>
+        </section>
+        <section>
+          <h2>Project activity</h2>
+          <GitHubStats owner="ip888" repo="rust-nano-vm" fallbackStars={0} fallbackForks={0} />
+        </section>
+      </main>
+      <footer>
+        <nav aria-label="Project">
+          <a href={repo}>GitHub</a>
+          <a href={file + "README.md#roadmap"}>Roadmap</a>
+          <a href={file + "docs-site/content/security.md"}>Security</a>
+          <a href={file + "LICENSE-APACHE"}>Apache-2.0</a> or <a href={file + "LICENSE-MIT"}>MIT</a>
+        </nav>
+      </footer>
     </div>
   );
 }
