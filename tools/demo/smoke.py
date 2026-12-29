@@ -140,7 +140,8 @@ def kill_private_group(server):
     try:
         os.killpg(server.pid, signal.SIGKILL)
     except ProcessLookupError:
-        pass
+        return False
+    return True
 
 
 def shutdown(server, grace=15):
@@ -154,10 +155,10 @@ def shutdown(server, grace=15):
         kill_private_group(server)
         server.wait(timeout=5)
         raise RuntimeError("server shutdown deadline exceeded") from exc
-    if code != 0:
-        # The session leader may already be gone while workers are still alive.
-        kill_private_group(server)
-        raise RuntimeError("server failed, inspect server.log")
+    # Even a successful session leader can leave a running worker behind.
+    leftovers = kill_private_group(server)
+    require(code == 0, "server failed, inspect server.log")
+    require(not leftovers, "server left workers running after shutdown")
 
 
 def main():
