@@ -1,169 +1,110 @@
 # Deploying `nanovm-control-plane`
 
-Three production paths, ordered by setup cost.
+The deployment examples below default to the **mock** backend. The image
+name and a successful health check do not establish KVM execution. For a
+local guest, follow the [host checks](../docs/kvm-host.md) and
+[reference catalogue](../tools/demo/README.md) before configuring a fleet.
+Verify the guest response and cleanup on each target host.
 
 > **Already deployed?** See [ONBOARDING.md](ONBOARDING.md) for the operator playbook on turning a signed customer into a billable tenant in ~10 minutes (token issuance → ingress → per-org telemetry → billing query).
 >
 > **Enterprise / on-prem / air-gap install?** See [enterprise/README.md](enterprise/README.md) for the network-isolated deploy path, support-boundary matrix, feature-flag guidance, and SBOM / cosign verification.
 
-## Path 1 — Fly.io (~5 minutes)
+## Fly.io
 
-Fly.io's performance machines expose `/dev/kvm` directly. Cheapest way to get a real-KVM nanovm online today.
+The repository's [fly.toml](../fly.toml) deploys the website. Use a
+separate app configuration for the control plane. Check device and
+cgroup access on the target before considering fleet mode. The runtime
+image has BusyBox only, so run HTTP checks from an authorized client.
 
-```sh
-flyctl launch --image ghcr.io/ip888/nanovm-control-plane-kvm:latest \
-  --name nanovm-acme \
-  --vm-cpu-kind performance \
-  --vm-memory 4096 \
-  --region iad
-flyctl secrets set NANOVM_API_TOKENS="acme:$(openssl rand -hex 24)"
-flyctl deploy
-```
-
-Confirm `/dev/kvm` is available and the backend self-reports as `kvm`:
-
-```sh
-flyctl ssh console -C 'curl -fs http://127.0.0.1:8080/v1/health \
-  -H "Authorization: Bearer <your-token>" | jq .backend'
-# → "kvm"
-```
-
-## Path 2 — Kubernetes via Helm (production shape)
-
-Works on any cluster whose nodes expose `/dev/kvm`. Tested on:
-- AWS EKS with `m5.metal` / `c5.metal` node groups
-- GKE with `c2-standard-*` nodes (nested virt opt-in)
-- on-prem bare metal with the KVM kernel module loaded
+## Kubernetes via Helm
 
 ### One-time node setup
 
-Label the KVM-capable nodes so the chart's `nodeSelector` finds them:
-
-```sh
-kubectl label node <node-name> nanovm.app/kvm=true
-```
-
-If your nodes use a non-standard `kvm` group GID (Debian = 36, RHEL = 78), set it in your override:
-
-```yaml
-podSecurityContext:
-  runAsGroup: 36   # or 78 for RHEL-family
-  fsGroup: 36
-```
+For fleet only, match `nodeSelector` to the labels on your KVM nodes.
+Check the group ID with `stat -c %g /dev/kvm` on each target and adapt
+the [chart values](helm/nanovm/values.yaml) to the node permissions.
+Device access alone is insufficient for fleet mode.
 
 ### Install
 
-The chart **requires** either `config.apiTokens` or `tokensSecret.existingSecret` to be set — it won't render an auth-disabled deployment by default. Two shapes:
+Use an existing Secret in the target namespace with a
+`NANOVM_API_TOKENS` key. Keep the matching bearer token available to
+your client. Choose a verified image tag from the revision you tested.
 
 ```sh
-# Inline tokens (fine for dev / first-boot).
 helm install nanovm ./deploy/helm/nanovm \
-  --namespace nanovm --create-namespace \
-  --set config.apiTokens="acme:$(openssl rand -hex 24),globex:$(openssl rand -hex 24)"
-
-# Bring-your-own Secret (recommended for prod: managed by sealed-secrets / ExternalSecrets / Vault).
-kubectl -n nanovm create secret generic nanovm-tokens \
-  --from-literal=NANOVM_API_TOKENS="acme:$(openssl rand -hex 24)"
-helm install nanovm ./deploy/helm/nanovm \
-  --namespace nanovm --create-namespace \
+  --namespace nanovm \
+  --set-string image.tag="${NANOVM_IMAGE_TAG:?set a verified image tag}" \
   --set tokensSecret.existingSecret=nanovm-tokens
-```
-
-To deliberately run auth-off on a throwaway cluster, set `config.apiTokens=NONE` (literal string).
-
-Production overrides worth setting:
-
-```yaml
-image:
-  tag: "0.0.3"  # pin to a released version, never `latest`
-
-# Tokens managed out-of-band — chart doesn't render its own Secret.
-tokensSecret:
-  existingSecret: nanovm-tokens
-
-config:
-  forkQuotaPerSec: 50
-  warmPoolPerSnapshot: 8
-  snapshotStore: "s3://acme-nanovm-snapshots/prod"
-
-serviceMonitor:
-  enabled: true           # if you run Prometheus Operator
-
-ingress:
-  enabled: true
-  className: nginx
-  hosts:
-    - host: api.nanovm.acme.com
-      paths: [{path: /, pathType: Prefix}]
-  tls:
-    - hosts: [api.nanovm.acme.com]
-      secretName: nanovm-tls
 ```
 
 ### Verify
 
 ```sh
-kubectl -n nanovm port-forward svc/nanovm 8080:8080 &
-curl -fs http://127.0.0.1:8080/v1/health \
-  -H "Authorization: Bearer <acme-token>" | jq .backend
-# → "kvm"
+kubectl -n nanovm port-forward svc/nanovm 8080:8080
 ```
 
-## Path 3 — AWS Nitro bare-metal (`*.metal`)
-
-Use this when you want a single-tenant deploy without K8s overhead.
+From a second terminal with `NANOVM_TOKEN` set, inspect the configured label.
 
 ```sh
-# 1. Spin up an m5.metal (or c5.metal, c6id.metal, ...).
-# 2. Confirm /dev/kvm is exposed:
-ls -l /dev/kvm
-# crw-rw---- 1 root kvm 10, 232 Jun 27 ... /dev/kvm
-
-# 3. Install docker (or podman) + the nanovm image:
-sudo apt-get install -y docker.io
-sudo docker pull ghcr.io/ip888/nanovm-control-plane-kvm:latest
-
-# 4. Run with /dev/kvm mapped through:
-sudo docker run -d --restart unless-stopped \
-  --name nanovm \
-  --device /dev/kvm \
-  -p 8080:8080 \
-  -e NANOVM_API_TOKENS="acme:$(openssl rand -hex 24)" \
-  ghcr.io/ip888/nanovm-control-plane-kvm:latest
+curl -fs http://127.0.0.1:8080/v1/health \
+  -H "Authorization: Bearer ${NANOVM_TOKEN:?set the client token}" | jq .backend
+# Default label: "mock"
 ```
 
-systemd unit for the same: `deploy/systemd/nanovm.service` (TODO follow-up).
+## Docker on a single host
+
+For a local API check, use a private environment file containing
+`NANOVM_API_TOKENS`. Use the same client check as above. The default
+mock backend needs no device mapping.
+
+```sh
+docker run --rm --name nanovm \
+  -p 127.0.0.1:8080:8080 \
+  --env-file "${NANOVM_ENV_FILE:?set the private file path}" \
+  "ghcr.io/ip888/nanovm-control-plane-kvm:${NANOVM_IMAGE_TAG:?set a verified image tag}"
+```
 
 ## What gets shipped
 
 | Component | Image | Use case |
 |---|---|---|
 | `Dockerfile` | `ghcr.io/ip888/nanovm-control-plane` | mock backend, dev / smoke tests |
-| `Dockerfile.kvm` (this PR) | `ghcr.io/ip888/nanovm-control-plane-kvm` | production, real KVM |
+| `Dockerfile.kvm` | `ghcr.io/ip888/nanovm-control-plane-kvm` | Fleet binaries included, mock by default |
 
-The Helm chart defaults to the KVM image; switch the `image.repository` to the plain repository if you want the mock backend in cluster (useful for staging clusters without `/dev/kvm`).
+The Helm chart uses the fleet-capable image. Its `config.backend` defaults
+to `mock`. Before selecting `fleet`, verify access to `/dev/kvm`, a writable
+delegated cgroup v2 subtree and adequate snapshot storage. Review
+[`config.fleet.prerequisitesConfirmed`](helm/nanovm/values.yaml) with the
+operator. The chart sets the fleet health label to `kvm-fleet`.
 
-## Default kernel + rootfs (server-side fallback)
+## Booting a KVM guest
 
-By default the KVM backend requires each `POST /v1/vms` request to specify `kernel` and `rootfs` paths — the control plane doesn't ship an opinionated Linux. To let clients call `POST /v1/vms {}` (empty body) and get a working VM, set three env vars pointing at a kernel + rootfs already present on the machine / inside the container:
+The files under `/usr/local/share/nanovm/` are packaging fixtures.
+The worker loads a bzImage, while the bundled `vmlinux` is ELF. The
+worker also does not attach a rootfs disk. The legacy environment
+defaults for kernel, disk and command line cannot boot this pair.
 
-| Env var | Purpose | Example |
-|---|---|---|
-| `NANOVM_DEFAULT_KERNEL_PATH` | Absolute path to a kernel image (`vmlinux` or `bzImage`) | `/usr/local/share/nanovm/vmlinux` |
-| `NANOVM_DEFAULT_ROOTFS_PATH` | Absolute path to a rootfs image | `/usr/local/share/nanovm/rootfs.ext4` |
-| `NANOVM_DEFAULT_KERNEL_CMDLINE` | Kernel cmdline for the default boot | `console=ttyS0 reboot=k panic=1 pci=off root=/dev/vda rw` |
+For the [catalogue examples](../tools/demo/README.md), register a
+[verified version 2 initramfs template](../docs/templates.md#file-format).
+Mount its bzImage and archive at the same absolute paths for the server
+and worker. Set `NANOVM_TEMPLATES_PATH` to the registry file before
+starting the server. Select the template by name on `POST /v1/vms`.
 
-Server-side defaults **only apply when the request field is unset**. For `kernel` / `rootfs` an explicit request value wins over the default. `cmdline` is a special case — the wire type can't distinguish an omitted field from an explicit empty string, so an empty cmdline is treated as "unset" and falls through to the default; deliberately-empty cmdlines are a rare backend-specific need (`flat_binary` VMs) that doesn't pass through this code path. Unset any of the three env vars and callers must supply that field on every request.
-
-Since #148, `Dockerfile.kvm` bakes a Firecracker sample kernel + rootfs at `/usr/local/share/nanovm/` and sets `NANOVM_DEFAULT_KERNEL_PATH` / `NANOVM_DEFAULT_ROOTFS_PATH` so `docker run ghcr.io/ip888/nanovm-control-plane-kvm` boots a demo VM against `POST /v1/vms {}` out of the box. Override at runtime with `-v /host/img:/img -e NANOVM_DEFAULT_KERNEL_PATH=/img/vmlinux …` or Helm `extraVolumes` + `env`.
+Creating a VM and starting it are separate requests. After creation,
+call `POST /v1/vms/{id}/start`, check application readiness and destroy
+the VM with `DELETE /v1/vms/{id}` when finished.
 
 ## Forwarding a guest HTTP service
 
-Request a guest port when creating a VM:
+For the Python catalogue, request a port on creation. After starting the
+guest, [synchronize its clock and check readiness](../docs/templates.md#check-readiness-and-inspect-a-reference-guest).
 
 ```json
 {
-  "memory_mib": 2048,
+  "template": "python",
+  "memory_mib": 384,
   "port_forwards": [
     { "guest_port": 8080, "host_address": "127.0.0.1", "host_port": 0 }
   ]

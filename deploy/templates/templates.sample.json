@@ -3,7 +3,7 @@
   "templates": [
     {
       "name": "alpine-base",
-      "description": "Minimal Alpine userspace. The Firecracker 'hello' rootfs that `tools/kvm-images/fetch.sh` lays down. Pass `template: \"alpine-base\"` instead of raw kernel/rootfs paths for a sanity-check boot.",
+      "description": "Firecracker Alpine sample for registry and mock API checks. The ELF kernel is incompatible with NanoVM's KVM bzImage loader.",
       "visibility": "public",
       "kernel": "/var/lib/nanovm/img/vmlinux",
       "kernel_sha256": "882fa465c43ab7d92e31bd4167da3ad6a82cb9230f9b0016176df597c6014cef",

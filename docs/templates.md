@@ -1,11 +1,9 @@
 # Sandbox templates
 
-A **template** is a named, immutable pointer to a bootable image set
-— `(kernel, rootfs, cmdline, defaults)` plus optional labels and an
-optional warm base snapshot id — with public-or-org tenancy.
-Customers launch sandboxes by name (`POST /v1/vms {"template":
-"python-3-12-slim"}`) instead of handing over `kernel` / `rootfs`
-paths themselves.
+A template names guest files, boot settings and visibility. For KVM, use
+a version 2 registry with a verified initramfs. The worker loads the
+archive into memory and does not attach a rootfs disk. The block fields
+remain available for registry compatibility and mock API checks.
 
 ## Enabling the registry
 
@@ -26,30 +24,32 @@ either way.
 
 If the registry file is present but malformed (bad JSON, unknown
 `version`, duplicate names, invalid visibility, declared hash
-mismatch under `NANOVM_TEMPLATE_IMAGE_VERIFY=1`), the server **refuses
+mismatch), the server **refuses
 to start**. The error is logged with the offending template name.
 
 ## File format
 
-Replace the abbreviated hashes below with the SHA-256 digests of your actual files.
+This example uses the Python catalogue. Replace the paths and hash
+placeholders with the files and SHA-256 digests from your build.
 Template names allow lowercase ASCII letters, digits and hyphens.
 
 ```jsonc
 {
-  "version": 1,
+  "version": 2,
   "templates": [
     {
-      "name": "python-3-12-slim",
-      "description": "Python 3.12 + uv + pip. 512 MiB.",
+      "name": "python",
+      "description": "Python catalogue, 384 MiB.",
       "visibility": "public",
-      "kernel": "/var/lib/nanovm/img/vmlinux",
-      "kernel_sha256": "882fa4…cef",
-      "rootfs": "/var/lib/nanovm/img/python-3.12-slim.ext4",
-      "rootfs_sha256": "7a1c…",
-      "cmdline": "console=ttyS0 reboot=k panic=1 pci=off",
+      "kernel": "/var/lib/nanovm/img/bzImage-jvm",
+      "kernel_sha256": "<kernel SHA-256>",
+      "rootfs_kind": "initramfs",
+      "rootfs": "/var/lib/nanovm/img/python.cpio.gz",
+      "rootfs_sha256": "<rootfs SHA-256>",
+      "cmdline": "console=ttyS0,115200 panic=1 rdinit=/init",
       "default_vcpus": 1,
-      "default_memory_mib": 512,
-      "labels": { "runtime": "python", "major": "3.12" }
+      "default_memory_mib": 384,
+      "labels": { "runtime": "python" }
     }
   ]
 }
@@ -64,9 +64,10 @@ Field reference:
 | `visibility` | yes | `"public"` or `"org"`. |
 | `owner_org` | if `visibility == "org"` | Org id this template is scoped to. Forbidden when `visibility == "public"`. |
 | `kernel` | yes | Absolute on-host path to the kernel image. |
-| `kernel_sha256` | no (yes when `NANOVM_TEMPLATE_IMAGE_VERIFY=1`) | Lowercase hex SHA-256 of the kernel file. Verified on load. |
-| `rootfs` | yes | Absolute on-host path to the rootfs image. |
-| `rootfs_sha256` | no (yes under strict mode) | Lowercase hex SHA-256 of the rootfs file. |
+| `kernel_sha256` | for initramfs or strict mode | Lowercase hex SHA-256 of the kernel file. Verified on load. |
+| `rootfs_kind` | for initramfs | Select the boot mode explicitly in version 2. Omission defaults to `block`. |
+| `rootfs` | yes | Absolute path to the guest archive for an initramfs template. |
+| `rootfs_sha256` | for initramfs or strict mode | Lowercase hex SHA-256 of the rootfs file. |
 | `cmdline` | no | Kernel command line. Empty is allowed but unusual. |
 | `default_vcpus` | no | Surfaced by `GET /v1/templates`. Advisory in phase 1 — the request's `vcpus` wins. |
 | `default_memory_mib` | no | Same policy as `default_vcpus`. |
@@ -75,11 +76,10 @@ Field reference:
 
 ## Initramfs templates
 
-Registry version 1 retains its block-device behavior. Version 2 also
+Registry version 1 describes block images only. Version 2 also
 accepts `"rootfs_kind": "initramfs"` and `"initramfs+fork-hook"`. Use the
 latter only for guests that acknowledge each fork after reseeding. The
-default is `"block"`. Older
-servers reject version 2. The registry file loader requires both image
+default is `"block"`. Older servers reject version 2. The registry file loader requires both image
 hashes for an initramfs, even when verification is optional for disks.
 Protect the local files from changes after startup.
 
@@ -115,45 +115,36 @@ The server rejects those overrides with HTTP 400.
 3. NANOVM_DEFAULT_KERNEL_PATH / …     (fall-through for anything still unset)
 ```
 
-A power user who normally runs `template: "python-3-12-slim"` can
-still point at a staging rootfs for a one-off boot:
-
-```jsonc
-{ "template": "python-3-12-slim", "rootfs": "/mnt/staging/custom.ext4" }
-```
-
-The explicit `rootfs` wins; `kernel` and `cmdline` still come from the
-template.
+This precedence applies to the legacy block fields only. Overriding a
+disk path cannot boot a disk-backed KVM guest.
 
 ## Sample
 
-`deploy/templates/templates.sample.json` ships one entry,
-`alpine-base`, pointing at the Firecracker "hello" kernel + rootfs
-that `tools/kvm-images/fetch.sh` lays down. Copy the file somewhere,
-point `NANOVM_TEMPLATES_PATH` at it, restart the control plane, and
-use `POST /v1/vms {"template":"alpine-base"}` to create the VM. Start it
-with `POST /v1/vms/{id}/start` and release it with `DELETE /v1/vms/{id}`.
+[`templates.sample.json`](../deploy/templates/templates.sample.json) contains
+one block template, `alpine-base`, for checking the registry and mock API.
+Declared hashes are checked on load. Before starting the server, set
+paths that it can read. The registry sample uses `/var/lib/nanovm/img/`
+while the container bundles the files under `/usr/local/share/nanovm/`.
+Set `NANOVM_TEMPLATES_PATH` to the registry file and restart the server.
+
+The Firecracker `vmlinux` is ELF and the KVM worker loads bzImage kernels.
+For a real guest follow the [catalogue instructions](../tools/demo/README.md)
+with the matching kernel profile and archive.
 
 ## Adding your own template
 
-1. Build or fetch a kernel + rootfs pair. The in-tree shape is a
-   Docker multi-stage build whose filesystem is exported, packed with
-   `mksquashfs` or `genext2fs`, and checked with SHA-256 — see
-   `tools/java-rootfs/` for a worked example, or
-   `tools/kvm-images/fetch.sh` for a minimal download + pin.
-2. Copy the two files to the on-host path the control plane runs
-   under (typically `/var/lib/nanovm/img/`).
-3. Compute their SHA-256:
+1. Build a matching bzImage and guest archive. For example, use the
+   Python catalogue with the JVM kernel profile.
+2. Make both files readable at the same paths for the server and worker.
+3. Compute their hashes.
 
    ```sh
-   sha256sum /var/lib/nanovm/img/vmlinux /var/lib/nanovm/img/python-3.12-slim.ext4
+   sha256sum /var/lib/nanovm/img/bzImage-jvm /var/lib/nanovm/img/python.cpio.gz
    ```
 
-4. Add an entry to `templates.json` with the name, visibility, paths,
-   cmdline, and hashes. Keep the file sorted by name for readability.
-5. Restart the control plane. The startup log line
-   `loaded sandbox template registry count=<N>` confirms the number
-   of entries picked up.
+4. Add the version 2 entry shown above with your paths and hashes.
+5. Restart the control plane and check `nanovm templates show python`.
+   Then [launch the guest and check readiness](#check-readiness-and-inspect-a-reference-guest).
 
 ## CLI
 
@@ -163,16 +154,14 @@ API an SDK would use:
 ```sh
 # List the templates the caller can see (public + their own org).
 nanovm templates list
-NAME                     VIS      VCPU     MEM   DESCRIPTION
-alpine-base              public      1  128 MiB  Minimal Alpine userspace…
 
 # Show paths and boot settings. Digests remain in the local registry.
 nanovm templates show alpine-base
 
-# Use a template name in place of an image path.
+# Exercise the sample on the mock backend.
 nanovm run --template alpine-base --memory-mib 128
 
-# For a registered web service, expose its guest ports on server loopback.
+# For a separately registered web service, expose ports on server loopback.
 nanovm run --template web --port 8080 --port 8081 --memory-mib 512
 ```
 

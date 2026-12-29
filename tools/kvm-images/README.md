@@ -1,31 +1,19 @@
 # `tools/kvm-images/`
 
-A tiny fetch-and-verify script that pulls a **kernel + rootfs pair
-suitable for booting a Linux microVM** and drops them into a target
-directory. Called from `Dockerfile.kvm`'s builder stage so the
-production KVM image ships with a working default `kernel` / `rootfs`
-— which is what makes `POST /v1/vms {}` succeed out of the box on
-`ghcr.io/ip888/nanovm-control-plane-kvm`.
+The fetch script verifies two Firecracker sample artifacts by SHA-256.
+`Dockerfile.kvm` includes them for compatibility. The sample `vmlinux`
+is ELF. NanoVM's KVM loader requires a bzImage, so this pair cannot
+serve as a KVM boot test. For a working guest start with the
+[Python or Node.js catalogue](../demo/README.md).
 
 ## What it downloads
 
 | File | Source | Size | Purpose |
 | --- | --- | --- | --- |
-| `vmlinux` | Firecracker `hello-vmlinux.bin` | ~5 MiB | Minimal Linux kernel with virtio-blk, virtio-net, ext4 built in |
-| `rootfs.ext4` | Firecracker `hello-rootfs.ext4` | ~50 MiB | Alpine Linux userspace |
+| `vmlinux` | Firecracker `hello-vmlinux.bin` | ~20 MiB | ELF kernel fixture |
+| `rootfs.ext4` | Firecracker `hello-rootfs.ext4` | 30 MiB | Alpine Linux userspace |
 
-Both come from
-[`s3.amazonaws.com/spec.ccfc.min/img/hello/`](https://s3.amazonaws.com/spec.ccfc.min/img/hello/),
-the URLs that AWS's [Firecracker "Getting Started" guide](https://github.com/firecracker-microvm/firecracker/blob/main/docs/getting-started.md)
-uses. They've been stable at that path for years.
-
-The images are minimal by design — booting a Python data-science
-stack requires a beefier rootfs, either by:
-
-- overriding `NANOVM_DEFAULT_ROOTFS_PATH` to a mounted volume with
-  your own image, or
-- running the workflow described in `tools/python-rootfs/` to build
-  a Python-batteries-included rootfs alongside this one.
+See [fetch.sh](fetch.sh) for the source URLs and exact SHA-256 digests.
 
 ## Usage
 
@@ -42,40 +30,16 @@ be done on the host manually.
 
 ## Refreshing the pins
 
-The URLs above are stable but the *contents* aren't versioned — a
-hypothetical AWS-side update to the "hello" images would silently
-change the SHA-256. To lock in the current contents:
-
-1. Run `./fetch.sh /tmp/kvm-images` locally.
-2. `sha256sum /tmp/kvm-images/*` — copy the two hex strings.
-3. Edit `fetch.sh`, replace the `KERNEL_SHA` / `ROOTFS_SHA` constants
-   and bump `SCHEMA_VERSION` so a stale Docker layer cache rebuilds.
-
-The pinned SHAs let CI catch a silently-mutated upstream. A checksum
-mismatch is treated as a build failure, not a warning.
-
-## Why not `apt install` an Alpine rootfs at build time?
-
-Two reasons:
-
-1. **Reproducibility.** A pinned tarball with a SHA-256 lock is trivially
-   reproducible; `apk add …` inside a build stage inherits upstream mirror
-   volatility, and the resulting image drifts by the day.
-
-2. **Layer size.** Firecracker's `hello-rootfs.ext4` is ~50 MiB and
-   already contains a functional Alpine userspace. Rolling our own
-   with `debootstrap`-style tooling would triple the layer count for
-   no functional gain at the demo scale.
-
-Long-term the right move is a nanovm-specific Alpine rootfs published
-under `ghcr.io/ip888/nanovm-images/` — same shape as this script, just
-pointing at our own registry. That's a follow-up PR.
+A changed download fails verification. Check the source and review the
+replacement independently before updating the pins. Update the digests in
+`fetch.sh` and [the sample registry](../../deploy/templates/templates.sample.json)
+together, increment `SCHEMA_VERSION` and rerun the fetch into an empty
+directory. Check the kernel format with `file` before using new artifacts.
 
 ## Using these images with the template registry
 
-The two files land at `/var/lib/nanovm/img/{vmlinux,rootfs.ext4}` on
-the KVM image. `deploy/templates/templates.sample.json` references
-them as the `alpine-base` template, so once
-`NANOVM_TEMPLATES_PATH=/etc/nanovm/templates.json` is set on the
-control plane, `POST /v1/vms {"template":"alpine-base"}` boots
-against these bytes. See [`docs/templates.md`](../../docs/templates.md).
+The container stores these files in `/usr/local/share/nanovm/`. The
+sample registry uses `/var/lib/nanovm/img/` instead. When checking
+registry loading, set the paths to the actual locations in your
+environment. A successful mock lifecycle checks the API only.
+See [`docs/templates.md`](../../docs/templates.md).
