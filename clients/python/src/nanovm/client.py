@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import json
+from contextlib import asynccontextmanager, contextmanager
 from typing import Any, AsyncIterator, Iterable, Iterator, List, Optional, Sequence, Tuple, Union
 
 import httpx
@@ -392,6 +393,16 @@ class NanoVM(_BaseClient):
             self._request("POST", f"/v1/snapshots/{snapshot_id}/fork")
         )
 
+    @contextmanager
+    def forked_vm(self, snapshot_id: int) -> Iterator[ForkResponse]:
+        """Fork for one scope. Delete only the child on exit, including test failures."""
+        fork = self.fork_snapshot(snapshot_id)
+        child_id = fork.vm.id
+        try:
+            yield fork
+        finally:
+            self.destroy_vm(child_id)
+
     # ------------------------------------------------------- high-level sandbox
 
     def list_templates(self) -> List[Template]:
@@ -650,6 +661,16 @@ class AsyncNanoVM(_BaseClient):
         return ForkResponse._from_dict(
             await self._request("POST", f"/v1/snapshots/{snapshot_id}/fork")
         )
+
+    @asynccontextmanager
+    async def forked_vm(self, snapshot_id: int) -> AsyncIterator[ForkResponse]:
+        """Fork for one scope. Delete only the child on exit, including test failures."""
+        fork = await self.fork_snapshot(snapshot_id)
+        child_id = fork.vm.id
+        try:
+            yield fork
+        finally:
+            await self.destroy_vm(child_id)
 
     async def list_templates(self) -> List[Template]:
         body = await self._request("GET", "/v1/templates")

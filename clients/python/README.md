@@ -52,11 +52,45 @@ with NanoVM(base_url="https://api.nanovm.app", api_token=TOKEN) as nv:
     nv.start_vm(vm.id)
     try:
         snap = nv.snapshot_vm(vm.id)
-        fork = nv.fork_snapshot(snap.id)
-        print(f"forked in {fork.fork_ms} ms")
+        try:
+            with nv.forked_vm(snap.id) as fork:
+                print(f"forked in {fork.fork_ms} ms")
+        finally:
+            nv.delete_snapshot(snap.id)
     finally:
         nv.destroy_vm(vm.id)
 ```
+
+### One fork per pytest test
+
+Use a running control plane and an existing warm snapshot with a guest agent.
+Set `NANOVM_URL`, `NANOVM_TOKEN` and `NANOVM_SNAPSHOT_ID` in the test environment.
+This example assumes the Python demo guest includes BusyBox.
+
+```python
+import os
+
+import pytest
+from nanovm import NanoVM
+
+
+@pytest.fixture
+def guest():
+    with NanoVM(os.environ["NANOVM_URL"], api_token=os.environ["NANOVM_TOKEN"]) as nv:
+        with nv.forked_vm(int(os.environ["NANOVM_SNAPSHOT_ID"])) as fork:
+            yield nv, fork.vm
+
+
+def test_guest(guest):
+    nv, vm = guest
+    assert nv.exec_vm(vm.id, "/nanovm/busybox", args=["true"]).exit_code == 0
+```
+
+With `AsyncNanoVM`, use `async with nv.forked_vm(snapshot_id) as fork`.
+The context manager attempts one child deletion on exit, even after an assertion
+fails. It leaves the source snapshot available for the next test. Cleanup errors
+propagate. Check the VM inventory if the process dies, the fork response is lost
+or teardown is interrupted. Check application readiness before using a service.
 
 ### Streaming exec
 
