@@ -5,10 +5,25 @@ import subprocess
 import unittest
 from unittest.mock import patch
 
-from image_aliases import MAIN, aliases, promote
+from image_aliases import MAIN, aliases, promote, release_tag
 
 
 class ImageAliases(unittest.TestCase):
+    def test_build_tags_stay_distinct_before_promotion(self):
+        versions = ["1.2.3", "1.2.3+amd", "1.2.3+intel", "1.2.3-amd", "1.2.3-rc.0+amd"]
+        refs = {"refs/tags/v" + v: v for v in versions}
+        self.assertEqual([release_tag(ref) for ref in refs],
+                         ["1.2.3", "1.2.3_amd", "1.2.3_intel", "1.2.3-amd", "1.2.3-rc.0_amd"])
+        for ref, sha in refs.items():
+            self.assertEqual(aliases(ref, sha, refs), [])
+
+    def test_invalid_or_colliding_tags_fail_before_build(self):
+        for version in ("1.2.3_amd", "1.2.3+bad..id", "1.2.3-01", "1.2.3+abc\n",
+                        "1.2.3+bad/id", "1.02.3", "1.2.3+" + "a" * 123):
+            with self.subTest(version=version), self.assertRaises(ValueError):
+                release_tag("refs/tags/v" + version)
+        self.assertEqual(len(release_tag("refs/tags/v1.2.3+" + "a" * 122)), 128)
+
     def test_current_and_out_of_order_main(self):
         refs = {MAIN: "new"}
         self.assertEqual(aliases(MAIN, "new", refs), ["main", "edge"])

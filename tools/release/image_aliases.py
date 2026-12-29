@@ -7,10 +7,23 @@ import subprocess
 
 MAIN = "refs/heads/main"
 # Build metadata is valid on stable releases and does not affect precedence.
-STABLE = re.compile(
-    r"refs/tags/v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)"
-    r"(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?"
-)
+NUMBER = r"(0|[1-9][0-9]*)"
+CORE = rf"refs/tags/v{NUMBER}\.{NUMBER}\.{NUMBER}"
+BUILD = r"(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?"
+PRE_ID = r"(?:0|[1-9][0-9]*|[0-9A-Za-z-]*[A-Za-z-][0-9A-Za-z-]*)"
+STABLE = re.compile(CORE + BUILD)
+RELEASE = re.compile(CORE + rf"(?:-{PRE_ID}(?:\.{PRE_ID})*)?" + BUILD)
+
+
+def release_tag(ref):
+    # SemVer's normalized version drops build metadata. Docker disallows
+    # '+', but '_' cannot occur in SemVer, so the mapping is reversible.
+    if not RELEASE.fullmatch(ref):
+        raise ValueError("expected a v-prefixed SemVer release")
+    tag = ref.removeprefix("refs/tags/v").replace("+", "_")
+    if len(tag) > 128:
+        raise ValueError("release exceeds the Docker tag length limit")
+    return tag
 
 
 def aliases(ref, sha, refs):
