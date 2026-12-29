@@ -32,6 +32,7 @@ fn pub_template(name: &str) -> Template {
         kernel_sha256: None,
         rootfs: PathBuf::from(format!("/img/{name}/rootfs.ext4")),
         rootfs_sha256: None,
+        rootfs_kind: templates::RootfsKind::Block,
         cmdline: format!("console=ttyS0 template={name}"),
         default_vcpus: None,
         default_memory_mib: None,
@@ -239,6 +240,50 @@ async fn request_kernel_overrides_template() {
             "kernel": "/custom/vmlinux",
             "rootfs": "/custom/rootfs.ext4",
         })),
+        "tok-a",
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+}
+
+#[tokio::test]
+async fn initramfs_is_selected_only_by_the_visible_template() {
+    let mut t = org_template("catalogue", "orgA");
+    t.rootfs_kind = templates::RootfsKind::Initramfs;
+    let app = app_with_registry(Some(Arc::new(
+        TemplateRegistry::from_templates(vec![t]).unwrap(),
+    )));
+    let (_, view) = send(
+        app.clone(),
+        Method::GET,
+        "/v1/templates/catalogue",
+        None,
+        "tok-a",
+    )
+    .await;
+    assert_eq!(view["rootfs_kind"], "initramfs");
+    for field in ["kernel", "rootfs", "snapshot_dir", "cmdline"] {
+        let req = json!({"template":"catalogue", (field):"override"});
+        for (token, expected) in [
+            ("tok-a", StatusCode::BAD_REQUEST),
+            ("tok-b", StatusCode::NOT_FOUND),
+        ] {
+            let (status, _) = send(
+                app.clone(),
+                Method::POST,
+                "/v1/vms",
+                Some(req.clone()),
+                token,
+            )
+            .await;
+            assert_eq!(status, expected);
+        }
+    }
+    let (status, _) = send(
+        app,
+        Method::POST,
+        "/v1/vms",
+        Some(json!({"template":"catalogue"})),
         "tok-a",
     )
     .await;
