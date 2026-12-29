@@ -110,7 +110,7 @@ export default function AssessmentPage() {
           <div className="mt-8 flex flex-wrap gap-3">
             <a
               href="mailto:support@nanovm.app?subject=JVM%20Cold-Start%20Feasibility%20Assessment"
-              className="rounded-md bg-[var(--color-accent)] px-5 py-3 font-medium text-black transition hover:bg-[#6aaaff] focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-[var(--color-accent)]"
+              className="rounded-md bg-[var(--color-accent)] px-5 py-3 font-medium text-white transition hover:bg-[var(--color-hover)] focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-[var(--color-accent)]"
             >
               Discuss your workload
             </a>
@@ -158,7 +158,7 @@ export default function AssessmentPage() {
 
         <section
           aria-labelledby="boundaries-heading"
-          className="mb-16 rounded-lg border border-amber-900/60 bg-amber-950/20 p-7 md:p-8"
+          className="mb-16 rounded-lg border border-[var(--color-highlight)] bg-[var(--color-notice)] p-7 md:p-8"
         >
           <h2 id="boundaries-heading" className="mb-5 text-2xl font-semibold tracking-tight">
             Explicit boundaries
@@ -168,7 +168,7 @@ export default function AssessmentPage() {
               <li key={item}>{item}</li>
             ))}
           </ul>
-          <p className="mt-6 border-t border-amber-900/60 pt-6 text-sm text-[var(--color-fg-dim)]">
+          <p className="mt-6 border-t border-[var(--color-highlight)] pt-6 text-sm text-[var(--color-fg-dim)]">
             Existing public measurements are evidence from specific prototype
             runs, not service commitments. The assessment does not include an
             SLA; any production support would require a separate agreement.
@@ -192,13 +192,13 @@ export default function AssessmentPage() {
           <div className="mt-6 flex flex-wrap gap-x-6 gap-y-3">
             <a
               href="https://github.com/ip888/rust-nano-vm/blob/main/BENCHMARKS.md"
-              className="text-[var(--color-accent)] underline underline-offset-4 hover:text-[#6aaaff] focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-[var(--color-accent)]"
+              className="text-[var(--color-accent)] underline underline-offset-4 hover:text-[var(--color-hover)] focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-[var(--color-accent)]"
             >
               Benchmark methodology
             </a>
             <a
               href="https://github.com/ip888/rust-nano-vm/blob/main/docs/java-cold-start-quickstart.md"
-              className="text-[var(--color-accent)] underline underline-offset-4 hover:text-[#6aaaff] focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-[var(--color-accent)]"
+              className="text-[var(--color-accent)] underline underline-offset-4 hover:text-[var(--color-hover)] focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-[var(--color-accent)]"
             >
               Java quickstart
             </a>

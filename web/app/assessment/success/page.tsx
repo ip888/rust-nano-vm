@@ -31,7 +31,7 @@ export default function AssessmentSuccessPage() {
           href={bookingUrl.toString()}
           target="_blank"
           rel="noreferrer"
-          className="mt-8 inline-flex rounded-md bg-[var(--color-accent)] px-5 py-3 font-medium text-black"
+          className="mt-8 inline-flex rounded-md bg-[var(--color-accent)] px-5 py-3 font-medium text-white"
         >
           Choose a qualification-call time
         </a>

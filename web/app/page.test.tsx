@@ -9,6 +9,7 @@ describe("Developer preview", () => {
   const html = renderToStaticMarkup(<Home />);
   it("keeps the evidence attached to its revision and timing boundaries", () => {
     expect(html).toContain("/commit/f0bdf7aacc8ab103d5966285e988658472c5d613");
+    expect(html).toContain("/docs/intel-kvm-acceptance-2026-12-29.md");
     expect(html).toContain("worker spans exclude HTTP probes");
     expect(html).toMatch(/4\.661877.*0\.490066.*0\.113473/);
     expect(html).toContain("cumulative seconds");

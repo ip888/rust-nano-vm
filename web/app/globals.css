@@ -1,28 +1,53 @@
 @import "tailwindcss";
 
-/*
- * Design tokens. Kept in :root so any component can pick them up
- * without importing a TS module. Deliberately monochrome + one
- * accent (electric blue) — the site's job is to communicate a
- * technical product, not to sell colour theory.
- */
 :root {
-  --color-bg: #0a0a0b;
-  --color-bg-elev: #131315;
-  --color-fg: #e6e6e8;
-  --color-fg-dim: #b3b3b8;
-  --color-fg-faint: #8a8a92;
-  --color-accent: #4d9cff;
-  --color-border: #23232a;
+  --color-bg: #f8f7f2;
+  --color-bg-elev: #fff;
+  --color-fg: #172c2a;
+  --color-fg-dim: #38534e;
+  --color-fg-faint: #50635e;
+  --color-accent: #096a62;
+  --color-hover: #17342e;
+  --color-border: #cad8d1;
+  --color-control: #607b73;
+  --color-highlight: #f4b344;
+  --color-panel: #dbf3ea;
+  --color-warning: #b74632;
+  --color-notice: #fff2db;
 }
 
 html {
-  color-scheme: dark;
+  color-scheme: light;
+  accent-color: var(--color-accent);
 }
 
 body {
   background: var(--color-bg);
   color: var(--color-fg);
+  font-family: system-ui, sans-serif;
   font-feature-settings: "cv02", "cv03", "cv04", "cv11";
   -webkit-font-smoothing: antialiased;
+}
+
+:focus-visible {
+  outline: 3px solid var(--color-accent);
+  outline-offset: 4px;
+}
+
+input, select, textarea {
+  min-width: 0;
+  border-color: var(--color-control);
+}
+
+::placeholder {
+  color: var(--color-fg-faint);
+  opacity: 1;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    transition: none;
+    animation: none;
+    scroll-behavior: auto;
+  }
 }

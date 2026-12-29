@@ -136,6 +136,7 @@ export default function Home() {
           <p>These samples cannot establish percentiles, a general speedup or production readiness.
             The earlier Intel acceptance run used a different revision and timing method.</p>
           <nav aria-label="Measurement sources">
+            <a href={file + "docs/intel-kvm-acceptance-2026-12-29.md"}>December 29 acceptance record</a>
             <a href={file + "BENCHMARKS.md"}>Benchmark methodology</a>
             <a href={file + "docs/intel-kvm-acceptance.md"}>Earlier Intel acceptance</a>
             <a href={file + "tools/demo/petclinic.py"}>Petclinic recorder</a>
