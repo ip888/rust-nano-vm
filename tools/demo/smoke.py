@@ -136,6 +136,13 @@ def exercise(api, app, memory):
     print("two distinct fork IDs, inherited state and independent mutations verified")
 
 
+def kill_private_group(server):
+    try:
+        os.killpg(server.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+
+
 def shutdown(server, grace=15):
     # The server starts its own session. Only its private group belongs
     # to this run, including workers that might be stuck during teardown.
@@ -144,13 +151,13 @@ def shutdown(server, grace=15):
     try:
         code = server.wait(timeout=grace)
     except subprocess.TimeoutExpired as exc:
-        try:
-            os.killpg(server.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
+        kill_private_group(server)
         server.wait(timeout=5)
         raise RuntimeError("server shutdown deadline exceeded") from exc
-    require(code == 0, "server failed, inspect server.log")
+    if code != 0:
+        # The session leader may already be gone while workers are still alive.
+        kill_private_group(server)
+        raise RuntimeError("server failed, inspect server.log")
 
 
 def main():
