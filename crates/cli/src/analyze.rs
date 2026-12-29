@@ -108,14 +108,23 @@ fn compare(evidence: Evidence) -> Result<Report, String> {
         let cases = pair.baseline.cases_us.len();
         if !pair.verified {
             return Err(format!(
-                "trial {} failed correctness or cleanup checks",
+                "trial {} is unverified: confirm equivalent application, isolation and cleanup checks for both batches",
                 index + 1
             ));
         }
-        if cases != pair.snapshot.cases_us.len() || cases <= previous {
+        let trial = index + 1;
+        let snapshot_cases = pair.snapshot.cases_us.len();
+        if cases == 0 || snapshot_cases == 0 {
             return Err(format!(
-                "trial {} requires equal-sized batches in strictly increasing case counts",
-                index + 1
+                "trial {trial} has an empty batch: supply cases_us for both batches"
+            ));
+        }
+        if cases != snapshot_cases {
+            return Err(format!("trial {trial} has mismatched batch sizes: baseline {cases}, snapshot {snapshot_cases}"));
+        }
+        if cases <= previous {
+            return Err(format!(
+                "trial {trial} case count {cases} must exceed previous count {previous}"
             ));
         }
         let baseline_total_us = pair

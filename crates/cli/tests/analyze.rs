@@ -46,7 +46,19 @@ fn rejects_named_fifo_without_a_writer() {
 fn documented_batches_are_charged_in_full_and_unverified_pairs_fail() {
     let dir = tempfile::tempdir().unwrap();
     let input = dir.path().join("trials.json");
-    let example = example();
+    // In the workspace, run the exact published input and keep the
+    // standalone crate's test data in sync with that guide.
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let guide;
+    let example = if root.join("Cargo.toml").is_file() {
+        guide = std::fs::read_to_string(root.join("docs/analyze.md")).unwrap();
+        let (_, block) = guide.split_once("```json\n").unwrap();
+        let (json, _) = block.split_once("```").unwrap();
+        assert_eq!(json, example(), "update the packaged test fixture");
+        json
+    } else {
+        example()
+    };
     std::fs::write(&input, example).unwrap();
     let out = analyze(&input);
     assert!(
@@ -65,6 +77,34 @@ fn documented_batches_are_charged_in_full_and_unverified_pairs_fail() {
     let out = analyze(&input);
     assert_eq!(out.status.code(), Some(1));
     assert!(out.stdout.is_empty());
+    let error = String::from_utf8_lossy(&out.stderr);
+    assert!(error.contains("trial 2 is unverified"));
+    assert!(error.contains("application, isolation and cleanup"));
+}
+
+#[test]
+fn names_the_specific_case_count_problem() {
+    use serde_json::{json, Value};
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("counts.json");
+    for (baseline, snapshot, reason) in [
+        (json!([]), json!([]), "empty batch"),
+        (json!([1]), json!([1, 2]), "mismatched batch sizes"),
+        (json!([1]), json!([2]), "must exceed previous count"),
+    ] {
+        let mut data: Value = serde_json::from_str(example()).unwrap();
+        data["trials"][1]["baseline"]["cases_us"] = baseline;
+        data["trials"][1]["snapshot"]["cases_us"] = snapshot;
+        std::fs::write(&input, data.to_string()).unwrap();
+        let out = analyze(&input);
+        assert_eq!(out.status.code(), Some(1));
+        assert!(out.stdout.is_empty());
+        let message = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            message.contains("trial 2") && message.contains(reason),
+            "{message}"
+        );
+    }
 }
 
 fn example() -> &'static str {
