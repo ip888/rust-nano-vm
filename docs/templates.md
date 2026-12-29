@@ -4,7 +4,7 @@ A **template** is a named, immutable pointer to a bootable image set
 — `(kernel, rootfs, cmdline, defaults)` plus optional labels and an
 optional warm base snapshot id — with public-or-org tenancy.
 Customers launch sandboxes by name (`POST /v1/vms {"template":
-"python-3.12-slim"}`) instead of handing over `kernel` / `rootfs`
+"python-3-12-slim"}`) instead of handing over `kernel` / `rootfs`
 paths themselves.
 
 ## Enabling the registry
@@ -31,12 +31,15 @@ to start**. The error is logged with the offending template name.
 
 ## File format
 
+Replace the abbreviated hashes below with the SHA-256 digests of your actual files.
+Template names allow lowercase ASCII letters, digits and hyphens.
+
 ```jsonc
 {
   "version": 1,
   "templates": [
     {
-      "name": "python-3.12-slim",
+      "name": "python-3-12-slim",
       "description": "Python 3.12 + uv + pip. 512 MiB.",
       "visibility": "public",
       "kernel": "/var/lib/nanovm/img/vmlinux",
@@ -67,13 +70,15 @@ Field reference:
 | `cmdline` | no | Kernel command line. Empty is allowed but unusual. |
 | `default_vcpus` | no | Surfaced by `GET /v1/templates`. Advisory in phase 1 — the request's `vcpus` wins. |
 | `default_memory_mib` | no | Same policy as `default_vcpus`. |
-| `base_snapshot_id` | no | Reserved for warm templates (phase 2): forks from this snapshot instead of cold-booting. |
+| `base_snapshot_id` | no | Reserved metadata. Creating a VM by template name currently performs a cold boot. |
 | `labels` | no | Free-form `{string → string}` map surfaced to callers. |
 
 ## Initramfs templates
 
 Registry version 1 retains its block-device behavior. Version 2 also
-accepts `"rootfs_kind": "initramfs"`. The default is `"block"`. Older
+accepts `"rootfs_kind": "initramfs"` and `"initramfs+fork-hook"`. Use the
+latter only for guests that acknowledge each fork after reseeding. The
+default is `"block"`. Older
 servers reject version 2. The registry file loader requires both image
 hashes for an initramfs, even when verification is optional for disks.
 Protect the local files from changes after startup.
@@ -85,18 +90,18 @@ request must omit `kernel`, `rootfs`, `snapshot_dir` and nonempty `cmdline`.
 The kernel entropy seal stays enabled. See the [Python catalogue](../tools/demo/README.md)
 for the guest clock handshake and an authenticated two-copy example.
 
-## Tenancy
+## Tenancy and discovery
 
-- `visibility: "public"` templates are readable and launchable by any
-  authenticated caller.
-- `visibility: "org"` templates are readable and launchable only by
-  callers whose org id equals `owner_org`.
-- A template the caller cannot see surfaces as **404**, never 403, on
-  `GET /v1/templates/:name` and on `POST /v1/vms {"template": "…"}`.
-  A caller cannot tell "exists but forbidden" from "does not exist" —
-  this is why org templates are safe to name.
+The [OpenAPI document](openapi.json) describes both discovery endpoints.
+With authentication enabled, viewers, developers and administrators can call
+`GET /v1/templates` to list public templates and templates owned by their
+organization. `GET /v1/templates/{name}` returns 404 for unknown names and
+templates owned by another organization.
 
-`GET /v1/templates` returns `public ∪ caller-org`.
+Creating a VM requires a developer or administrator. A viewer receives 403
+before the server resolves the template. An authorized creator receives 404
+for unknown or invisible names. Specify `vcpus` and `memory_mib` in the
+request to use the sizes advertised by the template.
 
 ## Block template resolution order on `POST /v1/vms`
 
@@ -106,11 +111,11 @@ for the guest clock handshake and an authenticated two-copy example.
 3. NANOVM_DEFAULT_KERNEL_PATH / …     (fall-through for anything still unset)
 ```
 
-A power user who normally runs `template: "python-3.12-slim"` can
+A power user who normally runs `template: "python-3-12-slim"` can
 still point at a staging rootfs for a one-off boot:
 
 ```jsonc
-{ "template": "python-3.12-slim", "rootfs": "/mnt/staging/custom.ext4" }
+{ "template": "python-3-12-slim", "rootfs": "/mnt/staging/custom.ext4" }
 ```
 
 The explicit `rootfs` wins; `kernel` and `cmdline` still come from the
@@ -122,13 +127,14 @@ template.
 `alpine-base`, pointing at the Firecracker "hello" kernel + rootfs
 that `tools/kvm-images/fetch.sh` lays down. Copy the file somewhere,
 point `NANOVM_TEMPLATES_PATH` at it, restart the control plane, and
-`POST /v1/vms {"template":"alpine-base"}` boots.
+use `POST /v1/vms {"template":"alpine-base"}` to create the VM. Start it
+with `POST /v1/vms/{id}/start` and release it with `DELETE /v1/vms/{id}`.
 
 ## Adding your own template
 
 1. Build or fetch a kernel + rootfs pair. The in-tree shape is a
    Docker multi-stage build whose filesystem is exported, packed with
-   `mksquashfs` or `genext2fs`, and signed with SHA-256 — see
+   `mksquashfs` or `genext2fs`, and checked with SHA-256 — see
    `tools/java-rootfs/` for a worked example, or
    `tools/kvm-images/fetch.sh` for a minimal download + pin.
 2. Copy the two files to the on-host path the control plane runs
@@ -136,7 +142,7 @@ point `NANOVM_TEMPLATES_PATH` at it, restart the control plane, and
 3. Compute their SHA-256:
 
    ```sh
-   sha256sum /var/lib/nanovm/img/python-3.12-slim.ext4
+   sha256sum /var/lib/nanovm/img/vmlinux /var/lib/nanovm/img/python-3.12-slim.ext4
    ```
 
 4. Add an entry to `templates.json` with the name, visibility, paths,
@@ -156,9 +162,7 @@ nanovm templates list
 NAME                     VIS      VCPU     MEM   DESCRIPTION
 alpine-base              public      1  128 MiB  Minimal Alpine userspace…
 
-# Pretty-print one template, including kernel / rootfs paths and
-# declared SHA-256s. A template the caller cannot see returns the
-# same 404 an SDK would see.
+# Show paths and boot settings. Digests remain in the local registry.
 nanovm templates show alpine-base
 ```
 
