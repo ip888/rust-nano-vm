@@ -16,6 +16,7 @@ interface Captured {
   method: string;
   headers: Record<string, string>;
   body: string | undefined;
+  signal?: AbortSignal | null;
 }
 
 function jsonResponse(status: number, body: unknown, extraHeaders: Record<string, string> = {}): Response {
@@ -40,6 +41,7 @@ function fakeFetch(handler: (req: Captured) => Response | Promise<Response>): {
     const captured: Captured = {
       url: typeof input === "string" ? input : input.toString(),
       method: init?.method ?? "GET",
+      signal: init?.signal,
       headers,
       body: typeof init?.body === "string" ? init.body : undefined,
     };
@@ -319,5 +321,65 @@ describe("NanoVM client", () => {
     const nv = new NanoVM({ baseUrl: "http://example/", apiToken: "t", fetch: fn });
     await nv.listVms({ limit: 50, after: 10 });
     expect(calls[0]!.url).toBe("http://example/v1/vms?limit=50&after=10");
+  });
+});
+
+describe("withForkedVm", () => {
+  function setup(create = 200, cleanup = 204) {
+    const { calls, fn } = fakeFetch(({ method }) =>
+      method === "POST"
+        ? jsonResponse(create, { vm: { id: 9 }, fork_ms: 13 })
+        : new Response(null, { status: cleanup }),
+    );
+    return { nv: new NanoVM({ baseUrl: "http://test", fetch: fn }), calls };
+  }
+
+  it("returns the callback result after deleting only the original child", async () => {
+    const { nv, calls } = setup();
+    const result = await nv.withForkedVm(5, async (fork) => {
+      expect(calls).toHaveLength(1);
+      fork.vm.id = 42;
+      return fork.fork_ms;
+    });
+    expect(result).toBe(13);
+    expect(calls.map(({ method, url }) => [method, url])).toEqual([
+      ["POST", "http://test/v1/snapshots/5/fork"],
+      ["DELETE", "http://test/v1/vms/9"],
+    ]);
+  });
+
+  it("deletes even if the caller aborts and the callback rejects", async () => {
+    const { nv, calls } = setup();
+    const controller = new AbortController();
+    const error = new Error("assertion failed");
+    const result = nv.withForkedVm(5, async () => {
+      controller.abort();
+      throw error;
+    }, controller.signal);
+    await expect(result).rejects.toBe(error);
+    expect(calls[1]?.method).toBe("DELETE");
+    expect(calls[1]?.signal?.aborted).toBeFalsy();
+  });
+
+  it("does not attempt deletion when acquisition fails", async () => {
+    const { nv, calls } = setup(404);
+    await expect(nv.withForkedVm(5, () => 1)).rejects.toBeInstanceOf(NotFoundError);
+    expect(calls).toHaveLength(1);
+  });
+
+  it("rejects on failed cleanup without retrying", async () => {
+    const { nv, calls } = setup(200, 409);
+    await expect(nv.withForkedVm(5, () => 1)).rejects.toBeInstanceOf(ConflictError);
+    expect(calls).toHaveLength(2);
+  });
+
+  it("preserves both the synchronous test error and the cleanup error", async () => {
+    const { nv, calls } = setup(200, 409);
+    const failure = new Error("assertion failed");
+    const result = nv.withForkedVm(5, () => { throw failure; });
+    await expect(result).rejects.toMatchObject({
+      errors: [failure, expect.any(ConflictError)],
+    });
+    expect(calls).toHaveLength(2);
   });
 });
