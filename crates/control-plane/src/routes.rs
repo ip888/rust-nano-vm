@@ -1040,7 +1040,7 @@ async fn get_template(
 
 fn apply_template(cfg: &mut vm_core::VmConfig, t: templates::Template) -> Result<(), ApiError> {
     match t.rootfs_kind {
-        templates::RootfsKind::Initramfs => {
+        templates::RootfsKind::Initramfs | templates::RootfsKind::HookedInitramfs => {
             // Keep the verified boot artifacts and init command together.
             if cfg.kernel.is_some()
                 || cfg.rootfs.is_some()
@@ -1060,6 +1060,12 @@ fn apply_template(cfg: &mut vm_core::VmConfig, t: templates::Template) -> Result
                 t.cmdline
             };
             cfg.vsock_cid.get_or_insert(3);
+            if t.rootfs_kind == templates::RootfsKind::HookedInitramfs {
+                // Match the Java demo. The VMM waits for the guest to
+                // acknowledge this specific fork after entropy reseeding.
+                cfg.expect_fork_hook = true;
+                cfg.fork_hook_timeout = std::time::Duration::from_secs(60);
+            }
         }
         templates::RootfsKind::Block => {
             cfg.kernel.get_or_insert(t.kernel);
@@ -2034,6 +2040,28 @@ mod tests {
         assert_eq!(cfg.cmdline, "rdinit=/init");
         assert_eq!(cfg.vsock_cid, Some(3));
         assert!(cfg.require_fork_entropy_seal);
+        assert!(!cfg.expect_fork_hook);
+    }
+
+    #[test]
+    fn hooked_initramfs_enforces_ack_despite_request_flags() {
+        let template = serde_json::from_value(serde_json::json!({
+            "name": "petclinic", "visibility": "public", "kernel": "/kernel",
+            "rootfs": "/image.cpio.gz", "rootfs_kind": "initramfs+fork-hook"
+        }))
+        .unwrap();
+        let request = serde_json::from_value::<CreateVmRequest>(serde_json::json!({
+            "expect_fork_hook": false, "require_fork_entropy_seal": false,
+            "fork_hook_timeout": 0
+        }))
+        .unwrap();
+        let mut cfg = VmConfig::try_from(request).unwrap();
+        apply_template(&mut cfg, template).unwrap();
+        assert_eq!(cfg.initrd, Some("/image.cpio.gz".into()));
+        assert_eq!(cfg.vsock_cid, Some(3));
+        assert!(cfg.require_fork_entropy_seal);
+        assert!(cfg.expect_fork_hook);
+        assert_eq!(cfg.fork_hook_timeout, Duration::from_secs(60));
     }
 
     #[tokio::test]

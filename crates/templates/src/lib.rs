@@ -40,6 +40,18 @@ pub enum RootfsKind {
     Block,
     /// Linux early userspace archive loaded with the kernel.
     Initramfs,
+    /// Verified archive whose guest must acknowledge each fork. Kept as
+    /// an enum variant so older readers reject the template instead of
+    /// silently ignoring a new optional hook flag.
+    #[serde(rename = "initramfs+fork-hook")]
+    HookedInitramfs,
+}
+
+impl RootfsKind {
+    /// Both archive variants require a verified kernel and initrd.
+    fn is_initramfs(self) -> bool {
+        matches!(self, Self::Initramfs | Self::HookedInitramfs)
+    }
 }
 
 /// Who can see a template.
@@ -237,12 +249,7 @@ impl TemplateRegistry {
                 expected: REGISTRY_FORMAT_VERSION,
             });
         }
-        if file.version == 1
-            && file
-                .templates
-                .iter()
-                .any(|t| t.rootfs_kind == RootfsKind::Initramfs)
-        {
+        if file.version == 1 && file.templates.iter().any(|t| t.rootfs_kind.is_initramfs()) {
             return Err(TemplateError::InitramfsVersion);
         }
         Self::from_templates(file.templates)
@@ -264,7 +271,7 @@ impl TemplateRegistry {
     /// template's declared hash. See [`LoadOptions`] for the policy.
     pub fn verify_images(&self, opts: LoadOptions) -> Result<(), TemplateError> {
         for t in self.by_name.values() {
-            let opts = if t.rootfs_kind == RootfsKind::Initramfs {
+            let opts = if t.rootfs_kind.is_initramfs() {
                 LoadOptions {
                     require_hashes: true,
                     hash_policy: Some(HashPolicy::Strict),
@@ -483,6 +490,36 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn hooked_archive_requires_v2_and_hashes_even_under_permissive_policy() {
+        let mut t = pub_tpl("petclinic", "k", "archive");
+        t.rootfs_kind = RootfsKind::HookedInitramfs;
+        let mut file = RegistryFile {
+            version: 1,
+            templates: vec![t],
+        };
+        assert!(matches!(
+            TemplateRegistry::from_json_bytes(&serde_json::to_vec(&file).unwrap()),
+            Err(TemplateError::InitramfsVersion)
+        ));
+        file.version = 2;
+        let json = serde_json::to_string(&file).unwrap();
+        assert!(json.contains("initramfs+fork-hook"));
+        let registry = TemplateRegistry::from_json_bytes(json.as_bytes()).unwrap();
+        assert!(matches!(
+            registry.verify_images(LoadOptions::default()),
+            Err(TemplateError::HashRequired {
+                which: "kernel",
+                ..
+            })
+        ));
+        assert!(TemplateRegistry::from_json_bytes(
+            json.replace("initramfs+fork-hook", "initramfs+typo")
+                .as_bytes()
+        )
+        .is_err());
     }
 
     fn pub_tpl(name: &str, kernel: &str, rootfs: &str) -> Template {

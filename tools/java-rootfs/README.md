@@ -95,3 +95,46 @@ TARGET_PLATFORM=linux/arm64 tools/java-rootfs/build.sh
 
 The `Dockerfile` accepts overrides via `--build-arg` so an operator on
 a hardened image registry can substitute in-cluster mirrors.
+
+## Selecting the Java restore gate through the control plane
+
+For the Petclinic archive built here, use a version 2 operator registry
+with `rootfs_kind` set to `initramfs+fork-hook`. Generate it from trusted,
+immutable artifacts on the server. For example, from the repo root:
+
+```sh
+set -eu
+registry=$(mktemp)
+python3 - "$registry" <<'PY'
+import hashlib, json, pathlib, sys
+entry = dict(name="petclinic", visibility="public",
+             rootfs_kind="initramfs+fork-hook",
+             cmdline="console=ttyS0,115200 panic=1 rdinit=/init")
+for key, path in [("kernel", "tools/kernel/cache/bzImage-jvm"),
+                  ("rootfs", "tools/java-rootfs/cache/initramfs.cpio.gz")]:
+    artifact = pathlib.Path(path).resolve(strict=True)
+    entry[key] = str(artifact)
+    with artifact.open("rb") as stream:
+        entry[key + "_sha256"] = hashlib.file_digest(stream, "sha256").hexdigest()
+pathlib.Path(sys.argv[1]).write_text(json.dumps(dict(version=2, templates=[entry])))
+PY
+export NANOVM_TEMPLATES_PATH="$registry"
+```
+
+Use Python 3.11+ and a private, authenticated test server with the KVM
+fleet backend. Public visibility exposes this template to all authenticated
+organizations on that server. Both image hashes are mandatory. Old readers
+reject the unknown kind. A plain `initramfs` omits the acknowledgment gate.
+
+Send this body to `POST /v1/vms` and start the returned VM with
+`POST /v1/vms/{id}/start`:
+
+```json
+{"template":"petclinic","memory_mib":2048,"port_forwards":[{"guest_port":8080},{"guest_port":8081}]}
+```
+
+Wait for HTTP 200 at `/v1/vms/{id}/ports/8081/nanovm-ready` and
+`/v1/vms/{id}/ports/8080` before taking a snapshot. On fork the VMM
+requires the entropy seal and waits up to 60 seconds for a matching Java
+acknowledgment. This does not establish application readiness. Repeat
+both probes on each copy. Delete trial snapshots and VMs after testing.
