@@ -1,5 +1,6 @@
 """Promote signed image digests while holding the docker workflow's channel lock."""
 
+import hashlib
 import os
 import re
 import subprocess
@@ -39,6 +40,19 @@ def aliases(ref, sha, refs):
     return result
 
 
+def verify_aliases(images, tags):
+    # Signatures and attestations are bound to the digest. An extra index
+    # or a stale tag must fail the workflow even if the copy command exits 0.
+    for image, digest in images.items():
+        for tag in tags:
+            ref = f"{image}:{tag}"
+            manifest = subprocess.check_output(
+                ["docker", "buildx", "imagetools", "inspect", ref, "--raw"], timeout=60
+            )
+            if "sha256:" + hashlib.sha256(manifest).hexdigest() != digest:
+                raise RuntimeError(f"{ref} did not resolve to the signed digest")
+
+
 def promote(images, tags):
     if not tags:
         print("No current moving aliases for this commit")
@@ -52,6 +66,7 @@ def promote(images, tags):
         for tag in tags:
             command.extend(["--tag", f"{image}:{tag}"])
         subprocess.run([*command, f"{image}@{digest}"], check=True)
+    verify_aliases(images, tags)
 
 
 if __name__ == "__main__":

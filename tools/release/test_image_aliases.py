@@ -1,5 +1,6 @@
 """No registry, credentials or Docker daemon required."""
 
+import hashlib
 import subprocess
 import unittest
 from unittest.mock import patch
@@ -75,3 +76,24 @@ class ImageAliases(unittest.TestCase):
                 "docker", "buildx", "imagetools", "create", "--prefer-index=false",
                 "--tag", image + ":main", "--tag", image + ":edge", image + "@" + digest,
             ])
+
+    @patch("image_aliases.subprocess.check_output")
+    @patch("image_aliases.subprocess.run")
+    def test_rerun_after_partial_failure_verifies_every_alias(self, run, inspect):
+        images = {name: "sha256:" + hashlib.sha256(name.encode()).hexdigest()
+                  for name in ("mock", "kvm")}
+        run.side_effect = [None, subprocess.CalledProcessError(1, "docker"), None, None]
+        with self.assertRaises(subprocess.CalledProcessError):
+            promote(images, ["main", "edge"])
+        inspect.assert_not_called()
+        inspect.side_effect = [b"mock", b"mock", b"kvm", b"kvm"]
+        promote(images, ["main", "edge"])
+        self.assertEqual(run.call_args_list[:2], run.call_args_list[2:])
+        self.assertEqual([call.args[0][-2] for call in inspect.call_args_list],
+                         ["mock:main", "mock:edge", "kvm:main", "kvm:edge"])
+
+    @patch("image_aliases.subprocess.check_output", return_value=b"different manifest")
+    @patch("image_aliases.subprocess.run")
+    def test_successful_copy_with_an_unexpected_digest_fails(self, run, inspect):
+        with self.assertRaisesRegex(RuntimeError, "mock:edge"):
+            promote({"mock": "sha256:" + "a" * 64}, ["edge"])
