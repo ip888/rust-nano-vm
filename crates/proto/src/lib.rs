@@ -186,6 +186,14 @@ pub enum RequestBody {
         /// equality-comparable token.
         fork_id: String,
     },
+    /// Notify an opted-in agent after it requested a wall-clock refresh.
+    /// The agent must apply the sample before publishing the fork ID.
+    NotifyForkAt {
+        /// Same opaque ID as NotifyFork.
+        fork_id: String,
+        /// Host CLOCK_REALTIME sampled after the entropy RPC, in Unix milliseconds.
+        unix_ms: u64,
+    },
     /// Block until the guest-side fork hook has confirmed its userspace
     /// reseed for `fork_id`, or until `timeout_ms` elapses. The agent
     /// polls `/run/nanovm/fork_hook_done` (the ack file the
@@ -304,7 +312,13 @@ pub enum ResponseBody {
         /// Bytes written into `/dev/urandom`.
         bytes: u64,
     },
-    /// Reply to [`RequestBody::NotifyFork`]. Empty success.
+    /// Opt-in reply to ReseedEntropy. A host that cannot supply NotifyForkAt
+    /// must fail the restore instead of silently skipping the clock update.
+    EntropyMixedNeedsClock {
+        /// Same exact byte count as EntropyMixed.
+        bytes: u64,
+    },
+    /// Reply to NotifyFork or NotifyForkAt. Empty success.
     ForkNotified,
     /// Reply to [`RequestBody::WaitForForkHookDone`]. The ack file's
     /// trimmed content matched the requested `fork_id`, so the
@@ -582,6 +596,12 @@ mod tests {
         })
         .unwrap();
         assert_eq!(json, r#"{"op":"reseed_entropy","seed":[1,2,3]}"#);
+
+        roundtrip(&ResponseBody::EntropyMixedNeedsClock { bytes: 32 });
+        roundtrip(&RequestBody::NotifyForkAt {
+            fork_id: "abc".into(),
+            unix_ms: 1_700_000_000_123,
+        });
 
         let json = serde_json::to_string(&RequestBody::NotifyFork {
             fork_id: "abc".into(),
