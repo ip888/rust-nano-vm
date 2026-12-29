@@ -229,7 +229,7 @@ impl VmConfigDefaults {
         if cfg.kernel.is_none() {
             cfg.kernel = self.kernel.clone();
         }
-        if cfg.rootfs.is_none() {
+        if cfg.rootfs.is_none() && cfg.initrd.is_none() {
             cfg.rootfs = self.rootfs.clone();
         }
         // Empty cmdline from the request means "no override" — a
