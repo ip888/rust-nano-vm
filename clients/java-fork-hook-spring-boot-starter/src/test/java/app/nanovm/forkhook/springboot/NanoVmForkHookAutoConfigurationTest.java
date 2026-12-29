@@ -34,9 +34,9 @@ class NanoVmForkHookAutoConfigurationTest {
     @Test
     void wiresWatcherReseederAndRegistersSecureRandomBeans(@TempDir Path tmp) throws Exception {
         Path forkId = tmp.resolve("fork_id");
-        Files.writeString(forkId, UUID.randomUUID().toString());
         runner.withPropertyValues(
                         "nanovm.fork-hook.path=" + forkId.toAbsolutePath(),
+                        "nanovm.fork-hook.fork-hook-done-path=" + tmp.resolve("fork_hook_done"),
                         "nanovm.fork-hook.poll-interval=20ms")
                 .withUserConfiguration(AppRngConfig.class)
                 .run(
@@ -64,7 +64,6 @@ class NanoVmForkHookAutoConfigurationTest {
     void forkHookDoneWriterFiresAfterReseeder(@TempDir Path tmp) throws Exception {
         Path forkId = tmp.resolve("fork_id");
         Path ack = tmp.resolve("fork_hook_done");
-        Files.writeString(forkId, UUID.randomUUID().toString());
         runner.withPropertyValues(
                         "nanovm.fork-hook.path=" + forkId.toAbsolutePath(),
                         "nanovm.fork-hook.fork-hook-done-path=" + ack.toAbsolutePath(),
@@ -93,7 +92,6 @@ class NanoVmForkHookAutoConfigurationTest {
     void forkHookDoneWriterRemovesStaleAckAtStartup(@TempDir Path tmp) throws Exception {
         Path forkId = tmp.resolve("fork_id");
         Path ack = tmp.resolve("fork_hook_done");
-        Files.writeString(forkId, UUID.randomUUID().toString());
         Files.writeString(ack, "parent-snapshot-id");
         runner.withPropertyValues(
                         "nanovm.fork-hook.path=" + forkId.toAbsolutePath(),
@@ -104,6 +102,32 @@ class NanoVmForkHookAutoConfigurationTest {
                             // until the next fork fires the writer.
                             ctx.getBean(ForkHookDoneWriter.class);
                             assertEquals(false, Files.exists(ack));
+                        });
+    }
+
+    @Test
+    void acknowledgesForkPublishedBeforeContextRefresh(@TempDir Path tmp) throws Exception {
+        Path forkId = tmp.resolve("fork_id");
+        Path ack = tmp.resolve("fork_hook_done");
+        String id = UUID.randomUUID().toString();
+        Files.writeString(forkId, id + "\n");
+        Files.writeString(ack, "old-snapshot-id");
+        runner.withPropertyValues(
+                        "nanovm.fork-hook.path=" + forkId,
+                        "nanovm.fork-hook.fork-hook-done-path=" + ack)
+                .withUserConfiguration(AppRngConfig.class)
+                .run(
+                        ctx -> {
+                            TestListener listener = ctx.getBean(TestListener.class);
+                            assertTrue(
+                                    listener.latch.await(2, TimeUnit.SECONDS), "missing cold fork");
+                            assertEquals(id, listener.lastEvent.forkId());
+                            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2);
+                            while (System.nanoTime() < deadline && !Files.isRegularFile(ack)) {
+                                Thread.sleep(10);
+                            }
+                            assertEquals(id, Files.readString(ack).trim());
+                            assertEquals(1, listener.fireCount.get());
                         });
     }
 
@@ -120,9 +144,9 @@ class NanoVmForkHookAutoConfigurationTest {
     @Test
     void autoRegisterCanBeTurnedOff(@TempDir Path tmp) throws Exception {
         Path forkId = tmp.resolve("fork_id");
-        Files.writeString(forkId, UUID.randomUUID().toString());
         runner.withPropertyValues(
                         "nanovm.fork-hook.path=" + forkId.toAbsolutePath(),
+                        "nanovm.fork-hook.fork-hook-done-path=" + tmp.resolve("fork_hook_done"),
                         "nanovm.fork-hook.auto-register-secure-random-beans=false")
                 .withUserConfiguration(AppRngConfig.class)
                 .run(
