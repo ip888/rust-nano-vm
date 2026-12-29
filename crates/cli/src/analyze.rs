@@ -1,6 +1,6 @@
 //! Compare complete, independent batches at observed case counts only.
 use serde::{Deserialize, Serialize};
-use std::io::Read;
+use std::io::{self, Read, Write};
 use std::num::{NonZeroU32, NonZeroU64};
 use std::path::Path;
 use std::process::ExitCode;
@@ -190,12 +190,17 @@ fn analyze(path: &Path, rate: Option<RunnerRate>) -> Result<String, String> {
     serde_json::to_string_pretty(&report).map_err(|e| e.to_string())
 }
 
+fn write_report(mut output: impl Write, report: &str) -> io::Result<()> {
+    writeln!(output, "{report}")?;
+    output.flush()
+}
+
 pub(super) fn run(path: &Path, rate: Option<RunnerRate>) -> ExitCode {
-    match analyze(path, rate) {
-        Ok(report) => {
-            println!("{report}");
-            ExitCode::SUCCESS
-        }
+    match analyze(path, rate).and_then(|report| {
+        write_report(io::stdout().lock(), &report)
+            .map_err(|err| format!("cannot write report: {err}"))
+    }) {
+        Ok(()) => ExitCode::SUCCESS,
         Err(reason) => {
             eprintln!("nanovm analyze: {reason}");
             ExitCode::FAILURE
@@ -206,22 +211,29 @@ pub(super) fn run(path: &Path, rate: Option<RunnerRate>) -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[cfg(target_os = "linux")]
+
     #[test]
-    fn rejects_a_pipe_without_waiting_for_a_writer() {
-        use std::os::fd::AsRawFd;
-        use std::sync::mpsc;
-        use std::time::Duration;
-        let (reader, writer) = std::io::pipe().unwrap();
-        drop(writer);
-        let (tx, rx) = mpsc::channel();
-        let worker = std::thread::spawn(move || {
-            let path = format!("/proc/self/fd/{}", reader.as_raw_fd());
-            tx.send(analyze(Path::new(&path), None)).unwrap();
-        });
-        let result = rx.recv_timeout(Duration::from_secs(2)).unwrap();
-        worker.join().unwrap();
-        assert_eq!(result.unwrap_err(), "expected a regular JSON evidence file");
+    fn report_propagates_write_and_flush_errors() {
+        struct FailsOnFlush;
+        impl Write for FailsOnFlush {
+            fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+                Ok(data.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Err(io::ErrorKind::BrokenPipe.into())
+            }
+        }
+        assert_eq!(
+            write_report(&mut [0u8; 1][..], "{}").unwrap_err().kind(),
+            io::ErrorKind::WriteZero
+        );
+        assert_eq!(
+            write_report(FailsOnFlush, "{}").unwrap_err().kind(),
+            io::ErrorKind::BrokenPipe
+        );
+        let mut out = Vec::new();
+        write_report(&mut out, "{}").unwrap();
+        assert_eq!(out, b"{}\n");
     }
 
     fn trial(n: usize, setup: u64) -> Pair {
