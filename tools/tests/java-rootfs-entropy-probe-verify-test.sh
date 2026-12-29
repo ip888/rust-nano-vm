@@ -134,6 +134,9 @@ bad_pair() {
     sed -i "$2" "$dir/warm-1.log"
     run_case "$1" "$dir" 1
 }
+bad_pair truncated-tag '$aNANOVM_ENTROPY_PROBE tag=fork'
+bad_pair unknown-tag '$aNANOVM_ENTROPY_PROBE tag=unexpected provider=default'
+bad_pair no-tag '$aNANOVM_ENTROPY_PROBE'
 bad_pair short-sample '/tag=fork=.*provider=sha1prng/s/hex=.*/hex=deadbeef/'
 bad_pair missing-initial '/tag=initial/d'
 bad_pair repeated-id 's/0002 provider/0001 provider/g'
@@ -154,4 +157,16 @@ for i in 0 1; do
     grep 'tag=fork=' "$PASS_DIR/warm-$i.log" > "$TMP/replay/warm-$i.log"
 done
 run_case "separate parent transcript" "$TMP/replay" 0
+# Exercise the live invocation with a stub bench and inherited serial mirroring.
+mkdir "$TMP/bin"
+cat > "$TMP/bin/cargo" <<'SH'
+#!/bin/bash
+set -eu
+[[ -z ${NANOVM_SERIAL_STDERR:-} ]]
+cp "$REPLAY"/warm-*.log "${!#}/"
+cat "$REPLAY/bench.log"
+SH
+chmod +x "$TMP/bin/cargo"
+NANOVM_SERIAL_STDERR=1 REPLAY="$TMP/replay" PATH="$TMP/bin:$PATH" \
+    "$VERIFY" --kernel "$VERIFY" --initramfs "$VERIFY" --forks 2 --out "$TMP/live"
 echo "✓ [test] all probe verifier cases passed"

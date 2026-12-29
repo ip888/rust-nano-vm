@@ -94,6 +94,8 @@ if [[ $SKIP_BENCH -eq 0 ]]; then
     set +e
     (
         cd "$WORKSPACE_ROOT"
+        # The bench log merges stdout and stderr. Serial already goes to stdout.
+        unset NANOVM_SERIAL_STDERR
         cargo run --release -p bench --features kvm --bin nanovm-jvm-bench -- \
             --kernel "$KERNEL" \
             --initramfs "$INITRAMFS" \

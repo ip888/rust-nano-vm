@@ -10,11 +10,19 @@ CHILD = re.compile(r"fork=(nanovm-fork-[0-9a-f]{32})\s+(.+)")
 
 
 def records(path, tag):
-    prefix = "NANOVM_ENTROPY_PROBE tag=" + tag
+    marker = "NANOVM_ENTROPY_PROBE"
     with path.open(errors="replace") as stream:
         for line in stream:
-            if prefix in line:
-                yield line.split(prefix, 1)[1].strip()
+            _, found, record = line.partition(marker)
+            if not found:
+                continue
+            if marker in record or not record.startswith(" tag="):
+                raise ValueError(f"{path.name} has a malformed probe marker")
+            payload = record.removeprefix(" tag=").strip()
+            if not (payload.startswith("initial ") or CHILD.fullmatch(payload)):
+                raise ValueError(f"{path.name} has a malformed probe tag")
+            if payload.startswith(tag):
+                yield payload[len(tag):].strip()
 
 
 def samples(lines):
