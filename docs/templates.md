@@ -70,6 +70,21 @@ Field reference:
 | `base_snapshot_id` | no | Reserved for warm templates (phase 2): forks from this snapshot instead of cold-booting. |
 | `labels` | no | Free-form `{string → string}` map surfaced to callers. |
 
+## Initramfs templates
+
+Registry version 1 retains its block-device behavior. Version 2 also
+accepts `"rootfs_kind": "initramfs"`. The default is `"block"`. Older
+servers reject version 2. The registry file loader requires both image
+hashes for an initramfs, even when verification is optional for disks.
+Protect the local files from changes after startup.
+
+With an initramfs template, `rootfs` names the archive to load into memory.
+The server skips the default disk, uses the template kernel and command
+line (default `rdinit=/init`), and supplies a vsock CID if omitted. The
+request must omit `kernel`, `rootfs`, `snapshot_dir` and nonempty `cmdline`.
+The kernel entropy seal stays enabled. See the [Python catalogue](../tools/demo/README.md)
+for the guest clock handshake and an authenticated two-copy example.
+
 ## Tenancy
 
 - `visibility: "public"` templates are readable and launchable by any
@@ -83,7 +98,7 @@ Field reference:
 
 `GET /v1/templates` returns `public ∪ caller-org`.
 
-## Resolution order on `POST /v1/vms`
+## Block template resolution order on `POST /v1/vms`
 
 ```
 1. request.kernel / request.rootfs    (set → wins; "explicit override")
@@ -145,10 +160,20 @@ alpine-base              public      1  128 MiB  Minimal Alpine userspace…
 # declared SHA-256s. A template the caller cannot see returns the
 # same 404 an SDK would see.
 nanovm templates show alpine-base
+
+# Use a template name in place of an image path.
+nanovm run --template alpine-base --memory-mib 128
+
+# For a registered web service, expose its guest ports on server loopback.
+nanovm run --template web --port 8080 --port 8081 --memory-mib 512
 ```
 
-Both pass through `NANOVM_SERVER` / `NANOVM_TOKEN` like the other
-subcommands.
+These commands use `NANOVM_SERVER` and `NANOVM_TOKEN`. Each `--port`
+requests an ephemeral listener on the server's loopback interface.
+Use the authenticated `/v1/vms/{id}/ports/{guest_port}` route to reach
+the service. A running VM can still be waiting for the service to start.
+Specify memory and CPU counts appropriate for the guest. The CLI defaults
+to 256 MiB and one vCPU.
 
 ## Reloading
 

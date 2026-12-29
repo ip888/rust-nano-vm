@@ -105,3 +105,30 @@ normal demo failure propagates its exit code. Inspect `trial.json` and
 logs before retrying. Never count a stopped run as a successful sample.
 
 See the [Intel KVM comparison](first-fork.md) for all attempts and inputs.
+
+## Three-copy acceptance through the control plane
+
+After preparing the same Java guest, KVM worker and jailer as above, build
+the control plane. Use a fresh output path on a private Linux KVM host.
+
+```sh
+cargo build --locked --release -p control-plane --bin nanovm-control-plane
+python3 -B tools/java-demo/measure.py /var/tmp/petclinic-api-trial \
+  --api-server target/release/nanovm-control-plane
+```
+
+The recorder retains its disk, swap, pressure, cancellation and OOM checks.
+It starts a private loopback fleet with an ephemeral API token and a
+hash-verified `initramfs+fork-hook` template. It checks both HTTP services,
+the Java acknowledgments and the owner city before and after three
+independent edits. It deletes the snapshot and all four VMs. Keep
+`server.log`, `templates.json`, `demo.log`, `worker.log`, `host.jsonl` and
+`trial.json` private. Require exit zero, no abort and `clean: true`.
+
+In `demo.log`, the first column measures elapsed seconds from recorder
+launch. HTTP lines also show elapsed time from the client's server launch
+to the response headers. These include API and probe overhead. For the VMM
+restore duration use `span=restore phase=end total_us` in `server.log`.
+The client checks and corrects the guest wall clock before probing each
+VM. Java may already be running when this happens. Workloads requiring
+correct time immediately on boot or resume need a stronger time guarantee.

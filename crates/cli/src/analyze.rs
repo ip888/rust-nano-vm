@@ -5,19 +5,49 @@ use std::num::{NonZeroU32, NonZeroU64};
 use std::path::Path;
 use std::process::ExitCode;
 
+// Serde's derived struct visitor also accepts positional arrays. Require
+// named fields without buffering a second JSON tree or losing duplicate keys.
+fn object<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    struct Named<T>(std::marker::PhantomData<T>);
+
+    impl<'de, T: Deserialize<'de>> serde::de::Visitor<'de> for Named<T> {
+        type Value = T;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a JSON object")
+        }
+
+        fn visit_map<M: serde::de::MapAccess<'de>>(self, map: M) -> Result<T, M::Error> {
+            T::deserialize(serde::de::value::MapAccessDeserializer::new(map))
+        }
+    }
+
+    deserializer.deserialize_map(Named(std::marker::PhantomData))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(transparent, bound(deserialize = "T: Deserialize<'de>"))]
+struct Object<T>(#[serde(deserialize_with = "object")] T);
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Evidence {
     workload: String,
     baseline: String,
-    trials: Vec<Pair>,
+    trials: Vec<Object<Pair>>,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Pair {
     verified: bool,
+    #[serde(deserialize_with = "object")]
     baseline: Batch,
+    #[serde(deserialize_with = "object")]
     snapshot: Batch,
 }
 
@@ -123,7 +153,7 @@ fn compare(evidence: Evidence) -> Result<Report, String> {
         comparisons: Vec::new(),
     };
     let mut previous = 0;
-    for (index, pair) in evidence.trials.into_iter().enumerate() {
+    for (index, Object(pair)) in evidence.trials.into_iter().enumerate() {
         let cases = pair.baseline.cases_us.len();
         if !pair.verified {
             return Err(format!(
@@ -188,7 +218,7 @@ fn analyze(path: &Path, rate: Option<RunnerRate>) -> Result<String, String> {
     if bytes.len() as u64 > LIMIT {
         return Err("input exceeds 4 MiB".into());
     }
-    let evidence = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+    let Object(evidence) = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
     let mut report = compare(evidence)?;
     if let Some(rate) = rate {
         report.runner_rate = Some(rate);
@@ -264,7 +294,7 @@ mod tests {
         Evidence {
             workload: "fixture".into(),
             baseline: "cold".into(),
-            trials,
+            trials: trials.into_iter().map(Object).collect(),
         }
     }
 

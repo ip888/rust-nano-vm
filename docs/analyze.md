@@ -23,6 +23,8 @@ Include shared teardown in `cleanup_us`. Keep shared setup and teardown
 out of the per-case numbers. Use sequential cases. Summing overlapping
 parallel tests would overstate wall time.
 
+Use JSON objects with the field names shown for the report, each trial
+and both batches. Positional arrays cannot replace these objects.
 The following numbers are synthetic and only demonstrate the format.
 
 ```json

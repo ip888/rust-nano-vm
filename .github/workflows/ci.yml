@@ -132,6 +132,10 @@ jobs:
         run: |
           cargo test --locked -p bench --features kvm --bin nanovm-java-demo
           python3 -B -m unittest discover -s tools/java-demo -p 'test_measure.py'
+      - name: Check local image launcher
+        run: |
+          bash -n tools/demo/build-rootfs.sh
+          python3 -B -m unittest discover -s tools/demo
       - name: Check generated OpenAPI
         run: |
           cargo run -p control-plane --bin nanovm-openapi > /tmp/nanovm-openapi.json
