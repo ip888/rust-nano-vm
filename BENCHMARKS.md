@@ -1,220 +1,88 @@
 # Benchmarks
 
-Historical measurements for rust-nano-vm cold boot, snapshot restore and parallel fork-many. Raw harness: `crates/bench/src/bin/`.
+NanoVM is a developer preview. A warm VM restore, a successful application
+request and the memory cost of a live copy answer different questions.
+Use the [Java quickstart](docs/java-cold-start-quickstart.md) for a local
+evaluation. Record the exact source revision and count unsuccessful runs.
 
-For a current, scoped test of Java acknowledgments, HTTP and H2 state, see the [Intel KVM acceptance record](docs/intel-kvm-acceptance.md). The historical results below use different harnesses and do not establish current application latency.
+## Spring Petclinic on Intel KVM
 
-Numbers below reflect three passes:
+The [December 28 acceptance record](docs/intel-kvm-acceptance.md) covers
+one run of [`89117be8b93be29e9a7ec2c99ca4764d14f76bd9`](https://github.com/ip888/rust-nano-vm/commit/89117be8b93be29e9a7ec2c99ca4764d14f76bd9)
+on a shared i5-5250U laptop with 7.7 GiB RAM and swap in use. Each guest
+had one vCPU, 2048 MiB, Oracle JDK 21 and in-memory H2. Compilation and
+packaging are outside these timings.
 
-- **Initial run (2026-10-14):** 10 cold / 10 restore / 50 parallel
-  forks on a Broadwell laptop (tinyconfig guest).
-- **Multi-run refresh (2026-11-10):** `--runs 100` cold + restore for
-  variance statistics; `--runs N` parallel-fork harness landed in the
-  same pass (tinyconfig guest).
-- **Spring Petclinic end-to-end (2026-11-16):** first live JVM
-  workload — Spring Boot 3.x + JDK 21 + ZGC in a 2 GiB guest
-  booting the JVM-profile kernel. See **section 4**.
+From just before VM creation, the first successful readiness probe took
+69.855 s and the first successful application probe took 69.881 s. The
+demo then changed and checked H2 state. Capturing the warm snapshot took
+35.645 s. Three copies were restored in order from that snapshot while
+earlier copies remained live.
 
-## Hardware & environment
+| Copy | Restore including Java acknowledgment | Readiness HTTP 200 | Petclinic HTTP 200 |
+|---|---:|---:|---:|
+| First | 25.263 s | 25.343 s | 31.490 s |
+| Second | 0.798 s | 0.810 s | 1.158 s |
+| Third | 0.190 s | 0.207 s | 0.347 s |
 
-| Item | Value |
-|------|-------|
-| CPU | Intel Core Broadwell @ 1.6 GHz, 1 logical core available |
-| Host kernel | Linux 6.12.0 |
-| Guest | Linux 6.12.0 tinyconfig + `nanovm-agent` (static musl PID 1) |
-| Guest memory | 128 MiB |
+Each row starts its clock just before that copy's restore. The columns
+overlap. Restore includes worker launch and reseeding. The two HTTP
+timers end at the first byte of a response validated as HTTP 200, first
+on `:8081/nanovm-ready` and then on `:8080/vets.html`. The readiness file
+was inherited. The demo separately checked each acknowledgment, H2 write
+isolation and cleanup. See the [timing excerpts and hashes](docs/intel-kvm-acceptance.txt).
 
-This is a 2015-era laptop. Results are specific to that host and workload; measure performance on other hardware.
+The first restore took much longer than the later ones. Three observations
+on one shared host cannot establish a typical latency, tail percentile or
+scaling limit. Repeat the full flow on the intended host.
 
-## What's measured
+### Separate December 28 retry on integrated main
 
-For application-level comparisons also measure initial startup, snapshot creation, first and subsequent forks, application state refresh, guest readiness, first successful HTTP response and cleanup. Label exactly what each timer includes. Engine restore and guest READY do not establish external application readiness.
+The integrated revision
+[`a6261b7f8e3d9cd72ccf7ddb748218a8904f3109`](https://github.com/ip888/rust-nano-vm/commit/a6261b7f8e3d9cd72ccf7ddb748218a8904f3109)
+was tested separately with Petclinic on the same laptop. The third copy exceeded the application probe
+deadline. A retry used the same artifacts, checks and deadlines. The
+initial application HTTP 200 took 67.833 s from VM creation. Capturing
+the warm snapshot took 36.370 s. From each restore start to the first
+byte of a validated application HTTP 200, the three observations were
+47.248 s, 3.048 s and 229.712 ms, in order.
 
-**Cold boot** (`nanovm-boot-bench --mode cold`): clock starts at
-`create_vm`, stops when `nanovm-agent: ready` appears on serial.
-End-to-end: KVM create, memory alloc, bzImage + initramfs load,
-kernel boot, userspace agent exec.
+This retry used the direct fleet demo. Keep it separate from the earlier
+run above and from control-plane API measurements. The
+[first-fork investigation](tools/java-demo/first-fork.md#reproduction)
+explains why the available host telemetry cannot establish the cause of
+the timeout.
 
-**Restore** (`nanovm-boot-bench --mode restore`): `hv.restore(snap)`
-wall-clock on an in-memory snapshot handle. Each run destroys its VM
-before the next starts — sequential latency floor, no CPU
-contention between runs.
+## Comparing measurements
 
-**Parallel fork-many** (`nanovm-parallel-fork-bench --forks N`): the
-characteristic workload. Snapshot a golden VM, `std::thread::spawn`
-N host threads each calling `hv.restore(snap)` concurrently via
-`Arc<KvmHypervisor>`. Every fork lives on its own `MAP_PRIVATE`
-copy-on-write (COW) mapping sharing pages with the golden until
-written. With `--runs M`, the whole boot → snapshot → fork-N →
-teardown cycle repeats M times and the harness prints across-run
-variance (min / p50 / mean / p99 / stddev).
+| Question | What to measure |
+|---|---|
+| When can the application serve a request? | Time through a successful application response, including any required state refresh. Report initial startup and each restore separately. |
+| How long does the engine take to restore a VM? | Wall time around `hv.restore()` with the exact entropy and hook settings. Record pool hits and misses separately. |
+| How much memory does a copy use? | Workload, live VM count, resident memory (RSS) and proportional memory (PSS), including the measurement boundary. RSS counts shared pages in each process. PSS divides them among the processes sharing them. |
+| Does reuse save time in CI? | Compare the same tests with and without reuse, including preparation, snapshot creation, failed attempts and teardown. |
 
-## Results
+## Earlier reports
 
-### 1. Cold boot — 100 runs (`--mode cold --runs 100`)
+The [October and November archive](https://github.com/ip888/rust-nano-vm/blob/f0bdf7aacc8ab103d5966285e988658472c5d613/BENCHMARKS.md#results)
+records agent boot, parallel forks and direct JVM restores. The reports
+in [#285](https://github.com/ip888/rust-nano-vm/pull/285),
+[#291](https://github.com/ip888/rust-nano-vm/pull/291) and
+[#310](https://github.com/ip888/rust-nano-vm/pull/310) do not identify
+the exact tested source commits. A PR head alone cannot establish which
+binary ran. Those figures remain in the archive for provenance.
 
-```
-min  380 ms   p50 381 ms   p99 ~430 ms   max ~440 ms   mean ~390 ms
-```
+### December 26 laptop run
 
-(Exact numbers from the 2026-11-10 run; `cold.p50 = 381.3 ms`.)
-
-**First-pass 10-run outlier (683 ms) did not reappear at scale.** It
-was a host-side TSC calibration miss that dropped the guest clock to
-`refined-jiffies`. With 100 samples the tail is far tighter.
-
-### 2. Restore from snapshot — 100 runs (`--mode restore --runs 100`)
-
-```
-min    2.3 ms
-p50    2.6 ms
-mean   2.9 ms
-p99    3.9 ms
-max    7.5 ms
-```
-
-**Speed-up vs cold boot (p50): 147.6×.** Snapshot creation itself is
-a separate one-time ~50 ms cost.
-
-The 100-run pass reported an upper-tail value of 3.9 ms versus 7.4 ms in the earlier 10-run sample — that 7.4 was a single-outlier artifact, not a persistent
-tail. Typical restore cost is 2–3 ms with a ~2 ms spread; rare max
-values at 7.5 ms (likely host scheduler jitter) are a real but
-infrequent tail.
-
-### 3. 50 parallel forks from one snapshot — single run
-
-```
-total wall-clock       : 472 ms         ← historical engine-level restores
-per-fork distribution  :
-    min  9.6 ms   p50 139 ms   p99 397 ms   max 412 ms   mean 162 ms
-
-theoretical sequential : 8094 ms        (50 × mean 162 ms)
-speed-up vs sequential :   17×
-
-Δ host RSS             : +8.6 MiB       (per fork 172 KiB = 0.17 MiB)
-```
-
-The per-fork spread (9.6 → 412 ms) is **host CPU contention** on one
-core: all 50 workers compete for one scheduler slot. On a 32-core
-server this spread shrinks dramatically; total wall-clock stays
-similar until forks saturate host cores.
-
-### 3b. 50 parallel forks — 10-run across-run variance (`--forks 50 --runs 10`)
-
-```
-metric                        min      p50     mean      p99   stddev
-total wall-clock            163.8    446.0    428.3    648.0    180.4  ms
-per-fork p50                 27.9     53.1     60.0    110.6     27.4  ms
-per-fork p99                 69.5    233.1    236.8    538.9    146.9  ms
-speed-up                      4.2      9.5      9.6     14.2      3.1  ×
-
-memory per fork (mean across runs) : 1036.0 KiB = 1.01 MiB
-```
-
-Reading the table:
-
-- **Total wall-clock stddev is 180 ms (~42 % of mean)** — far wider
-  than the ±5 % I'd guessed. Single-core scheduler contention
-  dominates: 50 workers competing for one slot produces a heavy-tailed
-  wall-clock. Best run was 164 ms (almost cache-hot across all 50
-  forks); worst was 648 ms.
-- **Per-fork p50 of 60 ms (mean across runs) is faster than the
-  single-shot 139 ms** in section 3. The single-shot run paid a
-  cold-cache tax on the first few forks; averaging across 10 batches
-  reveals the steady-state mean.
-- **Speed-up p50 of 9.5×** is lower than the single-shot 17×, for the
-  same reason: lower per-fork mean means lower theoretical-sequential
-  baseline, so parallel wall-clock looks less heroic against it. The
-  absolute wall-clock is what matters for the product thesis
-  (historical engine restores, not application readiness).
-- **Per-fork memory of 1.01 MiB (mean) is 6× the single-shot 172 KiB.**
-  This is a **measurement artifact**, not a regression in COW
-  behaviour: `rss_before` is captured after the previous batch's
-  teardown, but the host heap allocator doesn't return all pages to
-  the kernel between batches. The "before" baseline drifts upward,
-  so each batch's own delta looks larger than a cold-host snapshot.
-  The single-shot 172 KiB number remains the honest "shared-page COW"
-  figure for a fresh host.
-
-The historical 172 KiB RSS delta per fork (128 MiB agent-only guests, one fresh-host batch) is not a JVM workload or a current density guarantee. RSS and PSS are different metrics; the later 0.68 MiB PSS result is also agent-only.
-
-### 4. Historical Spring Petclinic guest-level warm restore (`nanovm-jvm-bench --forks 20`)
-
-The target workload for the Java-enterprise pivot: Spring Boot 3.x
-Petclinic on JDK 21 (ZGC, `-Xshare:auto` CDS) in a 2 GiB guest
-booting a custom Linux 6.12 kernel (CONFIG_INET, CONFIG_VIRTIO_NET,
-TMPFS, CGROUPS, etc. — see `tools/kernel/jvm.fragment`). First live
-run: **2026-11-16**.
-
-**Cold boot (one-shot, not a bench stat)** — fresh microVM, kernel
-boot through to Spring binding `:8080` and serving `/actuator/health`:
-
-```
-kernel-boot-to-init:   2.6 s
-init.sh → JVM fork:    0.0 s
-JVM → :8080 bound:     32 s       (Spring Petclinic start on 1 vCPU)
-health 200:            instant after :8080
-first JIT-warmup hit:  0.0 s
-jit warmup duration:   30 s       (warmup.sh pumps 4 URLs for 30 s)
-total:                 ~67 s      cold to fully-warm-and-ready
-```
-
-67 s is one observed initial boot plus warmup, not a baseline for every workload or host.
-
-**Warm snapshot restore — 20 forks after 3-fork warmup discard:**
-
-```
---- WARM results ---
-  n:      20
-  p50:    3.37 ms
-  p95:    3.60 ms
-  p99:    3.64 ms
-  mean:   2.99 ms
-  range:  [2.38 ms, 3.64 ms]
-  failures: 0/20
-```
-
-**Cold snapshot restore — same 20 forks, measured as fork + wait-for-READY:**
-
-```
---- COLD results ---
-  n:      20
-  p50:    30.07 s
-  p95:    31.08 s
-  p99:    31.13 s
-  mean:   30.41 s
-```
-
-Reading the cold numbers: **the fork cost itself is still ~2–7 ms**
-(each per-fork line reports `restore=X.XXXms total=XX.XXs`). The
-30 s is guest-side JIT warmup — the cold snapshot is taken at
-`NANOVM_PETCLINIC_COLD` (the moment Spring binds `:8080`), so a
-fork from it has to redo the 30 s `warmup.sh` loop to reach
-`NANOVM_PETCLINIC_READY`. The warm benchmark uses the original guest's READY marker to choose the snapshot point. It skips the marker wait after restore. Older output labeled the same duration as both restore and time-to-ready. The 3.37 ms figure cannot establish HTTP latency, Java hook completion or a startup speedup.
-
-### Caveats specific to this workload
-
-1. **Cold measurement is methodological, not a limitation.** Cold
-   snapshot captures Spring at the moment the port opens, pre-
-   warmup. The "time-to-ready" column measures fork + 30 s
-   warmup-rerun inside the child; the "honest fork cost" column
-   isolates the raw `restore()` wall-clock. First successful HTTP latency needs a host-accessible application probe; do not substitute estimates for measurements.
-2. **Single JVM vendor.** Oracle JDK 21.0.5 only. Corretto, Temurin,
-   Azul Zing numbers will differ, especially on CDS behavior.
-3. **Minimal workload.** Petclinic is a canonical Spring Boot demo
-   (H2 in-memory DB, Thymeleaf templates, no external deps).
-   Real enterprise apps with DB connection pools, Kafka
-   subscribers, and external calls will see different startup
-   profiles and restore costs; measure each workload.
-
-### 5. izula laptop run — 2026-12-26 (`c2c6942`)
-
-Reported host
+The reported revision was `c2c6942605cd6c2edc8705f3221e680538124ff6`. The host was
 `izula`, Intel Core i5-5250U @ 1.60 GHz (4 CPUs, Broadwell-U), 7.7 GiB RAM,
 Linux 7.2.11-arch1-1.
 
-Methodology varies from §1-§4 (smaller N: 3 end-to-end forks, 10
-restore-only, 20 alive for memory) so these are workload-specific observations, not stable tail estimates.
+The report covers three end-to-end forks, ten restore-only samples and
+twenty simultaneous guests for the agent memory test. Percentiles below
+are historical sample summaries. The agent rows used an unsafe mode
+that disables the entropy seal. Do not use them to estimate JVM density
+or the cost of an application with restore hooks.
 
 | step | metric | value |
 |---|---|---|
@@ -232,7 +100,7 @@ restore-only, 20 alive for memory) so these are workload-specific observations, 
 | | per-fork RSS (20 alive) | 3.92 MiB (4010 KiB) |
 | | per-fork PSS (20 alive) | 0.68 MiB (694 KiB) |
 
-At [c2c6942](https://github.com/ip888/rust-nano-vm/blob/c2c6942605cd6c2edc8705f3221e680538124ff6/crates/bench/src/bin/java_demo.rs#L321-L333) the demo sampled elapsed time on return from the successful HTTP probe, after parsing the status line. Its `http_first_byte` label was imprecise. Three observations do not support a tail-latency claim. The [cold JVM timer](https://github.com/ip888/rust-nano-vm/blob/c2c6942605cd6c2edc8705f3221e680538124ff6/crates/bench/src/bin/jvm_bench.rs#L373-L392) begins at restore from a cold snapshot. It excludes the initial boot. The 694 KiB PSS and earlier 172 KiB RSS delta also use different methods on agent guests.
+At [c2c6942](https://github.com/ip888/rust-nano-vm/blob/c2c6942605cd6c2edc8705f3221e680538124ff6/crates/bench/src/bin/java_demo.rs#L321-L333) the demo sampled elapsed time on return from the successful HTTP probe, after parsing the status line. Its `http_first_byte` label was imprecise. Three observations do not support a tail-latency claim. The [cold JVM timer](https://github.com/ip888/rust-nano-vm/blob/c2c6942605cd6c2edc8705f3221e680538124ff6/crates/bench/src/bin/jvm_bench.rs#L373-L392) begins at restore from a cold snapshot. It excludes the initial boot. The PSS observation is specific to the agent workload and live-copy count above.
 
 ### December 27 provenance correction
 
@@ -242,23 +110,12 @@ At [c2c6942](https://github.com/ip888/rust-nano-vm/blob/c2c6942605cd6c2edc8705f3
 - Removing the invalid flag would request **26** restores, including three warmups. For 23 total restores the JVM flags are `--forks 20 --warmup 3`. This reconstructs the intended count only.
 - The original raw timing logs and exact invocation could not be established. The historical safe/unsafe comparison and conflicting first-fork label are withdrawn from the results. No JVM HTTP timing can be inferred from that experiment.
 
-## Evaluation direction
+## Evaluation scope
 
-The objective is open, self-hosted application lifecycle reuse, not a raw restore speed claim against Firecracker or other competitors. Compare equivalent workloads, cache conditions, entropy/state-refresh requirements and readiness semantics.
-
-Internal development-branch experiments include Python and Node.js. Do not publish as public-main benchmarks until raw logs, exact commits, environment, workload, sample counts and repeatability are documented. Prefer Java integration testing as the first matched baseline against optimized test setups.
-
-## Limitations of historical agent measurements
-
-1. **Cache state.** The earlier results used recently written snapshot files. No controlled cold-disk comparison was performed.
-2. **CPU count.** Host CPU availability limits fork parallelism. Rerun on the target server before making scaling claims.
-3. **Minimal guest.** 128 MiB with only `nanovm-agent` as PID 1.
-   Spring Boot / Quarkus boot slower; historical Petclinic JVM
-   numbers are in **section 4** above.
-4. **Variance from 100-run restore.** p99 at 3.9 ms is from one 100-
-   run session. A different host / kernel / power-state (laptop
-   battery vs AC) could shift the tail. Re-run the harness locally
-   to recheck on your own hardware.
+Compare equivalent workloads, cache conditions, entropy requirements,
+state refresh and readiness criteria. The Python and Node.js catalogue
+examples exercise functionality. Publishing comparable performance
+results requires their own revisions, raw logs and repeat runs.
 
 ## Reproduction
 

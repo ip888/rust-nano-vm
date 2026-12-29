@@ -153,9 +153,10 @@ cargo run --release --features kvm -p bench --bin nanovm-fork-bench -- \
 ```
 
 `nanovm-fork-bench` defaults to `--fork-mode unsafe-fast` — the
-post-fork entropy seal is disabled, so the number is the raw
-`restore()` syscall latency, not what a production tenant fork
-costs. The shown command explicitly requests agent-level entropy sealing; this is not a full production readiness guarantee. Do not use unsafe-fast for tenant workloads.
+post-fork entropy seal is disabled in that mode. The command above selects
+`safe` to enable the agent seal. The sequential timer measures wall time
+around `hv.restore()`. It excludes teardown and never probes Java or HTTP.
+Do not use unsafe-fast for tenant workloads.
 
 `--warm-pool N` pre-restores N children into a pool and benches pulls from
 it (apples-to-apples cold-vs-warm comparison on the same snapshot).
@@ -170,11 +171,13 @@ The control-plane REST API exists, but generic application boot through it and r
 
 ## 6. Verify on your hardware before publishing numbers
 
-Published numbers in `BENCHMARKS.md` are for a specific laptop CPU. Before
+The [benchmark records](../BENCHMARKS.md) describe specific workloads and hosts. Before
 quoting a figure for your deployment, re-run the harness on the hardware you
 will actually ship on — cold boot latency, snapshot write time, and per-fork
 restore all vary across CPU generations, SSD models, and host memory
-pressure. The harness prints enough detail to cite honestly.
+pressure. Save `git rev-parse HEAD`, local changes, artifact hashes, host
+configuration, exact commands, exit codes and raw logs. Report failed
+attempts and distinguish first and subsequent restores.
 
 ## Known limitations of the 0.0.x release
 
