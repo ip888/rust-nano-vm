@@ -175,9 +175,15 @@ def main():
     memory = 384 if args.app == "python" else 640
     initial_oom = oom_count()
     headroom(root, memory)
+    run_private(args, memory, "initramfs", exercise, initial_oom)
+
+
+def run_private(args, memory, kind, exercise, initial_oom):
+    """Use the caller's private, newly created run directory."""
+    root = args.output.absolute()
     registry = root / "templates.json"
     registry.write_text(json.dumps({"version": 2, "templates": [{
-        "name": args.app, "visibility": "public", "rootfs_kind": "initramfs",
+        "name": args.app, "visibility": "public", "rootfs_kind": kind,
         "kernel": str(args.kernel.resolve()), "kernel_sha256": digest(args.kernel),
         "rootfs": str(args.archive.resolve()), "rootfs_sha256": digest(args.archive),
         "cmdline": "console=ttyS0,115200 panic=1 rdinit=/init"
@@ -198,15 +204,20 @@ def main():
     start = time.monotonic()
     log = root / "server.log"
 
-    def api(path, method="GET", body=None):
+    def api(path, method="GET", body=None, *, raw_http=False, timeout=25):
         headers = {"Authorization": "Bearer " + token, "Content-Type": "application/json"}
-        data = json.dumps(body).encode() if body is not None else None
+        data = json.dumps(body).encode() if body is not None and not isinstance(body, bytes) else None
+        if isinstance(body, bytes):
+            headers["Content-Type"] = "application/x-www-form-urlencoded"
+            data = body
         request = Request("http://" + addr + "/v1" + path, data, headers, method=method)
-        with opener.open(request, timeout=25) as response:
+        with opener.open(request, timeout=timeout) as response:
             print(f"{time.monotonic()-start:.3f}s {method} {path} {response.status}", flush=True)
             if "/ports/" in path:
                 require(response.status == 200, "expected HTTP 200")
             raw = response.read()
+            if raw_http:
+                return raw
             return json.loads(raw) if raw else None
 
     with log.open("xb") as output:
