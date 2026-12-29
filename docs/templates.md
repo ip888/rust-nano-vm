@@ -199,9 +199,9 @@ Both archive modes always require and verify both hashes. The optional
 it, supply both hashes for all existing block templates as well. A missing
 hash on any entry under this policy prevents server startup.
 
-The local catalogue build prints a Docker image ID. That identifies the
-image configuration. Only use `--image` if you also recorded the repository
-manifest digest for the exact image used to construct the archive. For a
+The catalogue build prints a local Docker image ID. That value alone
+does not establish a repository manifest digest. Use `--image` only when
+you have recorded the exact repository manifest used for the archive. For a
 local-only build without a manifest digest, register the verified archive
 and use `--template` as shown in the readiness example below.
 
