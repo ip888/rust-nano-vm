@@ -102,24 +102,44 @@ fn rejects_named_fifo_without_a_writer() {
     assert!(String::from_utf8_lossy(&out.stderr).contains("expected a regular JSON evidence file"));
 }
 
+// In a source checkout, a missing guide or stale fixture must fail. A
+// packaged crate can sit inside an unrelated Cargo project's vendor tree.
+fn documented_input(manifest: &Path) -> String {
+    let fixture = example().replace("\r\n", "\n");
+    if !manifest.ends_with("crates/cli") || manifest.join(".cargo_vcs_info.json").is_file() {
+        return fixture;
+    }
+    let guide = std::fs::read_to_string(manifest.join("../../docs/analyze.md"))
+        .expect("read the workspace guide")
+        .replace("\r\n", "\n");
+    let (_, block) = guide.split_once("```json\n").expect("example in guide");
+    let (json, _) = block.split_once("```").expect("end of example");
+    assert_eq!(json, fixture, "update the packaged test fixture");
+    json.to_owned()
+}
+
+#[test]
+fn distinguishes_vendored_crates_and_normalizes_windows_line_endings() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::write(root.join("Cargo.toml"), "[workspace]\n").unwrap();
+    let vendor = root.join("vendor/cli");
+    std::fs::create_dir_all(&vendor).unwrap();
+    let fixture = documented_input(&vendor);
+    let local = root.join("crates/cli");
+    std::fs::create_dir_all(&local).unwrap();
+    std::fs::create_dir(root.join("docs")).unwrap();
+    let crlf = format!("```json\n{fixture}```\n").replace('\n', "\r\n");
+    std::fs::write(root.join("docs/analyze.md"), crlf).unwrap();
+    assert_eq!(documented_input(&local), fixture);
+}
+
 #[test]
 fn documented_batches_are_charged_in_full_and_unverified_pairs_fail() {
     let dir = tempfile::tempdir().unwrap();
     let input = dir.path().join("trials.json");
-    // In the workspace, run the exact published input and keep the
-    // standalone crate's test data in sync with that guide.
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let guide;
-    let example = if root.join("Cargo.toml").is_file() {
-        guide = std::fs::read_to_string(root.join("docs/analyze.md")).unwrap();
-        let (_, block) = guide.split_once("```json\n").unwrap();
-        let (json, _) = block.split_once("```").unwrap();
-        assert_eq!(json, example(), "update the packaged test fixture");
-        json
-    } else {
-        example()
-    };
-    std::fs::write(&input, example).unwrap();
+    let example = documented_input(Path::new(env!("CARGO_MANIFEST_DIR")));
+    std::fs::write(&input, &example).unwrap();
     let out = analyze(&input);
     assert!(
         out.status.success(),
@@ -131,7 +151,7 @@ fn documented_batches_are_charged_in_full_and_unverified_pairs_fail() {
     assert_eq!(report["comparisons"][0]["saved_us"], -65);
     assert_eq!(report["comparisons"][1]["saved_us"], 10);
 
-    let mut data: serde_json::Value = serde_json::from_str(example).unwrap();
+    let mut data: serde_json::Value = serde_json::from_str(&example).unwrap();
     data["trials"][1]["verified"] = false.into();
     std::fs::write(&input, data.to_string()).unwrap();
     let out = analyze(&input);
