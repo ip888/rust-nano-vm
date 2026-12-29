@@ -1,6 +1,6 @@
 # Dependabot — weekly dependency updates across every ecosystem
-# this repo touches. PRs auto-merge on green CI via the
-# `dependabot-auto-merge.yml` workflow.
+# this repo touches. Review every update manually, including grouped
+# minor and patch updates. Check the changelogs and CI before merging.
 #
 # Cadence is weekly on Monday morning UTC so the operator sees a
 # single grouped PR set at the start of the week instead of a
