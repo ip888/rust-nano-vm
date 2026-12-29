@@ -15,3 +15,13 @@ templates: list[Template] = [
     )
     for kind in kinds
 ]
+
+# Existing callers must be able to construct a public template without a mode.
+legacy: Template = Template(
+    name="legacy",
+    description="",
+    visibility="public",
+    kernel="kernel",
+    rootfs="rootfs",
+    cmdline="",
+)

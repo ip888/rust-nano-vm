@@ -11,3 +11,13 @@ export const templates: Template[] = modes.map((rootfs_kind): Template => ({
   rootfs_kind,
   cmdline: "",
 }));
+
+// Existing callers must be able to construct a public template without a mode.
+export const legacy: Template = {
+  name: "legacy",
+  description: "",
+  visibility: "public",
+  kernel: "kernel",
+  rootfs: "rootfs",
+  cmdline: "",
+};
