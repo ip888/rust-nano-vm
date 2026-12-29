@@ -191,9 +191,19 @@ acknowledgment, use a server with support for `initramfs+fork-hook`
 and select that kind. Set the kernel command line for the actual guest.
 For the [reference catalogues](../tools/demo/README.md), use the matching
 kernel profile and archive, set `cmdline` to
-`console=ttyS0,115200 panic=1 rdinit=/init` and enable
-`NANOVM_TEMPLATE_IMAGE_VERIFY=1` before restarting the control plane.
-Use the same trusted operator configuration on every replica.
+`console=ttyS0,115200 panic=1 rdinit=/init` and restart the control
+plane with the same trusted configuration on each replica.
+
+Both archive modes always require and verify both hashes. The optional
+`NANOVM_TEMPLATE_IMAGE_VERIFY=1` applies to **every** entry. Before enabling
+it, supply both hashes for all existing block templates as well. A missing
+hash on any entry under this policy prevents server startup.
+
+The local catalogue build prints a Docker image ID. That identifies the
+image configuration. Only use `--image` if you also recorded the repository
+manifest digest for the exact image used to construct the archive. For a
+local-only build without a manifest digest, register the verified archive
+and use `--template` as shown in the readiness example below.
 
 An operator can label an existing, verified version 2 initramfs template
 with the exact OCI reference used to build its guest. For example, add
