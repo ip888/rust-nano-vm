@@ -16,8 +16,36 @@ public record CreateVmRequest(
         @JsonProperty("vsock_cid") Integer vsockCid,
         @JsonProperty("snapshot_dir") String snapshotDir,
         @JsonProperty("net_backend") NetBackend netBackend,
-        @JsonProperty("port_forwards") List<PortForward> portForwards) {
+        @JsonProperty("port_forwards") List<PortForward> portForwards,
+        String template) {
+    /** Retain the original constructor for callers that do not use the template registry. */
+    public CreateVmRequest(
+            Integer vcpus,
+            Long memoryMib,
+            String kernel,
+            String rootfs,
+            String cmdline,
+            Integer vsockCid,
+            String snapshotDir,
+            NetBackend netBackend,
+            List<PortForward> portForwards) {
+        this(
+                vcpus,
+                memoryMib,
+                kernel,
+                rootfs,
+                cmdline,
+                vsockCid,
+                snapshotDir,
+                netBackend,
+                portForwards,
+                null);
+    }
+
     public CreateVmRequest {
+        if (template != null && template.isBlank()) {
+            throw new IllegalArgumentException("template must not be blank");
+        }
         if (portForwards != null) {
             portForwards = List.copyOf(portForwards);
         }
@@ -35,6 +63,7 @@ public record CreateVmRequest(
         private Integer vcpus;
         private Long memoryMib;
         private String kernel;
+        private String template;
         private String rootfs;
         private String cmdline;
         private Integer vsockCid;
@@ -49,6 +78,12 @@ public record CreateVmRequest(
 
         public Builder memoryMib(long memoryMib) {
             this.memoryMib = memoryMib;
+            return this;
+        }
+
+        /** Select a visible template from the control plane's registry. */
+        public Builder template(String name) {
+            this.template = Objects.requireNonNull(name, "template");
             return this;
         }
 
@@ -97,7 +132,8 @@ public record CreateVmRequest(
                     vsockCid,
                     snapshotDir,
                     netBackend,
-                    portForwards);
+                    portForwards,
+                    template);
         }
     }
 }

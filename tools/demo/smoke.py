@@ -142,6 +142,14 @@ def exercise(api, app, memory):
     print("two distinct fork IDs, inherited state and independent mutations verified")
 
 
+def kill_private_group(server):
+    try:
+        os.killpg(server.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        return False
+    return True
+
+
 def shutdown(server, grace=15):
     # The server starts its own session. Only its private group belongs
     # to this run, including workers that might be stuck during teardown.
@@ -150,19 +158,19 @@ def shutdown(server, grace=15):
     try:
         code = server.wait(timeout=grace)
     except subprocess.TimeoutExpired as exc:
-        try:
-            os.killpg(server.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
+        kill_private_group(server)
         server.wait(timeout=5)
         raise RuntimeError("server shutdown deadline exceeded") from exc
+    # Even a successful session leader can leave a running worker behind.
+    leftovers = kill_private_group(server)
     require(code == 0, "server failed, inspect server.log")
+    require(not leftovers, "server left workers running after shutdown")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("output", type=Path)
-    parser.add_argument("app", choices=["python"])
+    parser.add_argument("app", choices=["python", "node"])
     parser.add_argument("--kernel", type=Path, required=True)
     parser.add_argument("--archive", type=Path, required=True)
     for name, default in (("server", "control-plane"), ("jailer", "jailer"), ("worker", "vmm-child")):
@@ -170,13 +178,13 @@ def main():
     args = parser.parse_args()
     root = args.output.absolute()
     root.mkdir(mode=0o700)
-    memory = 384
+    memory = 384 if args.app == "python" else 640
     initial_oom = oom_count()
     headroom(root, memory)
     run_private(args, memory, "initramfs", exercise, initial_oom)
 
 
-def run_private(args, memory, kind, exercise, initial_oom):
+def run_private(args, memory, kind, exercise, initial_oom, *, external=None):
     """Use the caller's private, newly created run directory."""
     root = args.output.absolute()
     registry = root / "templates.json"
@@ -229,7 +237,10 @@ def run_private(args, memory, kind, exercise, initial_oom):
                 require(server.poll() is None and time.monotonic() - start < 10, "server startup failed")
                 time.sleep(0.05)
             try:
-                exercise(api, args.app, memory)
+                if external is None:
+                    exercise(api, args.app, memory)
+                else:
+                    external(api, addr, token)
             finally:
                 # Only this freshly started private server belongs to the trial.
                 for kind in ("snapshots", "vms"):

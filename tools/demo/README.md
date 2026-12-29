@@ -40,6 +40,8 @@ requires Alpine's nobody account. Only the guest bootstrap and agent
 run as root. Volumes and alternate users are rejected. Do not put
 credentials in the image. The resulting archive includes its environment.
 
+For the Java client workflow, see [JUnit 5 on a private KVM fleet](junit.md).
+
 ## What the check proves
 
 The generated version 2 registry pins both boot artifacts by SHA-256.
@@ -72,6 +74,31 @@ licensed components, including Linux and BusyBox (GPLv2), the Python
 runtime, Alpine packages and the application. This workflow builds locally
 and publishes nothing. Review the precise image contents, notices and
 source obligations before redistributing any guest artifacts.
+
+## Node 22 reference
+
+The Node catalogue builds a search index in memory. Use the same release
+binaries and BusyBox image as above. Build the **oci** kernel profile for
+this example. It adds the system calls used by the tested Alpine image
+to the JVM configuration and has its own cache. The stock JVM kernel
+failed during V8 startup on the Intel test host.
+
+```sh
+set -eu
+KERNEL_PROFILE=oci tools/kernel/build-tiny-kernel.sh
+work=$(mktemp -d /var/tmp/nvm.XXXXXXXX)
+docker build --platform linux/amd64 --iidfile "$work/id" tools/demo/apps/node
+tools/demo/build-rootfs.sh "$(cat "$work/id")" \
+  target/x86_64-unknown-linux-musl/release/nanovm-agent "$work/node.cpio.gz"
+python3 tools/demo/smoke.py "$work/trial" node \
+  --kernel tools/kernel/cache/bzImage-oci --archive "$work/node.cpio.gz"
+```
+
+The Node trial uses 640 MiB per VM. It checks the same two live copies,
+clock, non-root process and independent counters. Response tokens come
+from the guest kernel after reseeding. Libraries with randomness cached
+in userspace need separate restore hooks. This result covers the catalogue
+only. The locally built Node image carries its own runtime and package licenses.
 
 ## Check snapshot deletion and guest file isolation
 

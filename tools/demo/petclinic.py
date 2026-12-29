@@ -14,16 +14,32 @@ def exercise(api, app, memory):
                                   "port_forwards": [{"guest_port": p} for p in (8080, 8081)]})["id"]
     api(f"/vms/{golden}/start", "POST")
 
-    def clock(vm):
+    def clock(vm, deadline=None):
         # The guest has no reliable RTC. Only adjust this private guest.
         def busybox(args):
-            result = api(f"/vms/{vm}/exec", "POST", {
-                "program": "/bin/busybox", "args": args, "timeout_ms": 3000})
+            while True:
+                remaining = 25 if deadline is None else deadline - time.monotonic()
+                require(remaining > 0, "guest clock deadline exceeded")
+                try:
+                    result = api(f"/vms/{vm}/exec", "POST", {
+                        "program": "/bin/busybox", "args": args() if callable(args) else args, "timeout_ms": 3000},
+                        timeout=min(25, remaining))
+                    break
+                except (HTTPError, URLError, TimeoutError) as exc:
+                    if isinstance(exc, HTTPError):
+                        exc.close()
+                        if exc.code < 500:
+                            raise
+                    if deadline is None:
+                        raise
+                    remaining = deadline - time.monotonic()
+                    require(remaining > 0, "guest clock deadline exceeded")
+                    time.sleep(min(0.4, remaining))
             require(result["exit_code"] == 0, "guest clock command failed")
             return int(result["stdout"].strip())
         before = busybox(["date", "+%s"])
         if abs(before - int(time.time())) > 2:
-            busybox(["date", "-u", "-s", f"@{int(time.time())}", "+%s"])
+            busybox(lambda: ["date", "-u", "-s", f"@{int(time.time())}", "+%s"])
         after = busybox(["date", "+%s"])
         print(f"vm={vm} guest_before={before} guest_after={after} host={int(time.time())}")
         require(abs(after - int(time.time())) <= 2, "guest clock drift")
@@ -64,8 +80,12 @@ def exercise(api, app, memory):
             raise
         raise RuntimeError("missing owner edit redirect")
 
-    clock(golden)
-    ready(golden, 240)
+    # Cold agent startup shares the existing 240-second readiness budget.
+    startup = time.monotonic() + 240
+    clock(golden, startup)
+    remaining = startup - time.monotonic()
+    require(remaining > 0, "guest clock deadline exceeded")
+    ready(golden, remaining)
     check(golden, "Madison")
     edit(golden, "NanoSeed")
     check(golden, "NanoSeed")
