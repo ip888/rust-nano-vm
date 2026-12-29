@@ -19,7 +19,7 @@
 #   4. Includes the pinned Firecracker sample under /usr/local/share/nanovm/.
 #      Its ELF vmlinux cannot boot with this worker's bzImage loader.
 #
-# For a real guest use a compatible bzImage and matching guest filesystem.
+# For KVM use a bzImage and a verified version 2 initramfs template.
 # Check device access, cgroup delegation and snapshot storage before
 # selecting fleet. See tools/demo/README.md for the local guest path and
 # deploy/README.md for operator configuration.
@@ -100,8 +100,8 @@ ENV NANOVM_BACKEND=mock
 # volume/PVC there for durability. Sockets are per-VM and ephemeral.
 ENV NANOVM_FLEET_SOCKET_DIR=/var/run/nanovm
 ENV NANOVM_FLEET_SNAPSHOT_ROOT=/var/lib/nanovm/fleet-snapshots
-# Historical sample paths. Override with compatible boot artifacts for
-# block guests or select a verified version 2 initramfs template.
+# Legacy defaults for API compatibility. The worker attaches no rootfs
+# disk. Use a verified version 2 initramfs template for a KVM guest.
 ENV NANOVM_DEFAULT_KERNEL_PATH=/usr/local/share/nanovm/vmlinux
 ENV NANOVM_DEFAULT_ROOTFS_PATH=/usr/local/share/nanovm/rootfs.ext4
 ENV NANOVM_DEFAULT_KERNEL_CMDLINE="console=ttyS0 reboot=k panic=1 pci=off root=/dev/vda rw"

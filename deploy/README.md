@@ -79,23 +79,18 @@ delegated cgroup v2 subtree and adequate snapshot storage. Review
 [`config.fleet.prerequisitesConfirmed`](helm/nanovm/values.yaml) with the
 operator. The chart sets the fleet health label to `kvm-fleet`.
 
-## Default kernel + rootfs (server-side fallback)
+## Booting a KVM guest
 
-The files bundled at `/usr/local/share/nanovm/` include Firecracker's ELF
-`vmlinux`. NanoVM's KVM worker expects a Linux bzImage. Switching backends
-or replacing the filesystem alone cannot make that kernel boot.
+The files under `/usr/local/share/nanovm/` are packaging fixtures.
+The worker loads a bzImage, while the bundled `vmlinux` is ELF. The
+worker also does not attach a rootfs disk. The legacy environment
+defaults for kernel, disk and command line cannot boot this pair.
 
-For the [catalogue examples](../tools/demo/README.md), use a verified
-[initramfs template](../docs/templates.md#initramfs-templates). It supplies
-the kernel and archive and skips the default disk. For a block guest,
-provide compatible files at paths visible to the worker. The following
-variables supply defaults for omitted fields on a direct creation request.
-
-| Variable | Purpose |
-|---|---|
-| `NANOVM_DEFAULT_KERNEL_PATH` | Absolute path to the guest bzImage |
-| `NANOVM_DEFAULT_ROOTFS_PATH` | Absolute path to a disk the guest kernel can mount |
-| `NANOVM_DEFAULT_KERNEL_CMDLINE` | Guest-specific boot arguments used for an omitted or empty command line |
+For the [catalogue examples](../tools/demo/README.md), register a
+[verified version 2 initramfs template](../docs/templates.md#file-format).
+Mount its bzImage and archive at the same absolute paths for the server
+and worker. Set `NANOVM_TEMPLATES_PATH` to the registry file before
+starting the server. Select the template by name on `POST /v1/vms`.
 
 Creating a VM and starting it are separate requests. After creation,
 call `POST /v1/vms/{id}/start`, check application readiness and destroy
@@ -103,11 +98,13 @@ the VM with `DELETE /v1/vms/{id}` when finished.
 
 ## Forwarding a guest HTTP service
 
-Request a guest port when creating a VM:
+For the Python catalogue, request a port on creation. After starting the
+guest, [synchronize its clock and check readiness](../docs/templates.md#check-readiness-and-inspect-a-reference-guest).
 
 ```json
 {
-  "memory_mib": 2048,
+  "template": "python",
+  "memory_mib": 384,
   "port_forwards": [
     { "guest_port": 8080, "host_address": "127.0.0.1", "host_port": 0 }
   ]
