@@ -38,6 +38,17 @@ class ImageAliases(unittest.TestCase):
         self.assertEqual(aliases("refs/tags/v1.2.5-rc.1+build.8", "pre", refs), [])
         self.assertEqual(aliases("refs/tags/v1.2.6+bad..metadata", "invalid", refs), [])
 
+    def test_equal_precedence_never_repromotes_an_ambiguous_build(self):
+        a, b = "refs/tags/v1.2.4+build.7", "refs/tags/v1.2.4+build.8"
+        refs = {a: "a", b: "b"}
+        for ref, sha in refs.items():
+            self.assertEqual(aliases(ref, sha, refs), [])
+        refs["refs/tags/v1.3.0"] = "new"
+        self.assertEqual(aliases(a, "a", refs), [])
+        self.assertEqual(aliases("refs/tags/v1.3.0", "new", refs), ["1.3", "latest"])
+        refs["refs/tags/v1.2.5"] = "patch"
+        self.assertEqual(aliases("refs/tags/v1.2.5", "patch", refs), ["1.2"])
+
     def test_annotated_or_moved_tag(self):
         ref = "refs/tags/v0.0.3"
         refs = {ref: "object", ref + "^{}": "commit"}

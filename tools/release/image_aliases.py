@@ -27,6 +27,10 @@ def aliases(ref, sha, refs):
         for name in refs
         if (tag := STABLE.fullmatch(name))
     ]
+    # Two stable tags can differ only in build metadata. Neither has
+    # higher precedence, so leave both channels alone on any rerun.
+    if versions.count(version) != 1:
+        return []
     result = []
     if version == max(v for v in versions if v[:2] == version[:2]):
         result.append(f"{version[0]}.{version[1]}")
