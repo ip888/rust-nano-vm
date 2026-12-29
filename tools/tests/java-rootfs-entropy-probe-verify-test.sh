@@ -41,6 +41,13 @@ trap 'rm -rf "$TMP"' EXIT
 # the four NANOVM_ENTROPY_PROBE markers; other noise is ignored.
 mk_log() {
     local path="$1" initial_hex="$2" fork_hex="$3" skip_fork_line="${4:-0}"
+    local id default_sample
+    printf -v id 'nanovm-fork-%032d' 1
+    printf -v default_sample '%064d' 1
+    if [[ "$path" == */warm-1.log ]]; then
+        printf -v id 'nanovm-fork-%032d' 2
+        printf -v default_sample '%064d' 2
+    fi
     {
         echo "[    0.000000] Linux version …"
         echo "nanovm-agent: ready"
@@ -48,8 +55,8 @@ mk_log() {
         echo "NANOVM_ENTROPY_PROBE tag=initial provider=sha1prng hex=${initial_hex}"
         echo "NANOVM_ENTROPY_PROBE tag=initial provider=default hex=0000000000000000000000000000000000000000000000000000000000000000"
         if [[ "$skip_fork_line" -eq 0 ]]; then
-            echo "NANOVM_ENTROPY_PROBE tag=fork=1 provider=sha1prng hex=${fork_hex}"
-            echo "NANOVM_ENTROPY_PROBE tag=fork=1 provider=default hex=1111111111111111111111111111111111111111111111111111111111111111"
+            echo "NANOVM_ENTROPY_PROBE tag=fork=${id} provider=sha1prng hex=${fork_hex}"
+            echo "NANOVM_ENTROPY_PROBE tag=fork=${id} provider=default hex=${default_sample}"
         fi
     } > "$path"
 }
@@ -57,7 +64,7 @@ mk_log() {
 run_case() {
     local name="$1" out_dir="$2" expected_rc="$3"
     local actual_rc=0
-    "$VERIFY" --skip-bench --out "$out_dir" --forks 2 \
+    "$VERIFY" --skip-bench --out "$out_dir" --forks "${4:-2}" \
         > "$out_dir/verify.stdout" 2> "$out_dir/verify.stderr" || actual_rc=$?
     if [[ "$actual_rc" -ne "$expected_rc" ]]; then
         echo "✗ [test] $name: expected exit $expected_rc, got $actual_rc" >&2
@@ -86,7 +93,7 @@ mk_log "$SHARE_DIR/warm-0.log" \
     "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" \
     "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
 mk_log "$SHARE_DIR/warm-1.log" \
-    "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc" \
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" \
     "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
 run_case "FAIL: shared sha1prng hex across forks" "$SHARE_DIR" 1 || exit 1
 
@@ -96,7 +103,7 @@ mk_log "$IDLE_DIR/warm-0.log" \
     "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd" \
     "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
 mk_log "$IDLE_DIR/warm-1.log" \
-    "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee" \
+    "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd" \
     "9999999999999999999999999999999999999999999999999999999999999999"
 run_case "FAIL: fork hex equals initial hex in one dump" "$IDLE_DIR" 1 || exit 1
 
@@ -119,39 +126,47 @@ mk_log "$COUNT_DIR/warm-0.log" \
 # No warm-1.log on purpose.
 run_case "FAIL: only one dump found when two were expected" "$COUNT_DIR" 1 || exit 1
 
-echo "➜ [test] FAIL case: malformed hex (too short)"
-SHORT_DIR="$TMP/fail-short-hex"; mkdir -p "$SHORT_DIR"
-# hand-written, bypassing mk_log so the fork hex is deliberately
-# shorter than the 32-char minimum the verifier enforces.
-cat > "$SHORT_DIR/warm-0.log" <<'LOG'
-fork_id updated
-NANOVM_ENTROPY_PROBE tag=initial provider=sha1prng hex=66666666666666666666666666666666666666666666666666666666666666
-NANOVM_ENTROPY_PROBE tag=fork=1 provider=sha1prng hex=deadbeef
-LOG
-cat > "$SHORT_DIR/warm-1.log" <<'LOG'
-fork_id updated
-NANOVM_ENTROPY_PROBE tag=initial provider=sha1prng hex=7777777777777777777777777777777777777777777777777777777777777777
-NANOVM_ENTROPY_PROBE tag=fork=1 provider=sha1prng hex=8888888888888888888888888888888888888888888888888888888888888888
-LOG
-run_case "FAIL: malformed (short) sha1prng hex" "$SHORT_DIR" 1 || exit 1
+# Change just one condition from a valid pair for each negative case.
+bad_pair() {
+    local dir="$TMP/$1"
+    mkdir "$dir"
+    cp "$PASS_DIR"/warm-*.log "$dir/"
+    sed -i "$2" "$dir/warm-1.log"
+    run_case "$1" "$dir" 1
+}
+bad_pair truncated-tag '$aNANOVM_ENTROPY_PROBE tag=fork'
+bad_pair unknown-tag '$aNANOVM_ENTROPY_PROBE tag=unexpected provider=default'
+bad_pair no-tag '$aNANOVM_ENTROPY_PROBE'
+bad_pair short-sample '/tag=fork=.*provider=sha1prng/s/hex=.*/hex=deadbeef/'
+bad_pair missing-initial '/tag=initial/d'
+bad_pair repeated-id 's/0002 provider/0001 provider/g'
+bad_pair mixed-ids '/provider=default/s/0002 provider/0001 provider/'
+bad_pair repeated-default '/tag=fork=.*provider=default/s/2$/1/'
+bad_pair missing-default '/tag=fork=.*provider=default/d'
+bad_pair duplicate-sample '/tag=fork=.*sha1prng/p'
+bad_pair inconsistent-baseline '/tag=initial.*provider=sha1prng/s/hex=f/hex=e/'
+mkdir "$TMP/empty"
+run_case "empty comparison" "$TMP/empty" 2 0
+run_case "one fork" "$COUNT_DIR" 2 1
+run_case "non-numeric count" "$TMP/empty" 2 invalid
 
-echo "➜ [test] FAIL case: tag=fork present but tag=initial missing"
-NO_INITIAL_DIR="$TMP/fail-no-initial"; mkdir -p "$NO_INITIAL_DIR"
-# warm-0 has no tag=initial line — the verifier's second pass
-# short-circuits with `continue`, which currently does not fail
-# the run on its own. The run fails because warm-1's sha1prng hex
-# equals its own initial value (ForkListener never fired), which
-# proves the initial-comparison branch still catches real regressions
-# even when some dumps lack the initial marker.
-cat > "$NO_INITIAL_DIR/warm-0.log" <<'LOG'
-fork_id updated
-NANOVM_ENTROPY_PROBE tag=fork=1 provider=sha1prng hex=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
-LOG
-cat > "$NO_INITIAL_DIR/warm-1.log" <<'LOG'
-fork_id updated
-NANOVM_ENTROPY_PROBE tag=initial provider=sha1prng hex=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
-NANOVM_ENTROPY_PROBE tag=fork=1 provider=sha1prng hex=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
-LOG
-run_case "FAIL: initial line missing + initial==fork regression" "$NO_INITIAL_DIR" 1 || exit 1
-
-echo "✓ [test] all seven cases matched their expected verifier outcome"
+# Real child buffers start at restore. Only the parent log has initial values.
+mkdir "$TMP/replay"
+grep 'tag=initial' "$PASS_DIR/warm-0.log" > "$TMP/replay/bench.log"
+for i in 0 1; do
+    grep 'tag=fork=' "$PASS_DIR/warm-$i.log" > "$TMP/replay/warm-$i.log"
+done
+run_case "separate parent transcript" "$TMP/replay" 0
+# Exercise the live invocation with a stub bench and inherited serial mirroring.
+mkdir "$TMP/bin"
+cat > "$TMP/bin/cargo" <<'SH'
+#!/bin/bash
+set -eu
+[[ -z ${NANOVM_SERIAL_STDERR:-} ]]
+cp "$REPLAY"/warm-*.log "${!#}/"
+cat "$REPLAY/bench.log"
+SH
+chmod +x "$TMP/bin/cargo"
+NANOVM_SERIAL_STDERR=1 REPLAY="$TMP/replay" PATH="$TMP/bin:$PATH" \
+    "$VERIFY" --kernel "$VERIFY" --initramfs "$VERIFY" --forks 2 --out "$TMP/live"
+echo "✓ [test] all probe verifier cases passed"

@@ -130,6 +130,8 @@ jobs:
         run: cargo test --workspace
       - name: cargo test (control-plane, no default features)
         run: cargo test -p control-plane --no-default-features
+      - name: Java warm restore trace fixtures
+        run: bash tools/tests/java-rootfs-entropy-probe-verify-test.sh
       - name: Java demo probe and recorder tests (no VM required)
         run: |
           cargo test --locked -p bench --features kvm --bin nanovm-java-demo
