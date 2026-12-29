@@ -30,11 +30,10 @@ export interface CreateVmRequest {
   net_backend?: NetBackend;
   port_forwards?: PortForward[];
   /**
-   * Named sandbox template. The server resolves it to concrete
-   * kernel/rootfs/cmdline before dispatch. Only block templates allow
-   * overrides of these boot settings. Unknown or out-of-tenancy
-   * names return `NotFoundError` (never `AuthError`) so callers can't
-   * probe other orgs' template inventories.
+   * For either initramfs kind, omit `kernel`, `rootfs`, `cmdline` and
+   * `snapshot_dir`. The server selects the boot files. A viewer receives
+   * `AuthError` (403) before template lookup. For authorized callers,
+   * unknown and inaccessible names both resolve to `NotFoundError` (404).
    */
   template?: string;
 }

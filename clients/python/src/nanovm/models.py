@@ -49,11 +49,11 @@ class CreateVmRequest:
     Every field is optional so callers can lean on server-side defaults
     (``memory_mib=128``, ``vcpus=1``, ``net_backend=mock``).
 
-    ``template`` names a sandbox template that resolves on the server to
-    concrete kernel/rootfs/cmdline. Only block templates allow overrides
-    of those boot settings. Unknown or out-of-tenancy template names
-    resolve to 404 (:class:`NotFoundError`), never 403, so callers can't
-    probe other orgs' template inventories.
+    For either initramfs template kind, omit ``kernel``, ``rootfs``,
+    ``cmdline`` and ``snapshot_dir``. The server selects the boot files.
+    A viewer cannot create VMs and receives 403 before template lookup.
+    For authorized callers, unknown and inaccessible template names
+    both resolve to 404 (:class:`NotFoundError`).
     """
 
     vcpus: Optional[int] = None

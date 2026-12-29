@@ -134,7 +134,7 @@ All of these inherit from `NanoVMError`.
 pip install -e '.[dev]'
 pytest -q
 ruff check src tests
-mypy src
+mypy src tests/template_types.py
 ```
 
 ## License
