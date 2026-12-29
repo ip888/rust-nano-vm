@@ -11,11 +11,14 @@ import sys
 EARLY = """echo NANOVM_PETCLINIC_COLD
 for n in 1 2 3 4 5 6 7 8 9 10; do
     if [ -s /run/nanovm/fork_id ]; then
-        echo "[test] before JVM, host fork_id=$($BB cat /run/nanovm/fork_id)"
         break
     fi
     $BB sleep 1
 done
+# Also check the ID published during the last sleep.
+if [ -s /run/nanovm/fork_id ]; then
+    echo "[test] before JVM, host fork_id=$($BB cat /run/nanovm/fork_id)"
+fi
 """
 
 
