@@ -60,10 +60,16 @@ def exercise(api, app, memory, root):
         require(row["requests_served"] == first["requests_served"] + 1, "counter drift")
         api(f"/vms/{vm}", "DELETE")
         if not index:
-            # Child creation precedes queue publication. Observe both completed
-            # restores before recording the warm socket for the next request.
-            wait_for(lambda: (root / "server.log").read_bytes().count(
-                b"span=restore phase=end ") >= 2 and len(sockets()) == 2, "refill deadline")
+            # A worker socket and completed restore both precede publication.
+            def published():
+                candidates = sockets() - keepers
+                if len(candidates) != 1:
+                    return False
+                worker = next(iter(candidates)).removeprefix("vm-").removesuffix(".sock")
+                marker = f"warm slot published snapshot={snap} vm={worker}".encode()
+                return any(line.endswith(marker) for line in (root / "server.log").read_bytes().splitlines())
+
+            wait_for(published, "refill deadline")
             warm = sockets() - keepers
             require(len(warm) == 1, "unexpected worker count")
     wait_for(lambda: not sockets(), "workers survived snapshot and VM deletion")

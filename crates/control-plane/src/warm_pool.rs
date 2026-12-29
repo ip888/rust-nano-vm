@@ -94,7 +94,10 @@ impl Refill {
                 // reserve this slot between decrementing and enqueueing.
                 queue.pending -= 1;
                 if let Some(h) = handle {
+                    let vm = h.id;
                     queue.ready.push_back(h);
+                    drop(inner);
+                    debug!("warm slot published snapshot={} vm={}", self.snap.0, vm.0);
                 } else if queue.pending == 0 && queue.ready.is_empty() {
                     inner.queues.remove(&self.snap);
                 }
