@@ -235,9 +235,11 @@ matches, legacy entries and tag-only references fail before VM creation.
 
 This is a registry lookup. There is no image pull or automatic conversion.
 The operator vouches for the association between the OCI manifest and
-the guest archive. The server verifies the kernel and archive hashes on
-load and opens the paths again when a VM starts. Protect the files and
-their parent directories against writes. Publish each update at new,
+the guest archive. The server verifies the kernel and archive hashes
+when loading the registry. KVM reopens both paths during VM creation,
+even with `--no-start`. Missing or unreadable files can fail creation.
+KVM does not repeat the registry hash check when opening those files.
+Protect the files and their parent directories against writes. Publish each update at new,
 immutable kernel and archive paths with a new template name. Keep the
 mapping consistent across replicas since lookup and launch are separate
 requests. Use `--template` to select a
