@@ -831,6 +831,7 @@ dependencies = [
  "kvm-bindings",
  "kvm-ioctls",
  "libc",
+ "regex-lite",
  "reqwest",
  "rustix",
  "serde",

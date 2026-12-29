@@ -105,6 +105,10 @@ request to use the sizes advertised by the template.
 
 ## Block template resolution order on `POST /v1/vms`
 
+The override order below applies to block templates. For both initramfs
+kinds, omit `kernel`, `rootfs`, `cmdline` and `snapshot_dir` in the request.
+The server rejects those overrides with HTTP 400.
+
 ```
 1. request.kernel / request.rootfs    (set → wins; "explicit override")
 2. request.template                   (resolve → fill kernel / rootfs / cmdline)
@@ -178,6 +182,72 @@ Use the authenticated `/v1/vms/{id}/ports/{guest_port}` route to reach
 the service. A running VM can still be waiting for the service to start.
 Specify memory and CPU counts appropriate for the guest. The CLI defaults
 to 256 MiB and one vCPU.
+
+## Select a registered OCI image
+
+Upgrade the control plane first. Its registry loader must accept version 2
+and `GET /v1/templates` must include `rootfs_kind` and `labels` for each
+visible image. A version 1 server cannot resolve this command. Starting
+from the example above, set the top-level `version` to `2`, point `rootfs`
+at the guest archive and set `rootfs_kind` to `initramfs`. Supply both
+`kernel_sha256` and `rootfs_sha256`. For guests requiring a fork
+acknowledgment, use a server with support for `initramfs+fork-hook`
+and select that kind. Set the kernel command line for the actual guest.
+For the [reference catalogues](../tools/demo/README.md), use the matching
+kernel profile and archive, set `cmdline` to
+`console=ttyS0,115200 panic=1 rdinit=/init` and restart the control
+plane with the same trusted configuration on each replica.
+
+Both archive modes always require and verify both hashes. The optional
+`NANOVM_TEMPLATE_IMAGE_VERIFY=1` applies to **every** entry. Before enabling
+it, supply both hashes for all existing block templates as well. A missing
+hash on any entry under this policy prevents server startup.
+
+The catalogue build prints a local Docker image ID. That value alone
+does not establish a repository manifest digest. Use `--image` only when
+you have recorded the exact repository manifest used for the archive. For a
+local-only build without a manifest digest, register the verified archive
+and use `--template` as shown in the readiness example below.
+
+An operator can label an existing, verified version 2 initramfs template
+with the exact OCI reference used to build its guest. For example, add
+this field to the template, substituting the manifest digest you recorded
+during import.
+
+```json
+{"labels": {"oci.image": "registry.example.org/team/catalogue@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}
+```
+
+Use the same reference when starting the service.
+
+```sh
+nanovm run --image registry.example.org/team/catalogue@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa \
+  --memory-mib 384 --port 8080
+```
+
+The example assumes a registered Python catalogue with port 8080.
+A successful start reports VM launch only. Immediately perform the
+[guest readiness check](#check-readiness-and-inspect-a-reference-guest)
+using the returned VM ID. For the trusted catalogue, the initial clock
+must be set within 45 seconds. Other workloads need their own readiness
+probe and may have different memory requirements.
+
+The CLI lists visible templates, requires exactly one matching label and
+sends that template name to the normal VM creation endpoint. Supported
+boot modes are `initramfs` and `initramfs+fork-hook`. Missing or duplicate
+matches, legacy entries and tag-only references fail before VM creation.
+
+This is a registry lookup. There is no image pull or automatic conversion.
+The operator vouches for the association between the OCI manifest and
+the guest archive. The server verifies the kernel and archive hashes
+when loading the registry. KVM reopens both paths during VM creation,
+even with `--no-start`. Missing or unreadable files can fail creation.
+KVM does not repeat the registry hash check when opening those files.
+Protect the files and their parent directories against writes. Publish each update at new,
+immutable kernel and archive paths with a new template name. Keep the
+mapping consistent across replicas since lookup and launch are separate
+requests. Use `--template` to select a
+specific registered variant when several share an image.
 
 ## Reloading
 

@@ -86,7 +86,7 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
-    /// Boot a sandbox from a kernel, a named template or a snapshot.
+    /// Boot a sandbox from a kernel, a named template, a registered image or a snapshot.
     Run(RunArgs),
     /// Execute a command inside an already-running sandbox.
     Exec {
@@ -391,10 +391,13 @@ fn parse_id(input: &str, expected_prefix: &str) -> Result<u64, String> {
 #[derive(Debug, clap::Args)]
 struct RunArgs {
     /// Kernel path on the server.
-    #[arg(required_unless_present_any = ["snapshot_dir", "template"])]
+    #[arg(required_unless_present_any = ["snapshot_dir", "template", "image"])]
+    kernel: Option<String>,
+    /// Exact repository@sha256:digest from one visible initramfs template's oci.image label.
+    #[arg(long, conflicts_with_all = ["kernel", "snapshot_dir", "template"], value_parser = pinned_image)]
     image: Option<String>,
     /// Name from nanovm templates list. The server selects the boot files.
-    #[arg(long, conflicts_with_all = ["image", "snapshot_dir"], value_parser = clap::builder::NonEmptyStringValueParser::new())]
+    #[arg(long, conflicts_with_all = ["kernel", "snapshot_dir"], value_parser = clap::builder::NonEmptyStringValueParser::new())]
     template: Option<String>,
     /// Restore from a saved snapshot directory.
     #[arg(long)]
@@ -417,7 +420,7 @@ impl RunArgs {
     fn request(&self) -> Value {
         let mut body = json!({"vcpus": self.vcpus, "memory_mib": self.memory_mib});
         for (field, value) in [
-            ("kernel", &self.image),
+            ("kernel", &self.kernel),
             ("snapshot_dir", &self.snapshot_dir),
             ("template", &self.template),
         ] {
@@ -437,7 +440,78 @@ impl RunArgs {
     }
 }
 
-fn cmd_run(client: &Client, args: RunArgs) -> ExitCode {
+// Distribution name and optional tag grammar. Keep the supplied spelling:
+// the registry label is an exact lookup key, never a reference to pull.
+// https://github.com/distribution/reference/blob/main/regexp.go
+fn valid_repository(input: &str) -> bool {
+    use regex_lite::Regex;
+    use std::sync::LazyLock;
+    static NAME: LazyLock<Regex> = LazyLock::new(|| {
+        let host = r"[a-zA-Z0-9](?:[a-zA-Z0-9-]*[a-zA-Z0-9])?";
+        let part = r"[a-z0-9]+(?:(?:[._]|__|-+)[a-z0-9]+)*";
+        Regex::new(&format!(
+            r"^(?:(?:{host}(?:\.{host})*|\[([0-9a-fA-F:.]+)\])(?::[0-9]+)?/)?({part}(?:/{part})*)(?::[a-zA-Z0-9_][a-zA-Z0-9_.-]{{0,127}})?$"
+        )).expect("valid repository syntax")
+    });
+    let Some(parts) = NAME.captures(input) else {
+        return false;
+    };
+    parts[2].len() <= 255
+        && parts
+            .get(1)
+            .is_none_or(|ip| ip.as_str().parse::<std::net::Ipv6Addr>().is_ok())
+}
+
+fn pinned_image(value: &str) -> Result<String, String> {
+    if let Some((repository, digest)) = value.split_once("@sha256:") {
+        if valid_repository(repository)
+            && digest.len() == 64
+            && digest
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        {
+            return Ok(value.to_owned());
+        }
+    }
+    Err("expected repository@sha256: followed by 64 lowercase hex digits".into())
+}
+
+fn image_template<'a>(catalogue: &'a Value, image: &str) -> Result<&'a str, &'static str> {
+    let mut matches = catalogue["templates"]
+        .as_array()
+        .ok_or("invalid template list")?
+        .iter()
+        .filter(|t| t["labels"]["oci.image"].as_str() == Some(image));
+    let entry = matches.next().ok_or("no visible template for this image")?;
+    if matches.next().is_some() {
+        return Err("image has multiple visible templates, use --template to select one");
+    }
+    if !matches!(
+        entry["rootfs_kind"].as_str(),
+        Some("initramfs" | "initramfs+fork-hook")
+    ) {
+        return Err("image requires a registered initramfs template");
+    }
+    entry["name"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .ok_or("missing template name")
+}
+
+fn cmd_run(client: &Client, mut args: RunArgs) -> ExitCode {
+    if let Some(image) = &args.image {
+        let catalogue = match client.get("/v1/templates") {
+            Ok(value) => value,
+            Err(e) => return fail("run --image", &e),
+        };
+        match image_template(&catalogue, image) {
+            Ok(name) => args.template = Some(name.to_owned()),
+            Err(reason) => {
+                eprintln!("nanovm run --image: {reason}");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
     let body = args.request();
     let created = match client.post("/v1/vms", Some(body)) {
         Ok(v) => v,
@@ -886,6 +960,89 @@ fn cmd_templates_show(client: &Client, name: &str) -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn image_requires_an_exact_unique_visible_archive() {
+        let image = format!("registry:5000/org/app@sha256:{}", "a".repeat(64));
+        let entry = json!({"name":"app", "rootfs_kind":"initramfs", "labels":{"oci.image":image}});
+        for kind in ["initramfs", "initramfs+fork-hook"] {
+            let mut current = entry.clone();
+            current["rootfs_kind"] = json!(kind);
+            let catalogue = json!({"templates":[{"name":"unrelated"}, current]});
+            assert_eq!(image_template(&catalogue, &image), Ok("app"));
+        }
+        for catalogue in [
+            json!({}),
+            json!({"templates":[]}),
+            json!({"templates":[entry, entry]}),
+            json!({"templates":[{"name":"legacy","labels":{"oci.image":image}}]}),
+            json!({"templates":[{"name":"disk","rootfs_kind":"block","labels":{"oci.image":image}}]}),
+            json!({"templates":[{"rootfs_kind":"initramfs","labels":{"oci.image":image}}]}),
+        ] {
+            assert!(image_template(&catalogue, &image).is_err());
+        }
+        assert!(image_template(
+            &json!({"templates":[entry]}),
+            &image.replace("app", "other")
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn image_reference_preserves_valid_names_and_rejects_bad_paths() {
+        for repo in [
+            "[2001:db8::1]:5000/team/app",
+            "[::1]/app",
+            "server:5000/a__b/x---y:v1.2",
+            "team/service",
+            "node:22",
+            "example.org/name:RC_3",
+        ] {
+            let value = format!("{repo}@sha256:{}", "a".repeat(64));
+            assert_eq!(pinned_image(&value).unwrap(), value);
+        }
+        for repo in [
+            "team//app",
+            "team/../app",
+            "/app",
+            "team/app/",
+            "team/UPPER",
+            "team/image:",
+            "team/img___a",
+            "server:bad/team/app",
+            "[:::1]/x",
+            "[::ffff:192.0.2.300]/repo",
+            "[::1]noport/x",
+            "user@host/org/app",
+            "https://example.org/app",
+            &"a".repeat(256),
+            &format!("app:{}", "a".repeat(129)),
+        ] {
+            assert!(!valid_repository(repo), "{repo}");
+        }
+    }
+
+    #[test]
+    fn image_is_exclusive_and_digest_pinned() {
+        let image = format!("org/app@sha256:{}", "a".repeat(64));
+        let argv = ["nanovm", "run", "--image", &image];
+        assert!(Cli::try_parse_from(argv).is_ok());
+        for extra in [
+            vec!["kernel"],
+            vec!["--snapshot-dir", "saved"],
+            vec!["--template", "other"],
+        ] {
+            assert!(Cli::try_parse_from(argv.into_iter().chain(extra)).is_err());
+        }
+        for bad in [
+            "org/app:latest",
+            "org/app@sha256:abc",
+            &image.to_uppercase(),
+            &format!("{image}0"),
+        ] {
+            assert!(Cli::try_parse_from(["nanovm", "run", "--image", bad]).is_err());
+        }
+    }
 
     #[test]
     fn template_run_omits_boot_overrides_and_uses_server_loopback_defaults() {
