@@ -97,6 +97,14 @@ For `initramfs+fork-hook` the guest must acknowledge each fork with its
 matching fork ID within 60 seconds. The fork fails if the acknowledgment
 is missing or stale, even when the parent started successfully.
 
+The Python SDK defaults to a 30-second read timeout. For hooked forks,
+configure the client with `NanoVM(base_url=URL, api_token=TOKEN, timeout=120.0)`
+or use the same `timeout` option on `AsyncNanoVM`. This example allows
+120 seconds per network operation. Choose a timeout that covers
+the server's full 60-second acknowledgment window plus restore and
+network overhead. A client timeout can hide the server result. Check
+the VM inventory before retrying to avoid creating a second child.
+
 ```python
 from nanovm import NanoVM, CreateVmRequest
 

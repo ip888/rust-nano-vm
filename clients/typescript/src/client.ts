@@ -35,7 +35,7 @@ export interface NanoVMOptions {
   apiToken?: string;
   /** Override for tests. Defaults to `globalThis.fetch`. */
   fetch?: typeof fetch;
-  /** Default per-request timeout in ms (0 or omitted = no timeout). */
+  /** Wait for response headers in ms. Defaults to 30,000. Zero disables the timer. */
   timeoutMs?: number;
   /** Extra headers applied to every request. Caller-provided keys win. */
   headers?: Record<string, string>;

@@ -134,6 +134,14 @@ For `initramfs+fork-hook` the guest must acknowledge each fork with its
 matching fork ID within 60 seconds. The fork fails if the acknowledgment
 is missing or stale, even when the parent started successfully.
 
+The SDK waits 30 seconds by default for response headers. For hooked
+forks, set `timeoutMs` on the client, for example
+`new NanoVM({ baseUrl, apiToken, timeoutMs: 120_000 })`. This allows
+120 seconds for the fetch to return headers. Choose a timeout that covers
+the server's full 60-second acknowledgment window plus restore and
+network overhead. A client timeout can hide the server result. Check
+the VM inventory before retrying to avoid creating a second child.
+
 ```ts
 const templates = await nv.listTemplates();
 for (const t of templates) console.log(t.name, t.description, t.visibility, t.rootfs_kind);
