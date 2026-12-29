@@ -104,12 +104,35 @@ the KVM boundary itself is intact and audited.
 | # | Criterion | Evidence | Status |
 |---|---|---|---|
 | 6.1 | Per-token fork quota (token-bucket, Retry-After). | `fork_quota.rs`. | ✅ |
-| 6.2 | Per-org snapshot storage cap. | — | 🔴 |
-| 6.3 | Per-org concurrent-VM cap. | — | 🔴 |
+| 6.2 | Per-org snapshot storage cap. | [Count reservations and byte check](../crates/control-plane/src/org_limits.rs) in [snapshot admission](../crates/control-plane/src/routes.rs). Existing bytes only, no reservation for the next snapshot. | 🟡 |
+| 6.3 | Per-org concurrent-VM cap. | [VM reservations](../crates/control-plane/src/org_limits.rs) for create, restore and fork. Verify coverage for ephemeral jobs and across replicas. | 🟡 |
 | 6.4 | Egress bandwidth cap per tenant (virtio-net). | — | 🔴 |
 | 6.5 | Request-size + body-timeout limits at the HTTP layer. | `tower-http` limits in `routes.rs`. | ✅ |
 | 6.6 | Guest is memory-capped (cgroup or KVM). | VM memory bounded at create time. | ✅ |
 | 6.7 | Guest is CPU-capped (cgroup). | Jailer applies cgroup. | 🟡 — verify + document. |
+
+### Verify capacity limits on an isolated control plane
+
+Set `NANOVM_MAX_VMS_PER_ORG=1` and `NANOVM_MAX_SNAPSHOTS_PER_ORG=1`
+before starting a disposable instance. Use a developer token and a prepared
+guest with a working snapshot and fork path. Each variable defaults to
+unlimited when absent, empty or zero.
+
+1. Start one VM and capture one snapshot. Keep both.
+2. Try a second create, a restore and a fork. Expect HTTP 429 with
+   `vm_concurrency_cap_exceeded` and a ten-second retry hint for each.
+   A second snapshot should return 429 with `snapshot_count_cap_exceeded`.
+   Verify the organization still has exactly one VM and one snapshot.
+3. Delete the original VM and fork from its snapshot. Check the application
+   response and confirm only the successful fork was counted.
+4. Delete the original snapshot and capture the child. Remove the child and
+   replacement snapshot. Verify both inventories are empty.
+
+Budget separately for system-owned warm workers. The count limits apply
+within one control-plane process. The optional `NANOVM_MAX_BYTES_PER_ORG`
+check runs when a snapshot store is configured and sums sizes it can read.
+Unavailable sizes contribute zero. The next capture can exceed the remaining
+space. Maintain separate filesystem capacity checks and storage controls.
 
 **Launch gate:** 6.1, 6.5, 6.6, 6.7 required. 6.2-6.4 before first
 paying customer.
