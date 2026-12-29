@@ -122,6 +122,8 @@ jobs:
           key: ${{ runner.os }}-cargo-test-${{ hashFiles('**/Cargo.lock', 'rust-toolchain.toml') }}
           restore-keys: |
             ${{ runner.os }}-cargo-test-
+      - name: Verify Linux KVM release staging with fixtures
+        run: bash scripts/test-stage-kvm-runtime.sh
       - name: cargo build
         run: cargo build --workspace --locked
       - name: cargo test
@@ -133,6 +135,10 @@ jobs:
           cargo test --locked -p bench --features kvm --bin nanovm-java-demo
           python3 -B -m unittest discover -s tools/java-demo -p 'test_measure.py'
           python3 -B -m unittest discover -s tools/java-demo -p 'test_early_probe.py'
+      - name: Check local image launcher
+        run: |
+          bash -n tools/demo/build-rootfs.sh
+          python3 -B -m unittest discover -s tools/demo
       - name: Check generated OpenAPI
         run: |
           cargo run -p control-plane --bin nanovm-openapi > /tmp/nanovm-openapi.json

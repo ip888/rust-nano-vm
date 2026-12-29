@@ -68,6 +68,17 @@ jobs:
             -p control-plane --bin nanovm-control-plane \
             -p cli           --bin nanovm
 
+      - name: Build Linux KVM runtime and static guest agent (auditable)
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
+        run: |
+          rustup target add x86_64-unknown-linux-musl
+          cargo auditable build --release --locked --target x86_64-unknown-linux-gnu \
+            -p nanovm-jailer --bin nanovm-jailer \
+            -p nanovm-vmm-child --bin nanovm-vmm-child --features nanovm-vmm-child/production
+          RUSTFLAGS="-C relocation-model=static" \
+            cargo auditable build --release --locked --target x86_64-unknown-linux-musl \
+            -p guest-agent --bin nanovm-agent
+
       - name: Package tarball
         id: package
         shell: bash
@@ -79,6 +90,10 @@ jobs:
           cp target/${{ matrix.target }}/release/nanovm-control-plane "dist/${stage}/"
           cp target/${{ matrix.target }}/release/nanovm                "dist/${stage}/"
           cp README.md LICENSE-APACHE LICENSE-MIT                      "dist/${stage}/"
+          if [[ "${{ matrix.target }}" == x86_64-unknown-linux-gnu ]]; then
+            scripts/stage-kvm-runtime.sh target/x86_64-unknown-linux-gnu/release \
+              target/x86_64-unknown-linux-musl/release "dist/${stage}"
+          fi
           ( cd dist && tar czf "${stage}.tar.gz" "${stage}" )
           # shasum -a 256 is portable across Linux (perl) and macOS;
           # sha256sum (coreutils) isn't on default macOS.
