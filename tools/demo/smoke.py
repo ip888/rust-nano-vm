@@ -206,6 +206,9 @@ def run_private(args, memory, kind, exercise, initial_oom, *, external=None):
                NANOVM_FLEET_SNAPSHOT_ROOT=str(root / "snapshots"),
                NANOVM_TEMPLATES_PATH=str(registry), NANOVM_TEMPLATE_IMAGE_VERIFY="1",
                NANOVM_TIMING="1", NANOVM_SERIAL_STDERR="1")
+    if getattr(args, "warm_slot", False):
+        env["NANOVM_WARM_POOL_PER_SNAPSHOT"] = "1"
+        env["RUST_LOG"] = "info,control_plane::warm_pool=debug"
     opener = build_opener(ProxyHandler({}), NoRedirect())
     start = time.monotonic()
     log = root / "server.log"
