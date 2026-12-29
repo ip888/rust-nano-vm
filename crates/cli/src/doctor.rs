@@ -173,7 +173,27 @@ mod linux {
         Ok(available.map(|bytes| bytes / (1024 * 1024)))
     }
 
+    // Membership is relative to the caller's cgroup namespace. An inherited
+    // mount can expose a different root (e.g. /.. after unshare).
+    fn check_cgroup_mount(info: &str) -> Result<(), String> {
+        let mut matches = info.lines().filter_map(|line| {
+            let (mount, fs) = line.split_once(" - ")?;
+            let mut fields = mount.split_ascii_whitespace();
+            let root = fields.nth(3)?;
+            let target = fields.next()?;
+            (target == "/sys/fs/cgroup").then_some((root, fs.split_ascii_whitespace().next()?))
+        });
+        if matches.next() == Some(("/", "cgroup2")) && matches.next().is_none() {
+            Ok(())
+        } else {
+            Err("cannot map the cgroup namespace to /sys/fs/cgroup".into())
+        }
+    }
+
     pub(super) fn cgroup_memory(warn: impl FnOnce(&str)) -> Result<Option<u64>, String> {
+        let info = std::fs::read_to_string("/proc/self/mountinfo")
+            .map_err(|e| format!("cannot read cgroup mount information ({e})"))?;
+        check_cgroup_mount(&info)?;
         let root = Path::new("/sys/fs/cgroup");
         if !root.join("cgroup.controllers").is_file() {
             return Err("cannot inspect the cgroup v2 mount at /sys/fs/cgroup".into());
@@ -295,6 +315,19 @@ mod linux {
                 .unwrap(),
                 None
             );
+        }
+
+        #[test]
+        fn rejects_inherited_subtree_and_ambiguous_cgroup_mounts() {
+            let valid = "35 27 0:33 / /sys/fs/cgroup rw shared:9 - cgroup2 cgroup2 rw";
+            check_cgroup_mount(valid).unwrap();
+            for root in ["/..", "/../..", "/tenant"] {
+                let inherited = valid.replace(" / ", &format!(" {root} "));
+                assert!(check_cgroup_mount(&inherited).is_err());
+            }
+            assert!(check_cgroup_mount(&valid.replace("cgroup2", "cgroup")).is_err());
+            assert!(check_cgroup_mount(&format!("{valid}\n{valid}")).is_err());
+            assert!(check_cgroup_mount("").is_err());
         }
 
         #[test]

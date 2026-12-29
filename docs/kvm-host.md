@@ -28,7 +28,9 @@ subtracts that level's `memory.current`. The tightest remaining budget
 must also fit the guest and reserve. This conservative estimate counts
 reclaimable cache as used. It can change as sibling processes allocate
 memory. An unavailable controller, a hidden path or unreadable counters
-produce a warning. Check any limits outside the visible hierarchy, the
+produce a warning. Readable limits still apply when other counters are
+missing. The check reports unknown headroom if the cgroup v2 mount at
+`/sys/fs/cgroup` cannot be mapped to the caller's namespace root. Check any limits outside the visible hierarchy, the
 worker's own configuration, memory pressure and space for additional
 copies separately. The Java trial has its own running resource guards.
 
