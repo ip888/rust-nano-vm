@@ -86,11 +86,16 @@ from nanovm import NanoVM, CreateVmRequest
 with NanoVM(base_url=URL, api_token=TOKEN) as nv:
     for t in nv.list_templates():
         print(t.name, t.description, t.visibility, t.rootfs_kind)
-    vm = nv.create_vm(CreateVmRequest(template="python-3.12", memory_mib=2048))
+    vm = nv.create_vm(CreateVmRequest(template="python-3-12", memory_mib=2048))
+    try:
+        nv.start_vm(vm.id)
+    finally:
+        nv.destroy_vm(vm.id)
 ```
 
-Unknown or out-of-tenancy template names return `NotFoundError` (never
-`AuthError`), so callers can't probe other orgs' template inventories.
+Use a template name from the returned list. Unknown names and templates owned
+by another organization return `NotFoundError` on lookup. Creation requires a
+developer or administrator. Viewers receive `AuthError` on creation.
 
 ### Async
 

@@ -121,11 +121,17 @@ and `snapshot_dir` unset. The server selects the verified boot files.
 const templates = await nv.listTemplates();
 for (const t of templates) console.log(t.name, t.description, t.visibility, t.rootfs_kind);
 
-const vm = await nv.createVm({ template: "python-3.12", memory_mib: 2048 });
+const vm = await nv.createVm({ template: "python-3-12", memory_mib: 2048 });
+try {
+  await nv.startVm(vm.id);
+} finally {
+  await nv.destroyVm(vm.id);
+}
 ```
 
-Unknown or out-of-tenancy template names return `NotFoundError` (never
-`AuthError`), so callers can't probe other orgs' template inventories.
+Use a template name from the returned list. Unknown names and templates owned
+by another organization return `NotFoundError` on lookup. Creation requires a
+developer or administrator. Viewers receive `AuthError` on creation.
 
 ### Cancellation
 
