@@ -1,6 +1,7 @@
 """Exercise the verification logic without needing a KVM host in CI."""
 import time
 import unittest
+from unittest.mock import patch
 from urllib.error import HTTPError
 from urllib.parse import parse_qs
 
@@ -8,7 +9,7 @@ from petclinic import exercise
 
 
 class PetclinicTest(unittest.TestCase):
-    def trial(self, *, stale=False, repeated=False, shared=False):
+    def trial(self, *, stale=False, repeated=False, shared=False, failures=None):
         cities = {1: "Madison"}
 
         def api(path, method="GET", body=None, **options):
@@ -28,6 +29,8 @@ class PetclinicTest(unittest.TestCase):
                 return {"vm": {"id": child}}
             vm = int(path.split("/")[2])
             if path.endswith("/exec"):
+                if failures:
+                    raise failures.pop(0)
                 return {"exit_code": 0, "stdout": str(int(time.time()))}
             if "/files?" in path:
                 identity = b"constant" if repeated else str(vm).encode()
@@ -35,6 +38,7 @@ class PetclinicTest(unittest.TestCase):
                     identity = b"stale"
                 return {"content": list(identity)}
             if path.endswith("nanovm-ready"):
+                self.assertFalse(failures)
                 return b"ready"
             if path.endswith("/8080"):
                 return b"PetClinic"
@@ -60,3 +64,16 @@ class PetclinicTest(unittest.TestCase):
     def test_shared_state_fails(self):
         with self.assertRaisesRegex(RuntimeError, "H2 row"):
             self.trial(shared=True)
+
+    @patch("petclinic.time.sleep")
+    def test_clock_retries_before_any_probe(self, sleep):
+        failures = [HTTPError("", 500, "agent not ready", {}, None), TimeoutError()]
+        self.trial(failures=failures)
+        self.assertEqual(sleep.call_count, 2)
+
+    def test_clock_does_not_retry_auth_or_run_past_startup(self):
+        with self.assertRaises(HTTPError):
+            self.trial(failures=[HTTPError("", 403, "denied", {}, None)])
+        with patch("petclinic.time.monotonic", side_effect=[0, 0, 241]):
+            with self.assertRaisesRegex(RuntimeError, "clock deadline"):
+                self.trial(failures=[TimeoutError()])
