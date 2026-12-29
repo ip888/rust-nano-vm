@@ -1,0 +1,82 @@
+.home {
+  --blue: #80baff;
+  margin: auto;
+  width: min(1100px, 90%);
+  color: #bfc5d0;
+  line-height: 1.65;
+  font-family: system-ui, sans-serif;
+}
+.home header, .home nav, .actions, .diagram figcaption {
+  display: flex;
+  align-items: center;
+  gap: .7rem 1.3rem;
+  flex-wrap: wrap;
+}
+.home header, .diagram figcaption { justify-content: space-between; }
+.home header, .home footer { padding: 1.6rem 0; }
+.home footer { padding-bottom: 4rem; }
+.home a { color: var(--blue); text-underline-offset: .25em; }
+.home p a, .home a:hover { text-decoration: underline; }
+.home a:focus-visible { outline: 2px solid white; outline-offset: 4px; }
+.home nav { font-size: .94rem; }
+.home header a, .home h1, .home h2, .home h3, .home strong { color: #f5f7fa; }
+.home .brand { font-size: 1.65rem; font-weight: 750; letter-spacing: -.055em; }
+.brand span, .hero h1 span, .home .label { color: var(--blue); }
+.home section { padding: clamp(2.5rem, 6vw, 5rem) 0; border-top: 1px solid #292e35; }
+.home h1, .home h2, .home h3 { font-weight: 650; line-height: 1.1; letter-spacing: -.04em; }
+.home h1 { font-size: clamp(2.35rem, 5.5vw, 4.65rem); margin-bottom: 1.55rem; }
+.home h2 { font-size: clamp(1.9rem, 4vw, 2.7rem); margin-bottom: 1.5rem; }
+.home h3 { font-size: 1.25rem; margin: 2rem 0 .9rem; letter-spacing: -.025em; }
+.home p { max-width: 78ch; margin-bottom: 1rem; }
+.home .label, .diagram span, .home caption {
+  font: 600 .77rem/1.5 ui-monospace, monospace;
+  text-transform: uppercase;
+  letter-spacing: .09em;
+}
+.home .hero { display: grid; align-items: center; grid-template-columns: 1.23fr 1fr; gap: 5%; padding-block: 7rem; }
+.hero > div > p:not(.label) { font-size: 1.12rem; max-width: 50ch; }
+.actions { margin-top: 2rem; gap: .8rem; }
+.actions a { padding: .78rem 1rem; border-radius: .45rem; border: 1px solid #434854; color: white; font-weight: 600; }
+.actions a:first-child { background: var(--blue); color: #071422; border-color: transparent; }
+.diagram {
+  border: 1px solid #34465d;
+  background: radial-gradient(ellipse at center, #183251 0%, #0c1420 77%);
+  padding: clamp(.85rem, 2vw, 2rem);
+  border-radius: 1rem;
+  font-family: ui-monospace, monospace;
+  color: white;
+}
+.diagram figcaption { margin-bottom: 2rem; }
+.diagram span { display: block; color: #a3cfff; font-size: .68rem; }
+.diagram svg { width: 100%; height: 60px; color: var(--blue); }
+.source, .copies div { text-align: center; background: #12223a; border: 1px solid #5885bc; padding: .85rem 0; border-radius: .5rem; }
+.source { width: 64%; margin: auto; }
+.copies { display: grid; grid-template-columns: repeat(3, 1fr); gap: 2%; font-size: clamp(.75rem, 1.25vw, .95rem); }
+.copies div { background: #0c1928; }
+.diagram p { margin: 1.7rem 0 0; font: .94rem/1.55 system-ui, sans-serif; color: #b6cbdf; }
+.columns { display: grid; grid-template-columns: repeat(3, 1fr); gap: 2.5rem; margin: 2rem 0; }
+.columns article { border-top: 2px solid #3869a7; }
+.columns article h3 { margin-top: 1.4rem; }
+.columns nav { gap: .65rem; }
+.home table { width: 100%; margin: 2.5rem 0 1rem; color: #f5f7fa; }
+.home caption { text-align: left; color: var(--blue); margin-bottom: .6rem; }
+.home th, .home td { border-bottom: 1px solid #343840; padding: 1rem 0; text-align: right; }
+.home td { font: 1rem ui-monospace, monospace; }
+.home th:first-child { text-align: left; }
+.home th span { display: block; color: #a2aab8; font-weight: 400; font-size: .85em; }
+.commit { font-size: .9rem; overflow-wrap: anywhere; }
+.commit a { font-family: ui-monospace, monospace; }
+@media (max-width: 900px) {
+  .home .hero, .columns { grid-template-columns: 1fr; gap: 2rem; }
+  .home .hero { padding-block: 3rem; }
+  .home h1 { font-size: clamp(2.2rem, 10vw, 4.25rem); }
+  .diagram { max-width: 32rem; }
+}
+@media (max-width: 540px) {
+  .home nav { gap: .75rem; font-size: .87rem; }
+  .home header { gap: .5rem; }
+  .home th { font-size: .78rem; line-height: 1.35; }
+  .home th:first-child { max-width: 21vw; }
+  .home td { font-size: clamp(.64rem, 3.35vw, .9rem); }
+  .copies { font-size: clamp(.68rem, 3.2vw, .92rem); }
+}

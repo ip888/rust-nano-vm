@@ -183,24 +183,24 @@ export default function AssessmentPage() {
             Current public evidence
           </h2>
           <p className="max-w-3xl leading-relaxed text-[var(--color-fg-dim)]">
-            The current JVM prototype is Spring Boot 3.x Spring Petclinic with
-            JDK 21 on Linux x86_64 with KVM. A warmed snapshot restored 20 forks
-            with 3.37 ms p50 and zero failures in that measurement run. These
-            results establish a starting hypothesis, not universal compatibility
-            or a latency guarantee for another workload.
+            On an Intel KVM laptop, three Spring Petclinic copies on JDK 21
+            returned HTTP 200 and kept independent H2 edits. Earlier attempts
+            hit a server timeout and memory pressure. The{" "}
+            <Link className="underline" href="/#results">Intel run record</Link>{" "}
+            separates restore duration from readiness and application response.
           </p>
           <div className="mt-6 flex flex-wrap gap-x-6 gap-y-3">
             <a
-              href="https://github.com/ip888/rust-nano-vm/blob/main/BENCHMARKS.md#4-spring-petclinic-end-to-end--warm-restore-nanovm-jvm-bench---forks-20"
+              href="https://github.com/ip888/rust-nano-vm/blob/main/BENCHMARKS.md"
               className="text-[var(--color-accent)] underline underline-offset-4 hover:text-[#6aaaff] focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-[var(--color-accent)]"
             >
               Benchmark methodology
             </a>
             <a
-              href="https://github.com/ip888/rust-nano-vm/blob/main/docs/prototypes/petclinic.md"
+              href="https://github.com/ip888/rust-nano-vm/blob/main/docs/java-cold-start-quickstart.md"
               className="text-[var(--color-accent)] underline underline-offset-4 hover:text-[#6aaaff] focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-[var(--color-accent)]"
             >
-              Prototype guide
+              Java quickstart
             </a>
           </div>
         </section>
