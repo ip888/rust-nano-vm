@@ -73,16 +73,20 @@ struct ExitInfo {
     duration_ms: u64,
 }
 
+type ClockSetter = fn(u64) -> Result<(), RpcError>;
+
 /// Mutable state shared across request handlers.
 struct AgentState {
     /// pid → exit info for processes that already finished.
     exited: HashMap<u32, ExitInfo>,
+    fork_clock: Option<ClockSetter>,
 }
 
 impl AgentState {
     fn new() -> Self {
         Self {
             exited: HashMap::new(),
+            fork_clock: None,
         }
     }
 }
@@ -142,7 +146,7 @@ fn main() {
     let stdin = io::stdin();
     let stdout = io::stdout();
     if framed {
-        run_length_prefixed_session(stdin.lock(), stdout.lock());
+        run_length_prefixed_session(stdin.lock(), stdout.lock(), None);
     } else {
         run_line_delimited_session(stdin.lock(), stdout.lock());
     }
@@ -204,7 +208,12 @@ fn run_vsock_session(port: u32) -> ! {
 
         kmsg_log("nanovm-agent: vsock connected; serving requests\n");
         match stream.try_clone() {
-            Ok(reader) => run_length_prefixed_session(reader, stream),
+            Ok(reader) => run_length_prefixed_session(
+                reader,
+                stream,
+                (std::env::var("NANOVM_AGENT_FORK_CLOCK").as_deref() == Ok("1"))
+                    .then_some(set_guest_clock),
+            ),
             Err(e) => kmsg_log(&format!("nanovm-agent: vsock try_clone failed: {e}\n")),
         }
         // The session ended — either the host closed, or
@@ -327,8 +336,13 @@ fn run_line_delimited_session(input: impl BufRead, mut out: impl Write) {
     }
 }
 
-fn run_length_prefixed_session(mut input: impl Read, mut out: impl Write) {
+fn run_length_prefixed_session(
+    mut input: impl Read,
+    mut out: impl Write,
+    fork_clock: Option<ClockSetter>,
+) {
     let mut state = AgentState::new();
+    state.fork_clock = fork_clock;
     loop {
         let frame = match read_frame(&mut input) {
             Ok(Some(frame)) => frame,
@@ -447,7 +461,7 @@ fn handle_request(req: Request, out: &mut impl Write, state: &mut AgentState) ->
         }
         body => {
             // One-shot handlers: one request → one response.
-            let result = dispatch_oneshot(body);
+            let result = dispatch_oneshot(body, state.fork_clock);
             let resp = Response {
                 version: PROTOCOL_VERSION,
                 id: req.id,
@@ -629,12 +643,25 @@ fn handle_exec_wait(
 
 /// Route a one-shot request body to the appropriate handler. Every variant
 /// here produces exactly one `Response`.
-fn dispatch_oneshot(body: proto::RequestBody) -> Result<ResponseBody, RpcError> {
+fn dispatch_oneshot(
+    body: proto::RequestBody,
+    fork_clock: Option<ClockSetter>,
+) -> Result<ResponseBody, RpcError> {
     use proto::RequestBody;
     match body {
         RequestBody::Ping => Ok(ResponseBody::Pong),
-        RequestBody::ReseedEntropy { seed } => handle_reseed_entropy(seed),
-        RequestBody::NotifyFork { fork_id } => handle_notify_fork(fork_id),
+        RequestBody::ReseedEntropy { seed } => match handle_reseed_entropy(seed)? {
+            ResponseBody::EntropyMixed { bytes } if fork_clock.is_some() => {
+                Ok(ResponseBody::EntropyMixedNeedsClock { bytes })
+            }
+            result => Ok(result),
+        },
+        RequestBody::NotifyFork { fork_id } => {
+            notify_fork_at(&fork_id_path(), fork_id, fork_clock, None)
+        }
+        RequestBody::NotifyForkAt { fork_id, unix_ms } => {
+            notify_fork_at(&fork_id_path(), fork_id, fork_clock, Some(unix_ms))
+        }
         RequestBody::WaitForForkHookDone {
             fork_id,
             timeout_ms,
@@ -917,11 +944,29 @@ fn reseed_entropy_at(path: &str, seed: Vec<u8>) -> Result<ResponseBody, RpcError
     Ok(ResponseBody::EntropyMixed { bytes })
 }
 
-fn handle_notify_fork(fork_id: String) -> Result<ResponseBody, RpcError> {
-    notify_fork_at(&fork_id_path(), fork_id)
+// Installed only in explicitly opted-in vsock sessions. Local stdio and
+// framed-stdio sessions cannot set the clock, even with the flag present.
+fn set_guest_clock(unix_ms: u64) -> Result<(), RpcError> {
+    use rustix::time::{clock_settime, ClockId, Timespec};
+    let time = Timespec {
+        tv_sec: (unix_ms / 1000).try_into().map_err(|_| RpcError {
+            code: ErrorCode::BadRequest,
+            message: "fork clock out of range".into(),
+        })?,
+        tv_nsec: ((unix_ms % 1000) * 1_000_000) as _,
+    };
+    clock_settime(ClockId::Realtime, time).map_err(|e| RpcError {
+        code: ErrorCode::Io,
+        message: format!("set guest realtime clock: {e}"),
+    })
 }
 
-fn notify_fork_at(path: &str, fork_id: String) -> Result<ResponseBody, RpcError> {
+fn notify_fork_at(
+    path: &str,
+    fork_id: String,
+    fork_clock: Option<ClockSetter>,
+    unix_ms: Option<u64>,
+) -> Result<ResponseBody, RpcError> {
     // Sanity-bound the identifier: reject a payload that is obviously
     // not a fork id to keep /run/nanovm small. UUID-length strings are
     // the expected shape, but applications may use their own tokens;
@@ -942,6 +987,16 @@ fn notify_fork_at(path: &str, fork_id: String) -> Result<ResponseBody, RpcError>
                 MAX_FORK_ID_BYTES
             ),
         });
+    }
+    match (fork_clock, unix_ms) {
+        (Some(set), Some(ms)) => set(ms)?,
+        (None, None) => {}
+        _ => {
+            return Err(RpcError {
+                code: ErrorCode::BadRequest,
+                message: "notify_fork: clock negotiation mismatch".into(),
+            })
+        }
     }
     // Atomic replace: write to a sibling temp file, then rename.
     // `rename(2)` on the same filesystem is atomic — watchers get the
@@ -1150,6 +1205,7 @@ fn handle_stat(path: String) -> Result<ResponseBody, RpcError> {
 /// host, which is never what the caller wants.
 fn strip_agent_transport_env(cmd: &mut std::process::Command) {
     cmd.env_remove("NANOVM_AGENT_VSOCK");
+    cmd.env_remove("NANOVM_AGENT_FORK_CLOCK");
     cmd.env_remove("NANOVM_AGENT_FRAMED");
 }
 
@@ -1220,7 +1276,7 @@ mod tests {
     use proto::RequestBody;
 
     fn run_oneshot(body: RequestBody) -> Result<ResponseBody, RpcError> {
-        dispatch_oneshot(body)
+        dispatch_oneshot(body, None)
     }
 
     #[test]
@@ -1338,6 +1394,42 @@ mod tests {
     }
 
     #[test]
+    fn fork_clock_is_required_only_after_opt_in_and_errors_prevent_publication() {
+        fn fail(_: u64) -> Result<(), RpcError> {
+            Err(RpcError {
+                code: ErrorCode::Io,
+                message: "clock refused".into(),
+            })
+        }
+        fn accept(value: u64) -> Result<(), RpcError> {
+            assert_eq!(value, 1234);
+            Ok(())
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("fork_id");
+        let path = file.to_str().unwrap();
+        std::fs::write(&file, "old").unwrap();
+        assert!(notify_fork_at(path, "new".into(), Some(accept), None).is_err());
+        assert!(notify_fork_at(path, "new".into(), None, Some(1234)).is_err());
+        assert!(notify_fork_at(path, String::new(), Some(accept), Some(0)).is_err());
+        let err = notify_fork_at(path, "new".into(), Some(fail), Some(1234)).unwrap_err();
+        assert_eq!(err.code, ErrorCode::Io);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "old");
+        notify_fork_at(path, "new".into(), Some(accept), Some(1234)).unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "new");
+    }
+
+    #[test]
+    fn stdio_cannot_set_realtime() {
+        let err = run_oneshot(RequestBody::NotifyForkAt {
+            fork_id: "stdio".into(),
+            unix_ms: 1234,
+        })
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::BadRequest);
+    }
+
+    #[test]
     fn notify_fork_writes_id_atomically_and_creates_parent() {
         let dir = format!(
             "/tmp/nanovm-agent-fork-{}-{}",
@@ -1349,12 +1441,12 @@ mod tests {
         );
         let path = format!("{dir}/fork_id");
         let id = "11111111-2222-3333-4444-555555555555".to_string();
-        let result = notify_fork_at(&path, id.clone()).unwrap();
+        let result = notify_fork_at(&path, id.clone(), None, None).unwrap();
         assert!(matches!(result, ResponseBody::ForkNotified));
         assert_eq!(std::fs::read_to_string(&path).unwrap(), id);
         // Second write should atomically replace.
         let id2 = "66666666-7777-8888-9999-000000000000".to_string();
-        notify_fork_at(&path, id2.clone()).unwrap();
+        notify_fork_at(&path, id2.clone(), None, None).unwrap();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), id2);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1362,14 +1454,14 @@ mod tests {
     #[test]
     fn notify_fork_rejects_empty_id() {
         let path = format!("/tmp/nanovm-agent-fork-empty-{}", std::process::id());
-        let err = notify_fork_at(&path, String::new()).unwrap_err();
+        let err = notify_fork_at(&path, String::new(), None, None).unwrap_err();
         assert_eq!(err.code, ErrorCode::BadRequest);
     }
 
     #[test]
     fn notify_fork_rejects_oversize_id() {
         let path = format!("/tmp/nanovm-agent-fork-big-{}", std::process::id());
-        let err = notify_fork_at(&path, "x".repeat(257)).unwrap_err();
+        let err = notify_fork_at(&path, "x".repeat(257), None, None).unwrap_err();
         assert_eq!(err.code, ErrorCode::BadRequest);
     }
 
@@ -1409,7 +1501,7 @@ mod tests {
                     message: "version mismatch".to_string(),
                 })
             } else {
-                dispatch_oneshot(req.body)
+                dispatch_oneshot(req.body, None)
             };
             let resp = Response {
                 version: PROTOCOL_VERSION,
@@ -1441,7 +1533,7 @@ mod tests {
         input.extend_from_slice(&payload);
 
         let mut out = Vec::new();
-        run_length_prefixed_session(io::Cursor::new(input), &mut out);
+        run_length_prefixed_session(io::Cursor::new(input), &mut out, None);
 
         let mut cursor = io::Cursor::new(out);
         let frame = read_frame(&mut cursor).unwrap().unwrap();
@@ -1458,7 +1550,7 @@ mod tests {
         input.extend_from_slice(&bad);
 
         let mut out = Vec::new();
-        run_length_prefixed_session(io::Cursor::new(input), &mut out);
+        run_length_prefixed_session(io::Cursor::new(input), &mut out, None);
 
         let mut cursor = io::Cursor::new(out);
         let frame = read_frame(&mut cursor).unwrap().unwrap();

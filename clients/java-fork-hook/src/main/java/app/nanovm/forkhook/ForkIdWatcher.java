@@ -14,13 +14,9 @@ import java.util.concurrent.atomic.AtomicReference;
  * ForkListener}s when its contents change. By default it watches {@code /run/nanovm/fork_id};
  * override with {@code -Dnanovm.forkIdPath=...} or by passing a path to {@link #of(Path)}.
  *
- * <p>The guest-agent replaces this file atomically (write-new-then-rename), so a poll-based watcher
- * sees every change exactly once. We use polling rather than {@code WatchService} on purpose: the
- * fork happens under 100&nbsp;ms after {@code restore()} returns, {@code WatchService} on Linux
- * delivers {@code ENTRY_MODIFY} on the parent directory with no payload and often debounces to
- * ~1&nbsp;s, and a tiny poll loop both reads the new id directly and keeps the dependency surface
- * at zero. 50&nbsp;ms is short enough that no realistic workload observes stale seeds before the
- * hook fires.
+ * <p>The guest agent replaces the file atomically. Polling observes the latest ID and may coalesce
+ * multiple replacements between polls. Wait for a matching acknowledgment if work depends on the
+ * listeners having finished.
  *
  * <p>This class is thread-safe. {@link #start()} spawns one daemon thread; {@link #close()} stops
  * it and joins. Listeners added after {@code start()} begin receiving the next fork.
@@ -88,11 +84,24 @@ public final class ForkIdWatcher implements AutoCloseable {
      * Start the watcher thread. The first observed id is recorded without firing listeners (it is
      * the pre-fork state, not a change). Idempotent: calling twice does nothing.
      */
-    public synchronized void start() {
+    public void start() {
+        start(false);
+    }
+
+    /**
+     * Start with no baseline so the first readable ID fires an event even if the agent published it
+     * before this JVM started watching. Register listeners first. A fresh start after close can
+     * deliver the same ID again. Repeated starts while running are harmless.
+     */
+    public void startIncludingCurrent() {
+        start(true);
+    }
+
+    private synchronized void start(boolean includeCurrent) {
         if (worker != null) {
             return;
         }
-        last.set(readOrNull(path));
+        last.set(includeCurrent ? null : readOrNull(path));
         Thread t =
                 new Thread(
                         this::runLoop, "nanovm-fork-id-watcher-" + System.identityHashCode(this));
@@ -163,20 +172,37 @@ public final class ForkIdWatcher implements AutoCloseable {
     }
 
     private void fire(ForkEvent event) {
-        for (ForkListener l : listeners) {
-            try {
-                l.onFork(event);
-            } catch (Throwable t) {
-                // Listener error must not stop the next listener; log to stderr. No logging
-                // framework dependency on purpose — we live below the application's logging.
-                System.err.println(
-                        "nanovm fork hook: listener "
-                                + l.getClass().getName()
-                                + " threw "
-                                + t.getClass().getName()
-                                + ": "
-                                + t.getMessage());
+        // Freeze the listener set for both phases. A failure must not prevent other recovery
+        // listeners from running, but it must prevent the host from accepting this fork.
+        ForkListener[] batch = listeners.toArray(ForkListener[]::new);
+        boolean successful = true;
+        for (ForkListener listener : batch) {
+            if (!(listener instanceof ForkHookDoneWriter)) {
+                successful &= invoke(listener, event);
             }
+        }
+        if (successful) {
+            for (ForkListener listener : batch) {
+                if (listener instanceof ForkHookDoneWriter) {
+                    invoke(listener, event);
+                }
+            }
+        }
+    }
+
+    private static boolean invoke(ForkListener listener, ForkEvent event) {
+        try {
+            listener.onFork(event);
+            return true;
+        } catch (Throwable t) {
+            System.err.println(
+                    "nanovm fork hook: listener "
+                            + listener.getClass().getName()
+                            + " threw "
+                            + t.getClass().getName()
+                            + ": "
+                            + t.getMessage());
+            return false;
         }
     }
 

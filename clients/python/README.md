@@ -52,11 +52,45 @@ with NanoVM(base_url="https://api.nanovm.app", api_token=TOKEN) as nv:
     nv.start_vm(vm.id)
     try:
         snap = nv.snapshot_vm(vm.id)
-        fork = nv.fork_snapshot(snap.id)
-        print(f"forked in {fork.fork_ms} ms")
+        try:
+            with nv.forked_vm(snap.id) as fork:
+                print(f"forked in {fork.fork_ms} ms")
+        finally:
+            nv.delete_snapshot(snap.id)
     finally:
         nv.destroy_vm(vm.id)
 ```
+
+### One fork per pytest test
+
+Use a running control plane and an existing warm snapshot with a guest agent.
+Set `NANOVM_URL`, `NANOVM_TOKEN` and `NANOVM_SNAPSHOT_ID` in the test environment.
+This example assumes the Python demo guest includes BusyBox.
+
+```python
+import os
+
+import pytest
+from nanovm import NanoVM
+
+
+@pytest.fixture
+def guest():
+    with NanoVM(os.environ["NANOVM_URL"], api_token=os.environ["NANOVM_TOKEN"]) as nv:
+        with nv.forked_vm(int(os.environ["NANOVM_SNAPSHOT_ID"])) as fork:
+            yield nv, fork.vm
+
+
+def test_guest(guest):
+    nv, vm = guest
+    assert nv.exec_vm(vm.id, "/nanovm/busybox", args=["true"]).exit_code == 0
+```
+
+With `AsyncNanoVM`, use `async with nv.forked_vm(snapshot_id) as fork`.
+The context manager attempts one child deletion on exit, even after an assertion
+fails. It leaves the source snapshot available for the next test. Cleanup errors
+propagate. Check the VM inventory if the process dies, the fork response is lost
+or teardown is interrupted. Check application readiness before using a service.
 
 ### Streaming exec
 
@@ -100,6 +134,52 @@ async def main():
 
 asyncio.run(main())
 ```
+
+### Independent services from a Compose file
+
+For tests that need several independent guests, use an image-only Compose
+project and an explicit mapping from exact image references to trusted warm
+snapshot IDs on the current server. Pin each image as `repository@sha256:…`.
+Keep the mapping with your test setup. The client trusts this mapping and
+cannot verify how the snapshots were produced.
+
+Export a trusted local file with the Compose CLI, or pass an equivalent
+Python dictionary. This command leaves interpolation and normalization off.
+
+```sh
+docker compose -f compose.yaml config --no-normalize --no-interpolate --format json > services.json
+```
+
+For two services named `catalogue-a` and `catalogue-b` using the same pinned
+image, set `CATALOGUE_IMAGE` to the exact reference and `NANOVM_SNAPSHOT_ID`
+to the corresponding snapshot ID.
+
+```python
+import json
+import os
+from pathlib import Path
+
+from nanovm import NanoVM
+from nanovm.compose import fork_services
+
+project = json.loads(Path("services.json").read_text())
+bindings = {os.environ["CATALOGUE_IMAGE"]: int(os.environ["NANOVM_SNAPSHOT_ID"])}
+with NanoVM(os.environ["NANOVM_URL"], api_token=os.environ["NANOVM_TOKEN"]) as nv:
+    with fork_services(nv, project, bindings) as copies:
+        assert copies["catalogue-a"].vm.id != copies["catalogue-b"].vm.id
+```
+
+Only the top-level `services` mapping and each service's `image` field are
+accepted. Every entry gets its own VM. This helper does not run Docker,
+pull images, recreate Compose networks or connect services. Check readiness
+yourself. Ensure enough capacity for all children at the same time.
+Unsupported fields, such as volumes, secrets, environment overrides, ports
+or dependencies, fail validation before any fork.
+
+If acquisition or the test fails, teardown attempts each known child in
+reverse order. Source snapshots remain available. Check the server inventory
+after interrupted requests or cleanup errors. With `AsyncNanoVM`, use
+`async with async_fork_services(nv, project, bindings)` from the same module.
 
 ## Error handling
 

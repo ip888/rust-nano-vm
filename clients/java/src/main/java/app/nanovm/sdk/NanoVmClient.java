@@ -335,11 +335,7 @@ public final class NanoVmClient implements AutoCloseable {
             byte[] body,
             Map<String, String> headers,
             boolean validateStatus) {
-        String suffix = Objects.requireNonNull(pathAndQuery, "pathAndQuery");
-        if (!suffix.startsWith("/")) {
-            suffix = "/" + suffix;
-        }
-        String path = "/v1/vms/" + vmId + "/ports/" + guestPort + suffix;
+        String path = Endpoint.proxyPath(vmId, guestPort, pathAndQuery);
         byte[] payload = body == null ? EMPTY_BODY : body;
         HttpRequest.Builder builder =
                 requestBuilder(path, method, payload, body != null, null, false);
@@ -652,6 +648,18 @@ public final class NanoVmClient implements AutoCloseable {
             if (guestPort < 1 || guestPort > 65535) {
                 throw new IllegalArgumentException("guestPort must be between 1 and 65535");
             }
+        }
+
+        /** The root maps to the bare port route. A trailing slash misses the router. */
+        public static String proxyPath(long vmId, int guestPort, String pathAndQuery) {
+            String suffix = Objects.requireNonNull(pathAndQuery, "pathAndQuery");
+            if (!suffix.startsWith("/")) {
+                suffix = "/" + suffix;
+            }
+            if (suffix.equals("/") || suffix.startsWith("/?")) {
+                suffix = suffix.substring(1);
+            }
+            return "/v1/vms/" + vmId + "/ports/" + guestPort + suffix;
         }
 
         public HttpResponse<byte[]> request(

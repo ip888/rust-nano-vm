@@ -1,0 +1,16 @@
+{
+  "workload": "two isolated read tests",
+  "baseline": "prebuilt guest per test",
+  "trials": [
+    {
+      "verified": true,
+      "baseline": {"setup_us": 0, "cases_us": [100], "cleanup_us": 0},
+      "snapshot": {"setup_us": 120, "cases_us": [40], "cleanup_us": 5}
+    },
+    {
+      "verified": true,
+      "baseline": {"setup_us": 0, "cases_us": [100, 100], "cleanup_us": 0},
+      "snapshot": {"setup_us": 120, "cases_us": [45, 20], "cleanup_us": 5}
+    }
+  ]
+}

@@ -1,0 +1,71 @@
+rule_files:
+  - ../host-capacity.yaml
+evaluation_interval: 1m
+tests:
+  - name: sustained pressure on a single host and recovery
+    interval: 1m
+    input_series:
+      - series: 'up{job="nanovm-host",instance="a"}'
+        values: '1+0x6'
+      - series: 'node_memory_MemAvailable_bytes{job="nanovm-host",instance="a"}'
+        values: '2952790015+0x5 2952790016'
+      - series: 'node_filesystem_avail_bytes{job="nanovm-host",instance="a",mountpoint="/",device="disk"}'
+        values: '100+0x5 3000000000'
+      - series: 'node_filesystem_avail_bytes{job="nanovm-host",instance="a",mountpoint="/tmp"}'
+        values: '1+0x6'
+      - series: 'node_memory_MemAvailable_bytes{job="unrelated",instance="b"}'
+        values: '1+0x6'
+    alert_rule_test:
+      - eval_time: 4m
+        alertname: NanovmHostMemoryLow
+        exp_alerts: []
+      - eval_time: 4m
+        alertname: NanovmSnapshotSpaceLow
+        exp_alerts: []
+      - eval_time: 5m
+        alertname: NanovmHostMemoryLow
+        exp_alerts:
+          - exp_labels: {job: nanovm-host, instance: a, severity: warning}
+            exp_annotations:
+              summary: Low guest memory headroom on a
+              description: Check guest reservations and cgroup limits before starting more VMs.
+      - eval_time: 5m
+        alertname: NanovmSnapshotSpaceLow
+        exp_alerts:
+          - exp_labels: {job: nanovm-host, instance: a, severity: warning, mountpoint: /, device: disk}
+            exp_annotations:
+              summary: Low snapshot space on a at /
+              description: Check snapshot retention and free inodes before capturing another VM.
+      - eval_time: 5m
+        alertname: NanovmHostCapacityUnknown
+        exp_alerts: []
+      - eval_time: 6m
+        alertname: NanovmHostMemoryLow
+        exp_alerts: []
+      - eval_time: 6m
+        alertname: NanovmSnapshotSpaceLow
+        exp_alerts: []
+
+  - name: missing mount or failed exporter
+    interval: 1m
+    input_series:
+      - series: 'up{job="nanovm-host",instance="a"}'
+        values: '1+0x5'
+      - series: 'node_memory_MemAvailable_bytes{job="nanovm-host",instance="a"}'
+        values: '3000000000+0x5'
+      - series: 'node_filesystem_avail_bytes{job="nanovm-host",instance="a",mountpoint="/data"}'
+        values: '3000000000+0x5'
+      - series: 'up{job="nanovm-host",instance="b"}'
+        values: '0+0x5'
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: NanovmHostCapacityUnknown
+        exp_alerts:
+          - exp_labels: {job: nanovm-host, instance: a, severity: warning}
+            exp_annotations:
+              summary: Missing capacity telemetry on a
+              description: Check node_exporter availability, collectors and the configured snapshot mountpoint.
+          - exp_labels: {job: nanovm-host, instance: b, severity: warning}
+            exp_annotations:
+              summary: Missing capacity telemetry on b
+              description: Check node_exporter availability, collectors and the configured snapshot mountpoint.

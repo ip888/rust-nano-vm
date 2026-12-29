@@ -55,15 +55,50 @@ const vm = await nv.createVm({
   net_backend: "smoltcp",
   port_forwards: [{ guest_port: 8080 }],
 });
-await nv.startVm(vm.id);
 try {
+  await nv.startVm(vm.id);
   const snap = await nv.snapshotVm(vm.id);
-  const fork = await nv.forkSnapshot(snap.id);
-  console.log(`forked in ${fork.fork_ms} ms`);
+  try {
+    await nv.withForkedVm(snap.id, (fork) => {
+      console.log(`forked in ${fork.fork_ms} ms`);
+    });
+  } finally {
+    await nv.deleteSnapshot(snap.id);
+  }
 } finally {
   await nv.destroyVm(vm.id);
 }
 ```
+
+### One fork per Node.js test
+
+Set `NANOVM_URL`, `NANOVM_TOKEN` and `NANOVM_SNAPSHOT_ID` for a control plane
+with a warm demo snapshot. This ESM example needs the demo guest's BusyBox.
+Use a separate application readiness check before making service requests.
+
+```js
+import assert from "node:assert/strict";
+import test from "node:test";
+import { NanoVM } from "@nanovm/sdk";
+
+const nv = new NanoVM({
+  baseUrl: process.env.NANOVM_URL,
+  apiToken: process.env.NANOVM_TOKEN,
+});
+
+test("guest can execute commands", async () => {
+  await nv.withForkedVm(Number(process.env.NANOVM_SNAPSHOT_ID), async ({ vm }) => {
+    const result = await nv.execVm(vm.id, { program: "/nanovm/busybox", args: ["true"] });
+    assert.equal(result.exit_code, 0);
+  });
+});
+```
+
+Await the callback's work before returning. The helper deletes the child once
+the callback settles and leaves the source snapshot available. An optional third
+argument cancels acquisition only. If both the callback and deletion fail,
+`AggregateError.errors` contains the two failures in that order. Inspect the VM
+inventory after process termination, a lost fork response or failed teardown.
 
 ### Streaming exec
 
@@ -131,6 +166,11 @@ try {
 ```
 
 ## Development
+
+Tests use the built-in Node.js test runner through `tsx`. Use `npm run test:watch`
+to rerun on changes. The development toolchain pins esbuild 0.28.2 to cover
+both tsup and tsx. Revisit the override when tsup accepts a patched release
+directly. Check both module formats after changing the build tools.
 
 ```bash
 npm install

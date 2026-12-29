@@ -77,56 +77,45 @@ The build needs Docker + buildx, `cpio`, `gzip`, and the host side of
 
 ### 3. Warm-snapshot the probe guest and fork twice
 
+Use a fresh directory on an idle KVM host with sufficient space for the
+guest snapshot. The verifier starts the bench with the Java acknowledgment
+gate enabled. It saves the combined parent transcript and child dumps.
+
 ```sh
-mkdir -p /tmp/entropy-logs
-cargo run --release --features kvm --bin nanovm-jvm-bench -- \
-    --kernel tools/kernel/cache/bzImage-jvm \
-    --initramfs tools/java-rootfs/cache-entropy-probe/initramfs.cpio.gz \
-    --snapshot-at warm \
-    --forks 2 \
-    --warmup 0 \
-    --memory-mib 1024 \
-    --serial-dump-dir /tmp/entropy-logs
+out="$(mktemp -d)"
+tools/java-rootfs-entropy-probe-verify.sh --forks 2 --out "$out"
 ```
 
-`--serial-dump-dir` writes one serial transcript per fork as
-`warm-<idx>.log`. The probe writes lines of the form:
-
-```
-NANOVM_ENTROPY_PROBE tag=initial  provider=default  hex=...
-NANOVM_ENTROPY_PROBE tag=initial  provider=sha1prng hex=...
-NANOVM_ENTROPY_PROBE tag=fork=<uuid> provider=default  hex=...
-NANOVM_ENTROPY_PROBE tag=fork=<uuid> provider=sha1prng hex=...
-```
+A live run needs Bash, Python 3 and the Rust build prerequisites. Each
+child has its own `warm-<idx>.log`. Its serial buffer can start at restore,
+so the parent JVM's initial samples may appear only in `bench.log`.
 
 ### 4. Compare
 
+The verifier requires at least two consecutive child dumps. Each child
+must report one unique fork ID and one complete 32-byte sample for each
+provider. For each provider the child samples must differ from one another
+and from the corresponding parent sample. A missing baseline fails the check.
+Keep raw samples private.
+
+To recheck the same files without booting new guests, run
+
 ```sh
-grep NANOVM_ENTROPY_PROBE /tmp/entropy-logs/warm-0.log /tmp/entropy-logs/warm-1.log
+tools/java-rootfs-entropy-probe-verify.sh --skip-bench --out "$out" --forks 2
 ```
 
-Pass criteria (all three must hold):
-
-- The two `provider=sha1prng tag=fork=...` hex strings differ from each
-  other.
-- The two `provider=default tag=fork=...` hex strings differ from each
-  other (sanity check; expected to pass regardless of the hook because
-  `NativePRNG` reads `/dev/urandom` on demand).
-- Each fork's `sha1prng` hex differs from the `provider=sha1prng
-  tag=initial` hex recorded by the golden guest.
-
-**If any `sha1prng` pair matches, the reseed path is broken on real
-KVM.** Capture both logs and attach them to the "Finish Java cold start
-for release" thread; do not mark G4 as mitigated.
+For a recorder with separate parent serial output, supply
+`--golden-log /path/to/parent.log` during replay. Use only the matching
+transcript from that trial. A successful replay checks the evidence in
+those files. The live bench exit status and cleanup need separate verification.
 
 ### 5. Record the result
 
 - On success: update `docs/threat-model.md` G4 entry (the "SecureRandom
   differs between forks" line) to `verified on <hostname>, <date>, kernel
   <uname -r>`.
-- On failure: file both logs plus the fork_id values from each guest's
-  `/run/nanovm/fork_id` (reachable through `nanovm exec` on the restored
-  guest if it is still alive). The usual culprit is a watcher thread
+- On failure, record the command, revision and failed check. Keep raw
+  logs private and redact samples before sharing diagnostics. The usual culprit is a watcher thread
   that never started, which the Spring Boot starter's
   `ContextRefreshedEvent` hook should cover but is worth double-checking.
 
@@ -146,3 +135,34 @@ for release" thread; do not mark G4 as mitigated.
   would never see any fork. The same caveat applies to any
   non-web Spring Boot application a customer wants to protect with
   the hook — see the starter README.
+
+## Reproduce a notification before JVM startup
+
+This optional regression test captures the probe immediately after agent
+startup. The guest waits up to ten seconds for a real host ID before
+launching Java. Its trace must show the ID before the JVM starts, both
+matching provider callbacks, HTTP health 200 and full readiness. The
+standard warm verification above remains necessary for cross-fork checks.
+
+Run from the repository root on an idle KVM host with the same build
+prerequisites as above and space for the snapshot. Use jars built from
+the same revision. The command writes a separate probe image and keeps
+the host acknowledgment deadline in force.
+
+```bash
+set -euo pipefail
+tools/java-rootfs-entropy-probe.sh \
+  clients/java-fork-hook-entropy-probe/target/nanovm-entropy-probe.jar --before-jvm
+out="$(mktemp -d)"
+cargo run --locked --release -p bench --features kvm --bin nanovm-jvm-bench -- \
+  --kernel tools/kernel/cache/bzImage-jvm \
+  --initramfs tools/java-rootfs/cache-entropy-probe/before-jvm.cpio.gz \
+  --snapshot-at cold --memory-mib 1536 --forks 1 --warmup 0 \
+  --warmup-secs 150 --hold-fork-secs 5 --serial-dump-dir "$out"
+python3 -I tools/java-demo/early_probe.py check "$out/cold-0.log"
+```
+
+Require both commands after image creation to succeed. The bench enforces
+the matching acknowledgment. The trace checker alone cannot establish
+that the host gate passed. Keep this instrumented image for tests only.
+Its capture point and artificial wait make it unsuitable for timing claims.

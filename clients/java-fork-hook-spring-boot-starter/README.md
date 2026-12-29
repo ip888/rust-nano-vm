@@ -37,6 +37,19 @@ On context refresh, the starter:
    declares, then starts the watcher.
 4. Closes the watcher on context shutdown (daemon thread, joined).
 
+If the guest agent already published a fork ID before context refresh, the
+starter processes it on the first poll. It clears the previous acknowledgment
+at bean creation and writes the observed ID only after all recovery listeners
+return successfully. If one throws, other listeners still run and the host
+times out waiting for that ID. Subsequent IDs are handled independently. A JVM restart
+can deliver the same ID again, so make listeners idempotent. Standalone
+`ForkIdWatcher.start()` keeps the existing ID as its baseline. Use
+`startIncludingCurrent()` to opt into the starter behavior.
+
+This closes one missed notification window. JVM startup can still exceed
+the host timeout. Use warm snapshots and keep the host acknowledgment gate
+enabled for workloads that depend on it.
+
 The reseeder handles DRBG, SHA1PRNG, NativePRNG, and other providers using the
 per-algorithm rules in [`docs/fork-entropy-design.md`](../../docs/fork-entropy-design.md).
 `SHA1PRNG` instances held by direct field reference are the one case that

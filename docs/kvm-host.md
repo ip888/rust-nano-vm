@@ -20,8 +20,21 @@ at least six free inodes when the filesystem reports an inode limit.
 Additional devices can require more files. It exits
 with status 1 on a failed check. A world-writable KVM device produces
 a warning. It never contacts the server, changes permissions or boots
-a VM. In containers, host available memory can exceed the container
-limit. Check cgroup limits, memory pressure and space for additional
+a VM.
+
+Run the command in the same cgroup as the intended worker. For each
+visible cgroup v2 level with a finite `memory.max`, the diagnostic
+subtracts that level's `memory.current`. The tightest remaining budget
+must also fit the guest and reserve. This conservative estimate counts
+reclaimable cache as used. It can change as sibling processes allocate
+memory. An unavailable controller, a hidden path or unreadable counters
+produce a warning. Readable limits still apply when other counters are
+missing. If usage is missing or invalid, the finite maximum still bounds
+available memory. A known insufficient bound fails the check. A larger
+bound with incomplete counters produces a warning and cannot confirm
+sufficient headroom. The check reports unknown headroom if the cgroup v2 mount at
+`/sys/fs/cgroup` cannot be mapped to the caller's namespace root. Check any limits outside the visible hierarchy, the
+worker's own configuration, memory pressure and space for additional
 copies separately. The Java trial has its own running resource guards.
 
 To inspect the device and CPU flags manually:

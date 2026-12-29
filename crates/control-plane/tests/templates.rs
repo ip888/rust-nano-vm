@@ -289,3 +289,59 @@ async fn initramfs_is_selected_only_by_the_visible_template() {
     .await;
     assert_eq!(status, StatusCode::CREATED);
 }
+
+#[tokio::test]
+async fn openapi_describes_the_visible_template_responses() {
+    let mut hooked = org_template("java", "orgA");
+    hooked.rootfs_kind = templates::RootfsKind::HookedInitramfs;
+    hooked.default_vcpus = Some(2);
+    hooked.default_memory_mib = Some(2048);
+    hooked.base_snapshot_id = Some(9);
+    hooked.labels.insert("lang".into(), "java".into());
+    let registry = TemplateRegistry::from_templates(vec![pub_template("base"), hooked]).unwrap();
+    let app = app_with_registry(Some(Arc::new(registry)));
+    let spec = control_plane::openapi_spec();
+    let paths = &spec["paths"];
+    let schemas = &spec["components"]["schemas"];
+    for (path, schema) in [
+        ("/v1/templates", "TemplateListResponse"),
+        ("/v1/templates/{name}", "TemplateView"),
+    ] {
+        let operation = &paths[path]["get"];
+        assert_eq!(operation["security"], json!([{"BearerAuth": []}]));
+        assert_eq!(
+            operation["responses"]["200"]["content"]["application/json"]["schema"]["$ref"],
+            format!("#/components/schemas/{schema}")
+        );
+    }
+    assert!(paths["/v1/templates/{name}"]["get"]["responses"]["404"].is_object());
+    assert_eq!(
+        schemas["TemplateListResponse"]["properties"]["templates"]["items"]["$ref"],
+        "#/components/schemas/TemplateView"
+    );
+    let schema = &schemas["TemplateView"];
+    let properties = schema["properties"].as_object().unwrap();
+    let (status, list) = send(app, Method::GET, "/v1/templates", None, "tok-a").await;
+    assert_eq!(status, StatusCode::OK);
+    let rows = list["templates"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    for row in rows {
+        for field in schema["required"].as_array().unwrap() {
+            assert!(row.get(field.as_str().unwrap()).is_some());
+        }
+        for field in ["visibility", "rootfs_kind"] {
+            assert!(properties[field]["enum"]
+                .as_array()
+                .unwrap()
+                .contains(&row[field]));
+        }
+        assert!(row
+            .as_object()
+            .unwrap()
+            .keys()
+            .all(|k| properties.contains_key(k)));
+    }
+    assert!(properties
+        .keys()
+        .all(|k| rows.iter().any(|v| v.get(k).is_some())));
+}

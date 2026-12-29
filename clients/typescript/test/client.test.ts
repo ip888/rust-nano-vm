@@ -1,4 +1,5 @@
-import { describe, expect, it } from "vitest";
+import assert from "node:assert/strict";
+import { describe, it } from "node:test";
 import {
   AuthError,
   ConflictError,
@@ -16,6 +17,7 @@ interface Captured {
   method: string;
   headers: Record<string, string>;
   body: string | undefined;
+  signal?: AbortSignal | null;
 }
 
 function jsonResponse(status: number, body: unknown, extraHeaders: Record<string, string> = {}): Response {
@@ -40,6 +42,7 @@ function fakeFetch(handler: (req: Captured) => Response | Promise<Response>): {
     const captured: Captured = {
       url: typeof input === "string" ? input : input.toString(),
       method: init?.method ?? "GET",
+      signal: init?.signal,
       headers,
       body: typeof init?.body === "string" ? init.body : undefined,
     };
@@ -62,11 +65,11 @@ describe("NanoVM client", () => {
     );
     const nv = new NanoVM({ baseUrl: "http://example", apiToken: "nv_abc", fetch: fn });
     const h = await nv.health();
-    expect(h.backend).toBe("mock");
+    assert.equal(h.backend, "mock");
     const call = calls[0]!;
-    expect(call.url).toBe("http://example/v1/health");
-    expect(call.headers["authorization"]).toBe("Bearer nv_abc");
-    expect(call.headers["user-agent"]).toMatch(/^nanovm-typescript\//);
+    assert.equal(call.url, "http://example/v1/health");
+    assert.equal(call.headers["authorization"], "Bearer nv_abc");
+    assert.match(call.headers["user-agent"], /^nanovm-typescript\//);
   });
 
   it("createVm sends only set fields", async () => {
@@ -85,9 +88,9 @@ describe("NanoVM client", () => {
       net_backend: "smoltcp",
       port_forwards: [{ guest_port: 80 }],
     });
-    expect(vm.id).toBe(7);
-    expect(vm.endpoints[0]?.host_port).toBe(34567);
-    expect(JSON.parse(calls[0]!.body!)).toEqual({
+    assert.equal(vm.id, 7);
+    assert.equal(vm.endpoints[0]?.host_port, 34567);
+    assert.deepEqual(JSON.parse(calls[0]!.body!), {
       vcpus: 2,
       memory_mib: 1024,
       net_backend: "smoltcp",
@@ -99,8 +102,8 @@ describe("NanoVM client", () => {
     const { calls, fn } = fakeFetch(() => jsonResponse(200, { bytes: 5 }));
     const nv = new NanoVM({ baseUrl: "http://example", apiToken: "t", fetch: fn });
     const r = await nv.writeFile(1, "/tmp/x", "hello", { mode: 0o600 });
-    expect(r.bytes).toBe(5);
-    expect(JSON.parse(calls[0]!.body!)).toEqual({
+    assert.equal(r.bytes, 5);
+    assert.deepEqual(JSON.parse(calls[0]!.body!), {
       path: "/tmp/x",
       content: [104, 101, 108, 108, 111],
       mode: 0o600,
@@ -111,8 +114,8 @@ describe("NanoVM client", () => {
     const { calls, fn } = fakeFetch(() => jsonResponse(200, { content: [72, 105, 33] }));
     const nv = new NanoVM({ baseUrl: "http://example", apiToken: "t", fetch: fn });
     const r = await nv.readFile(1, "/etc/os-release");
-    expect(Array.from(r.content)).toEqual([72, 105, 33]);
-    expect(calls[0]!.url).toContain("path=%2Fetc%2Fos-release");
+    assert.deepEqual(Array.from(r.content), [72, 105, 33]);
+    assert.ok(calls[0]!.url.includes("path=%2Fetc%2Fos-release"));
   });
 
   it("sandboxInvoke round-trips", async () => {
@@ -126,9 +129,9 @@ describe("NanoVM client", () => {
       snapshot: 11,
       timeout_ms: 5000,
     });
-    expect(r.stdout).toBe("4\n");
-    expect(r.cold_start).toBe(false);
-    expect(JSON.parse(calls[0]!.body!)).toEqual({
+    assert.equal(r.stdout, "4\n");
+    assert.equal(r.cold_start, false);
+    assert.deepEqual(JSON.parse(calls[0]!.body!), {
       action: "execute_shell",
       command: "echo 4",
       snapshot: 11,
@@ -147,7 +150,7 @@ describe("NanoVM client", () => {
     for (const c of cases) {
       const { fn } = fakeFetch(() => jsonResponse(c.status, { error: { code: "x", message: "m" } }));
       const nv = new NanoVM({ baseUrl: "http://example", apiToken: "t", fetch: fn });
-      await expect(nv.health()).rejects.toBeInstanceOf(c.cls);
+      await assert.rejects(nv.health(), c.cls);
     }
   });
 
@@ -160,17 +163,12 @@ describe("NanoVM client", () => {
       ),
     );
     const nv = new NanoVM({ baseUrl: "http://example", apiToken: "t", fetch: fn });
-    await expect(nv.health()).rejects.toMatchObject({
-      statusCode: 429,
-      retryAfterSecs: 42,
-      // Vitest's toMatchObject does an instance-of-free partial match; add a hard
-      // instance-of check just below.
+    await assert.rejects(nv.health(), (error) => {
+      assert.ok(error instanceof RateLimited);
+      assert.equal(error.statusCode, 429);
+      assert.equal(error.retryAfterSecs, 42);
+      return true;
     });
-    try {
-      await nv.health();
-    } catch (e) {
-      expect(e).toBeInstanceOf(RateLimited);
-    }
   });
 
   it("surfaces upgrade_endpoint on 402", async () => {
@@ -184,8 +182,8 @@ describe("NanoVM client", () => {
       await nv.health();
       throw new Error("expected throw");
     } catch (e) {
-      expect(e).toBeInstanceOf(PaymentRequired);
-      expect((e as PaymentRequired).upgradeEndpoint).toBe("/v1/billing/portal");
+      assert.ok(e instanceof PaymentRequired);
+      assert.equal((e as PaymentRequired).upgradeEndpoint, "/v1/billing/portal");
     }
   });
 
@@ -198,7 +196,7 @@ describe("NanoVM client", () => {
     const nv = new NanoVM({ baseUrl: "http://example", apiToken: "t", fetch: fn });
     const ids: number[] = [];
     for await (const v of nv.iterVms({ pageSize: 1 })) ids.push(v.id);
-    expect(ids).toEqual([1, 2]);
+    assert.deepEqual(ids, [1, 2]);
   });
 
   it("execStream decodes SSE frames", async () => {
@@ -224,11 +222,11 @@ describe("NanoVM client", () => {
     for await (const f of nv.execStream(1, { program: "bash", args: ["-c", "echo hi"] })) {
       frames.push(f);
     }
-    expect(frames).toHaveLength(3);
-    expect(frames[0]!.kind).toBe("stdout");
-    expect(new TextDecoder().decode((frames[0] as { data: Uint8Array }).data)).toBe("hi");
-    expect(frames[1]!.kind).toBe("stderr");
-    expect(frames[2]!).toMatchObject({ kind: "exit", exit_code: 0, duration_ms: 17 });
+    assert.equal(frames.length, 3);
+    assert.equal(frames[0]!.kind, "stdout");
+    assert.equal(new TextDecoder().decode((frames[0] as { data: Uint8Array }).data), "hi");
+    assert.equal(frames[1]!.kind, "stderr");
+    assert.deepEqual(frames[2], { kind: "exit", exit_code: 0, duration_ms: 17, signal: null });
   });
 
   it("execStream raises typed error on 404", async () => {
@@ -237,7 +235,7 @@ describe("NanoVM client", () => {
     );
     const nv = new NanoVM({ baseUrl: "http://example", apiToken: "t", fetch: fn });
     const iter = nv.execStream(1, { program: "bash" });
-    await expect(iter.next()).rejects.toBeInstanceOf(NotFoundError);
+    await assert.rejects(iter.next(), NotFoundError);
   });
 
   it("execStream raises StreamError on event: error", async () => {
@@ -254,7 +252,7 @@ describe("NanoVM client", () => {
     );
     const nv = new NanoVM({ baseUrl: "http://example", apiToken: "t", fetch: fn });
     const iter = nv.execStream(1, { program: "bash" });
-    await expect(iter.next()).rejects.toBeInstanceOf(StreamError);
+    await assert.rejects(iter.next(), StreamError);
   });
 
   it("listTemplates + getTemplate round-trip", async () => {
@@ -276,12 +274,12 @@ describe("NanoVM client", () => {
     const { calls, fn } = fakeFetch(() => responses.shift()!);
     const nv = new NanoVM({ baseUrl: "http://example", apiToken: "t", fetch: fn });
     const list = await nv.listTemplates();
-    expect(list).toHaveLength(1);
-    expect(list[0]!.name).toBe("python-3.12");
+    assert.equal(list.length, 1);
+    assert.equal(list[0]!.name, "python-3.12");
     const t = await nv.getTemplate("python-3.12");
-    expect(t.default_vcpus).toBe(2);
-    expect(calls[0]!.url).toBe("http://example/v1/templates");
-    expect(calls[1]!.url).toBe("http://example/v1/templates/python-3.12");
+    assert.equal(t.default_vcpus, 2);
+    assert.equal(calls[0]!.url, "http://example/v1/templates");
+    assert.equal(calls[1]!.url, "http://example/v1/templates/python-3.12");
   });
 
   it("createVm forwards template", async () => {
@@ -290,34 +288,98 @@ describe("NanoVM client", () => {
     );
     const nv = new NanoVM({ baseUrl: "http://example", apiToken: "t", fetch: fn });
     await nv.createVm({ template: "python-3.12", vcpus: 4 });
-    expect(JSON.parse(calls[0]!.body!)).toEqual({ template: "python-3.12", vcpus: 4 });
+    assert.deepEqual(JSON.parse(calls[0]!.body!), { template: "python-3.12", vcpus: 4 });
   });
 
   it("startVm / stopVm handle 204 No Content", async () => {
     const { calls, fn } = fakeFetch(() => new Response(null, { status: 204 }));
     const nv = new NanoVM({ baseUrl: "http://example", apiToken: "t", fetch: fn });
-    await expect(nv.startVm(1)).resolves.toBeUndefined();
-    await expect(nv.stopVm(1)).resolves.toBeUndefined();
-    await expect(nv.destroyVm(1)).resolves.toBeUndefined();
-    expect(calls).toHaveLength(3);
+    assert.equal(await nv.startVm(1), undefined);
+    assert.equal(await nv.stopVm(1), undefined);
+    assert.equal(await nv.destroyVm(1), undefined);
+    assert.equal(calls.length, 3);
   });
 
   it("healthz does not send Authorization", async () => {
     const { calls, fn } = fakeFetch(() => new Response(null, { status: 200 }));
     const nv = new NanoVM({ baseUrl: "http://example", apiToken: "nv_secret", fetch: fn });
     await nv.healthz();
-    expect(calls[0]!.url).toBe("http://example/healthz");
-    expect(calls[0]!.headers["authorization"]).toBeUndefined();
+    assert.equal(calls[0]!.url, "http://example/healthz");
+    assert.equal(calls[0]!.headers["authorization"], undefined);
     // Sanity check: the bearer is still sent on authenticated calls.
     calls.length = 0;
     await nv.usage().catch(() => undefined);
-    expect(calls[0]!.headers["authorization"]).toBe("Bearer nv_secret");
+    assert.equal(calls[0]!.headers["authorization"], "Bearer nv_secret");
   });
 
   it("joins query params via listVms", async () => {
     const { calls, fn } = fakeFetch(() => jsonResponse(200, { vms: [] }));
     const nv = new NanoVM({ baseUrl: "http://example/", apiToken: "t", fetch: fn });
     await nv.listVms({ limit: 50, after: 10 });
-    expect(calls[0]!.url).toBe("http://example/v1/vms?limit=50&after=10");
+    assert.equal(calls[0]!.url, "http://example/v1/vms?limit=50&after=10");
+  });
+});
+
+describe("withForkedVm", () => {
+  function setup(create = 200, cleanup = 204) {
+    const { calls, fn } = fakeFetch(({ method }) =>
+      method === "POST"
+        ? jsonResponse(create, { vm: { id: 9 }, fork_ms: 13 })
+        : new Response(null, { status: cleanup }),
+    );
+    return { nv: new NanoVM({ baseUrl: "http://test", fetch: fn }), calls };
+  }
+
+  it("returns the callback result after deleting only the original child", async () => {
+    const { nv, calls } = setup();
+    const result = await nv.withForkedVm(5, async (fork) => {
+      assert.equal(calls.length, 1);
+      fork.vm.id = 42;
+      return fork.fork_ms;
+    });
+    assert.equal(result, 13);
+    assert.deepEqual(calls.map(({ method, url }) => [method, url]), [
+      ["POST", "http://test/v1/snapshots/5/fork"],
+      ["DELETE", "http://test/v1/vms/9"],
+    ]);
+  });
+
+  it("deletes even if the caller aborts and the callback rejects", async () => {
+    const { nv, calls } = setup();
+    const controller = new AbortController();
+    const error = new Error("assertion failed");
+    const result = nv.withForkedVm(5, async () => {
+      controller.abort();
+      throw error;
+    }, controller.signal);
+    await assert.rejects(result, (cause) => cause === error);
+    assert.equal(calls[1]?.method, "DELETE");
+    assert.ok(!calls[1]?.signal?.aborted);
+  });
+
+  it("does not attempt deletion when acquisition fails", async () => {
+    const { nv, calls } = setup(404);
+    await assert.rejects(nv.withForkedVm(5, () => 1), NotFoundError);
+    assert.equal(calls.length, 1);
+  });
+
+  it("rejects on failed cleanup without retrying", async () => {
+    const { nv, calls } = setup(200, 409);
+    await assert.rejects(nv.withForkedVm(5, () => 1), ConflictError);
+    assert.equal(calls.length, 2);
+  });
+
+  it("preserves both the synchronous test error and the cleanup error", async () => {
+    const { nv, calls } = setup(200, 409);
+    const failure = new Error("assertion failed");
+    const result = nv.withForkedVm(5, () => { throw failure; });
+    await assert.rejects(result, (error) => {
+      assert.ok(error instanceof AggregateError);
+      assert.equal(error.errors.length, 2);
+      assert.equal(error.errors[0], failure);
+      assert.ok(error.errors[1] instanceof ConflictError);
+      return true;
+    });
+    assert.equal(calls.length, 2);
   });
 });
