@@ -100,6 +100,12 @@ enum Command {
     Analyze {
         /// JSON evidence file in the format described in docs/analyze.md.
         input: std::path::PathBuf,
+        /// Estimate both batches at this rate in millionths of one currency unit per hour.
+        #[arg(long)]
+        runner_micros_per_hour: Option<std::num::NonZeroU64>,
+        /// Round each complete batch up to this many seconds before estimating cost.
+        #[arg(long, requires = "runner_micros_per_hour")]
+        billing_seconds: Option<std::num::NonZeroU32>,
     },
     /// Copy a file into or out of a sandbox.
     Cp {
@@ -209,7 +215,17 @@ fn main() -> ExitCode {
     match cli.command {
         Command::Run(args) => cmd_run(&client, args),
         Command::Exec { id, argv } => cmd_exec(&client, &id, argv),
-        Command::Analyze { input } => analyze::run(&input),
+        Command::Analyze {
+            input,
+            runner_micros_per_hour,
+            billing_seconds,
+        } => analyze::run(
+            &input,
+            runner_micros_per_hour.map(|micros_per_hour| analyze::RunnerRate {
+                micros_per_hour,
+                billing_seconds,
+            }),
+        ),
         Command::Cp { src, dst } => cmd_cp(&client, &src, &dst),
         Command::Snapshot { id, to } => cmd_snapshot(&client, &id, to),
         Command::Fork { snapshot, count } => cmd_fork(&client, &snapshot, count),

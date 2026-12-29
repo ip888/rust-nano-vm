@@ -60,3 +60,33 @@ where the snapshot total is at most the baseline total. After any reversal,
 holds through the final observed batch. A null result means no qualifying
 point. The tool does not interpolate or predict future speedups. The first
 case includes its full workload and can be much slower than later cases.
+
+## Estimate the cost of a dedicated CI runner
+
+Supply the same hourly rate for both batches in millionths of one currency
+unit. The following example uses a **hypothetical** rate of 3.60 per hour
+and rounds each batch to a whole minute.
+
+```sh
+nanovm analyze trials.json --runner-micros-per-hour 3600000 --billing-seconds 60
+```
+
+Omit `--billing-seconds` for continuous metering. With an increment, treat
+each batch as one independently charged job. Round its full measured
+duration up once, including setup and cleanup. Use this model only if
+your runner is billed that way. An isolated case inside an existing job
+may have a different marginal cost.
+
+The report includes `runner_rate` and an `estimated_runner_cost` for
+each comparison. The `baseline_micros` and `snapshot_micros` amounts
+are rounded to the nearest millionth, with halves rounded up.
+`saved_micros` subtracts the snapshot amount from the baseline amount.
+A negative value means the snapshot batch cost more. Both batches can
+cost the same even when one finishes faster. Break-even fields always
+describe elapsed time.
+
+The estimate covers only the supplied durations. Include any required
+image preparation in setup. Account separately for idle capacity,
+storage, network and other charges. The command uses no external price
+list or billing account. Without a rate it emits the original timing
+report without any cost fields.
