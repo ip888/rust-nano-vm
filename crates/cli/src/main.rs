@@ -412,7 +412,7 @@ fn valid_repository(input: &str) -> bool {
         let host = r"[a-zA-Z0-9](?:[a-zA-Z0-9-]*[a-zA-Z0-9])?";
         let part = r"[a-z0-9]+(?:(?:[._]|__|-+)[a-z0-9]+)*";
         Regex::new(&format!(
-            r"^(?:(?:{host}(?:\.{host})*|\[([0-9a-fA-F:]+)\])(?::[0-9]+)?/)?({part}(?:/{part})*)(?::[a-zA-Z0-9_][a-zA-Z0-9_.-]{{0,127}})?$"
+            r"^(?:(?:{host}(?:\.{host})*|\[([0-9a-fA-F:.]+)\])(?::[0-9]+)?/)?({part}(?:/{part})*)(?::[a-zA-Z0-9_][a-zA-Z0-9_.-]{{0,127}})?$"
         )).expect("valid repository syntax")
     });
     let Some(parts) = NAME.captures(input) else {
@@ -973,6 +973,7 @@ mod tests {
             "team/img___a",
             "server:bad/team/app",
             "[:::1]/x",
+            "[::ffff:192.0.2.300]/repo",
             "[::1]noport/x",
             "user@host/org/app",
             "https://example.org/app",

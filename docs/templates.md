@@ -85,6 +85,10 @@ Field reference:
 
 ## Resolution order on `POST /v1/vms`
 
+The override order below applies to block templates. For both initramfs
+kinds, omit `kernel`, `rootfs`, `cmdline` and `snapshot_dir` in the request.
+The server rejects those overrides with HTTP 400.
+
 ```
 1. request.kernel / request.rootfs    (set → wins; "explicit override")
 2. request.template                   (resolve → fill kernel / rootfs / cmdline)
@@ -195,8 +199,11 @@ matches, legacy entries and tag-only references fail before VM creation.
 This is a registry lookup. There is no image pull or automatic conversion.
 The operator vouches for the association between the OCI manifest and
 the guest archive. The server verifies the kernel and archive hashes on
-load. Keep template names immutable and consistent across replicas since
-lookup and launch are separate requests. Use `--template` to select a
+load and opens the paths again when a VM starts. Protect the files and
+their parent directories against writes. Publish each update at new,
+immutable kernel and archive paths with a new template name. Keep the
+mapping consistent across replicas since lookup and launch are separate
+requests. Use `--template` to select a
 specific registered variant when several share an image.
 
 ## Reloading
