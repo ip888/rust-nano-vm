@@ -180,11 +180,14 @@ def run_private(args, memory, kind, exercise, initial_oom):
     """Use the caller's private, newly created run directory."""
     root = args.output.absolute()
     registry = root / "templates.json"
+    cmdline = "console=ttyS0,115200 panic=1 rdinit=/init"
+    if getattr(args, "fork_clock", False):
+        cmdline += " NANOVM_AGENT_FORK_CLOCK=1"
     registry.write_text(json.dumps({"version": 2, "templates": [{
         "name": args.app, "visibility": "public", "rootfs_kind": kind,
         "kernel": str(args.kernel.resolve()), "kernel_sha256": digest(args.kernel),
         "rootfs": str(args.archive.resolve()), "rootfs_sha256": digest(args.archive),
-        "cmdline": "console=ttyS0,115200 panic=1 rdinit=/init"
+        "cmdline": cmdline
     }]}, indent=2))
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
