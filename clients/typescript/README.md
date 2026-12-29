@@ -112,17 +112,27 @@ for await (const frame of nv.execStream(42, { program: "bash", args: ["-c", "for
 
 ### Named templates
 
-The repository's sample registry (`deploy/templates/templates.sample.json`)
+**Mock backend lifecycle example.** The sample registry (`deploy/templates/templates.sample.json`)
 defines one public block template, `alpine-base`. The example assumes the
 operator has installed its kernel and root filesystem and configured
 `NANOVM_TEMPLATES_PATH`. A server without a registry returns an empty list.
-Use a name visible to your organization and choose memory for that guest.
+The sample's Firecracker ELF `vmlinux` is incompatible with the KVM
+backend's bzImage loader.
+
+For real KVM, follow the repository's `tools/demo/README.md` to configure
+a trusted version 2 initramfs template with a matching bzImage. Use that
+template's name, memory, forwarded ports and readiness procedure. The
+Python catalogue, for example, needs 384 MiB, port 8080 and an initial
+clock update before it serves requests.
 
 The registry returns `public` for shared templates and `org` for templates
 visible only to their owning organization. Older servers can omit `rootfs_kind`.
 For `initramfs` and `initramfs+fork-hook`, leave `kernel`, `rootfs`, `cmdline`
 and `snapshot_dir` unset. Both archive modes require a version 2 registry
 and verified kernel and archive hashes. The sample uses version 1.
+For `initramfs+fork-hook` the guest must acknowledge each fork with its
+matching fork ID within 60 seconds. The fork fails if the acknowledgment
+is missing or stale, even when the parent started successfully.
 
 ```ts
 const templates = await nv.listTemplates();
