@@ -36,6 +36,23 @@ The first restore took much longer than the later ones. Three observations
 on one shared host cannot establish a typical latency, tail percentile or
 scaling limit. Repeat the full flow on the intended host.
 
+### Separate December 28 retry on integrated main
+
+The integrated revision
+[`a6261b7f8e3d9cd72ccf7ddb748218a8904f3109`](https://github.com/ip888/rust-nano-vm/commit/a6261b7f8e3d9cd72ccf7ddb748218a8904f3109)
+was tested separately with Petclinic on the same laptop. The third copy exceeded the application probe
+deadline. A retry used the same artifacts, checks and deadlines. The
+initial application HTTP 200 took 67.833 s from VM creation. Capturing
+the warm snapshot took 36.370 s. From each restore start to the first
+byte of a validated application HTTP 200, the three observations were
+47.248 s, 3.048 s and 229.712 ms, in order.
+
+This retry used the direct fleet demo. Keep it separate from the earlier
+run above and from control-plane API measurements. The
+[first-fork investigation](tools/java-demo/first-fork.md#reproduction)
+explains why the available host telemetry cannot establish the cause of
+the timeout.
+
 ## Comparing measurements
 
 | Question | What to measure |
