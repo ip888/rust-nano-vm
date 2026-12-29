@@ -83,10 +83,19 @@ fn compare(evidence: Evidence) -> Result<Report, String> {
             ));
         }
         if cases != pair.snapshot.cases_us.len() || cases <= previous {
-            return Err("pair equal-sized batches in strictly increasing case counts".into());
+            return Err(format!(
+                "trial {} requires equal-sized batches in strictly increasing case counts",
+                index + 1
+            ));
         }
-        let baseline_total_us = pair.baseline.total()?;
-        let snapshot_total_us = pair.snapshot.total()?;
+        let baseline_total_us = pair
+            .baseline
+            .total()
+            .map_err(|e| format!("trial {} baseline: {e}", index + 1))?;
+        let snapshot_total_us = pair
+            .snapshot
+            .total()
+            .map_err(|e| format!("trial {} snapshot: {e}", index + 1))?;
         let saved_us = i128::from(baseline_total_us) - i128::from(snapshot_total_us);
         if saved_us >= 0 {
             report.first_break_even_cases.get_or_insert(cases);
@@ -145,7 +154,7 @@ pub(super) fn run(path: &Path) -> ExitCode {
     }) {
         Ok(()) => ExitCode::SUCCESS,
         Err(reason) => {
-            eprintln!("nanovm analyze: {reason}");
+            let _ = writeln!(io::stderr().lock(), "nanovm analyze: {reason}");
             ExitCode::FAILURE
         }
     }
