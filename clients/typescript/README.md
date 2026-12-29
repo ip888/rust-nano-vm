@@ -167,6 +167,11 @@ try {
 
 ## Development
 
+Tests use the built-in Node.js test runner through `tsx`. Use `npm run test:watch`
+to rerun on changes. The development toolchain pins esbuild 0.28.2 to cover
+both tsup and tsx. Revisit the override when tsup accepts a patched release
+directly. Check both module formats after changing the build tools.
+
 ```bash
 npm install
 npm run lint
