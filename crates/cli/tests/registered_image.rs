@@ -5,7 +5,7 @@ use std::net::TcpListener;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-fn run(matches: usize) {
+fn run(matches: usize, start: bool) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
     let image = format!(
@@ -15,8 +15,20 @@ fn run(matches: usize) {
     let templates: Vec<_> = (0..matches)
         .map(|i| json!({"name":format!("app-{i}"), "rootfs_kind":"initramfs","labels":{"oci.image":image}}))
         .collect();
-    let mut child = Command::new(env!("CARGO_BIN_EXE_nanovm"))
-        .args(["run", "--image", &image, "--no-start"])
+    let mut command = Command::new(env!("CARGO_BIN_EXE_nanovm"));
+    command.args([
+        "run",
+        "--image",
+        &image,
+        "--memory-mib",
+        "384",
+        "--port",
+        "8080",
+    ]);
+    if !start {
+        command.arg("--no-start");
+    }
+    let mut child = command
         .env(
             "NANOVM_SERVER",
             format!("http://{}", listener.local_addr().unwrap()),
@@ -83,20 +95,35 @@ fn run(matches: usize) {
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    assert_eq!(requests.len(), if matches == 1 { 2 } else { 1 });
+    assert_eq!(
+        requests.len(),
+        if matches == 1 {
+            2 + usize::from(start)
+        } else {
+            1
+        }
+    );
     assert_eq!(requests[0].0, "GET /v1/templates HTTP/1.1");
     if matches == 1 {
         assert_eq!(requests[1].0, "POST /v1/vms HTTP/1.1");
         assert_eq!(
             serde_json::from_slice::<Value>(&requests[1].1).unwrap(),
-            json!({"template":"app-0","vcpus":1,"memory_mib":256})
+            json!({"template":"app-0","vcpus":1,"memory_mib":384,"port_forwards":[{"guest_port":8080}]})
         );
+        if start {
+            assert_eq!(requests[2].0, "POST /v1/vms/7/start HTTP/1.1");
+        }
     }
 }
 
 #[test]
 fn only_a_unique_image_creates_a_vm() {
     for count in 0..=2 {
-        run(count);
+        run(count, true);
     }
+}
+
+#[test]
+fn no_start_only_registers_the_resolved_vm() {
+    run(1, false);
 }

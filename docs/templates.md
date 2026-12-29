@@ -188,7 +188,12 @@ from the example above, set the top-level `version` to `2`, point `rootfs`
 at the guest archive and set `rootfs_kind` to `initramfs`. Supply both
 `kernel_sha256` and `rootfs_sha256`. For guests requiring a fork
 acknowledgment, use a server with support for `initramfs+fork-hook`
-and select that kind. Restart the control plane after editing the registry.
+and select that kind. Set the kernel command line for the actual guest.
+For the [reference catalogues](../tools/demo/README.md), use the matching
+kernel profile and archive, set `cmdline` to
+`console=ttyS0,115200 panic=1 rdinit=/init` and enable
+`NANOVM_TEMPLATE_IMAGE_VERIFY=1` before restarting the control plane.
+Use the same trusted operator configuration on every replica.
 
 An operator can label an existing, verified version 2 initramfs template
 with the exact OCI reference used to build its guest. For example, add
@@ -205,6 +210,13 @@ Use the same reference when starting the service.
 nanovm run --image registry.example.org/team/catalogue@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa \
   --memory-mib 384 --port 8080
 ```
+
+The example assumes a registered Python catalogue with port 8080.
+A successful start reports VM launch only. Immediately perform the
+[guest readiness check](#check-readiness-and-inspect-a-reference-guest)
+using the returned VM ID. For the trusted catalogue, the initial clock
+must be set within 45 seconds. Other workloads need their own readiness
+probe and may have different memory requirements.
 
 The CLI lists visible templates, requires exactly one matching label and
 sends that template name to the normal VM creation endpoint. Supported
