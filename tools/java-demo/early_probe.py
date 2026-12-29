@@ -22,10 +22,15 @@ fi
 """
 
 
+ID_MARKER = "[test] before JVM, host fork_id="
+LAUNCH = "[init] launching JVM"
+
+
 def instrument(src):
     marker = "# ---- JVM launch"
     if (src.count(marker) != 1 or EARLY in src
-            or not src.index(marker) < src.index("/opt/jdk-21/bin/java $JAVA_OPTS")
+            or src.count(LAUNCH) != 1
+            or not src.index(marker) < src.index(LAUNCH) < src.index("/opt/jdk-21/bin/java $JAVA_OPTS")
             or src.index("nanovm-agent alive after 1s") > src.index(marker)):
         raise ValueError("expected a single pre-JVM insertion point after agent startup")
     return src.replace(marker, EARLY + marker)
@@ -33,7 +38,7 @@ def instrument(src):
 
 def verify(trace):
     ids = re.findall(r"\[test\] before JVM, host fork_id=(\S+)", trace)
-    if len(ids) != 1 or not re.fullmatch("nanovm-fork-[a-f0-9]{32}", ids[0]):
+    if trace.count(ID_MARKER) != 1 or len(ids) != 1 or not re.fullmatch("nanovm-fork-[a-f0-9]{32}", ids[0]):
         raise ValueError("missing or ambiguous host ID before JVM startup")
     callbacks = re.findall(
         r"NANOVM_ENTROPY_PROBE tag=fork=(\S+) provider=(\S+) hex=([0-9a-f]{64})(?=\s|$)",
@@ -42,8 +47,9 @@ def verify(trace):
     if (trace.count("NANOVM_ENTROPY_PROBE tag=fork=") != 2
             or [(i, p) for i, p, _ in callbacks] != [(ids[0], "default"), (ids[0], "sha1prng")]):
         raise ValueError("expected one matching callback for each provider")
-    if not (trace.index("[test] before JVM") < trace.index("NANOVM_ENTROPY_PROBE")
-            and trace.index("[warmup] health 200") < trace.index("NANOVM_PETCLINIC_READY")
+    if not (trace.count(LAUNCH) == 1
+            and trace.index(ID_MARKER) < trace.index(LAUNCH) < trace.index("NANOVM_ENTROPY_PROBE")
+            and trace.index(LAUNCH) < trace.index("[warmup] health 200") < trace.index("NANOVM_PETCLINIC_READY")
             and trace.rindex("NANOVM_ENTROPY_PROBE tag=fork=") < trace.index("NANOVM_PETCLINIC_READY")):
         raise ValueError("unexpected startup or readiness order")
 

@@ -7,6 +7,7 @@ from early_probe import EARLY, instrument, verify
 
 FORK = "nanovm-fork-" + "1" * 32
 TRACE = f"""[test] before JVM, host fork_id={FORK}
+[init] launching JVM via PropertiesLauncher
 NANOVM_ENTROPY_PROBE tag=fork={FORK} provider=default hex={'a' * 64}
 NANOVM_ENTROPY_PROBE tag=fork={FORK} provider=sha1prng hex={'b' * 64}
 [warmup] health 200 after 0s
@@ -71,6 +72,12 @@ if [ "$arrival" = 0 ]; then echo "$id" > fork_id; fi
 
     def test_rejects_late_id_and_premature_readiness(self):
         lines = TRACE.splitlines()
-        for order in [(1, 0, 2, 3, 4), (0, 1, 2, 4, 3), (0, 1, 3, 4, 2)]:
+        for order in [
+            (1, 0, 2, 3, 4, 5),  # ID after launch but before both callbacks
+            (0, 2, 1, 3, 4, 5),  # first callback before launch
+            (0, 1, 2, 3, 5, 4),  # ready before health
+            (0, 1, 2, 4, 5, 3),  # ready before second callback
+            (0, 1, 1, 2, 3, 4, 5),  # ambiguous launch
+        ]:
             with self.assertRaises(ValueError):
                 verify("\n".join(lines[i] for i in order))
