@@ -23,6 +23,7 @@ serde_json.workspace = true
 # default-features = false drops the default TLS backend so the binary stays
 # small; plain HTTP (localhost) is sufficient for local dev.
 reqwest.workspace = true
+regex-lite = "0.1"
 
 [lints]
 workspace = true

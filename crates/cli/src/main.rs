@@ -402,13 +402,31 @@ impl RunArgs {
     }
 }
 
-// This is an exact registry lookup key, never a reference to pull or execute.
+// Distribution name and optional tag grammar. Keep the supplied spelling:
+// the registry label is an exact lookup key, never a reference to pull.
+// https://github.com/distribution/reference/blob/main/regexp.go
+fn valid_repository(input: &str) -> bool {
+    use regex_lite::Regex;
+    use std::sync::LazyLock;
+    static NAME: LazyLock<Regex> = LazyLock::new(|| {
+        let host = r"[a-zA-Z0-9](?:[a-zA-Z0-9-]*[a-zA-Z0-9])?";
+        let part = r"[a-z0-9]+(?:(?:[._]|__|-+)[a-z0-9]+)*";
+        Regex::new(&format!(
+            r"^(?:(?:{host}(?:\.{host})*|\[([0-9a-fA-F:]+)\])(?::[0-9]+)?/)?({part}(?:/{part})*)(?::[a-zA-Z0-9_][a-zA-Z0-9_.-]{{0,127}})?$"
+        )).expect("valid repository syntax")
+    });
+    let Some(parts) = NAME.captures(input) else {
+        return false;
+    };
+    parts[2].len() <= 255
+        && parts
+            .get(1)
+            .is_none_or(|ip| ip.as_str().parse::<std::net::Ipv6Addr>().is_ok())
+}
+
 fn pinned_image(value: &str) -> Result<String, String> {
     if let Some((repository, digest)) = value.split_once("@sha256:") {
-        if !repository.is_empty()
-            && repository
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"./_:-".contains(&b))
+        if valid_repository(repository)
             && digest.len() == 64
             && digest
                 .bytes()
@@ -930,6 +948,39 @@ mod tests {
             &image.replace("app", "other")
         )
         .is_err());
+    }
+
+    #[test]
+    fn image_reference_preserves_valid_names_and_rejects_bad_paths() {
+        for repo in [
+            "[2001:db8::1]:5000/team/app",
+            "[::1]/app",
+            "server:5000/a__b/x---y:v1.2",
+            "team/service",
+            "node:22",
+            "example.org/name:RC_3",
+        ] {
+            let value = format!("{repo}@sha256:{}", "a".repeat(64));
+            assert_eq!(pinned_image(&value).unwrap(), value);
+        }
+        for repo in [
+            "team//app",
+            "team/../app",
+            "/app",
+            "team/app/",
+            "team/UPPER",
+            "team/image:",
+            "team/img___a",
+            "server:bad/team/app",
+            "[:::1]/x",
+            "[::1]noport/x",
+            "user@host/org/app",
+            "https://example.org/app",
+            &"a".repeat(256),
+            &format!("app:{}", "a".repeat(129)),
+        ] {
+            assert!(!valid_repository(repo), "{repo}");
+        }
     }
 
     #[test]

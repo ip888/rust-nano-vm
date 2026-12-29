@@ -162,6 +162,15 @@ to 256 MiB and one vCPU.
 
 ## Select a registered OCI image
 
+Upgrade the control plane first. Its registry loader must accept version 2
+and `GET /v1/templates` must include `rootfs_kind` and `labels` for each
+visible image. A version 1 server cannot resolve this command. Starting
+from the example above, set the top-level `version` to `2`, point `rootfs`
+at the guest archive and set `rootfs_kind` to `initramfs`. Supply both
+`kernel_sha256` and `rootfs_sha256`. For guests requiring a fork
+acknowledgment, use a server with support for `initramfs+fork-hook`
+and select that kind. Restart the control plane after editing the registry.
+
 An operator can label an existing, verified version 2 initramfs template
 with the exact OCI reference used to build its guest. For example, add
 this field to the template, substituting the manifest digest you recorded
