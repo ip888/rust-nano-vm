@@ -40,8 +40,24 @@ pub(super) fn run(options: &Options) -> ExitCode {
             }
         }
     }
-    match linux::cgroup_memory(|reason| eprintln!("WARN Incomplete cgroup memory check ({reason})"))
-    {
+    let mut partial = false;
+    match linux::cgroup_memory(|reason| {
+        partial = true;
+        eprintln!("WARN Incomplete cgroup memory check ({reason})");
+    }) {
+        Ok(Some(mib)) if partial => {
+            let required = linux::required_mib(options.memory_mib);
+            if mib < required {
+                eprintln!(
+                    "FAIL Visible cgroup v2  at most {mib} MiB available, {required} MiB required"
+                );
+                passed = false;
+            } else {
+                eprintln!(
+                    "WARN Visible cgroup v2  at most {mib} MiB available, actual headroom unknown"
+                );
+            }
+        }
         Ok(Some(mib)) => match linux::capacity(mib, options.memory_mib) {
             Ok(detail) => println!("PASS Visible cgroup v2  {detail}"),
             Err(detail) => {
@@ -78,8 +94,12 @@ mod linux {
         Ok(format!("/dev/kvm API {version}"))
     }
 
+    pub(super) fn required_mib(memory: u32) -> u64 {
+        u64::from(memory) + 768
+    }
+
     pub(super) fn capacity(available: u64, memory: u32) -> Result<String, String> {
-        let required = u64::from(memory) + 768;
+        let required = required_mib(memory);
         let detail =
             format!("{available} MiB available, {required} MiB requested including reserve");
         if available < required {
@@ -108,6 +128,7 @@ mod linux {
     fn level_headroom(
         level: &Path,
         read: &impl Fn(&Path) -> std::io::Result<String>,
+        incomplete: &mut Option<String>,
     ) -> Result<Option<u64>, String> {
         let maximum = match read(&level.join("memory.max")) {
             Ok(value) => value,
@@ -127,12 +148,21 @@ mod linux {
             return Ok(None);
         }
         let limit: u64 = maximum.trim().parse().map_err(|_| "invalid memory.max")?;
-        let usage: u64 = read(&level.join("memory.current"))
-            .map_err(|e| format!("cannot read memory.current ({e})"))?
-            .trim()
-            .parse()
-            .map_err(|_| "invalid memory.current")?;
-        Ok(Some(limit.saturating_sub(usage)))
+        let usage = read(&level.join("memory.current"))
+            .map_err(|e| format!("cannot read memory.current ({e})"))
+            .and_then(|text| {
+                text.trim()
+                    .parse::<u64>()
+                    .map_err(|_| "invalid memory.current".into())
+            });
+        match usage {
+            Ok(used) => Ok(Some(limit.saturating_sub(used))),
+            Err(reason) => {
+                // Even at zero usage this level cannot offer more than its hard cap.
+                incomplete.get_or_insert(reason);
+                Ok(Some(limit))
+            }
+        }
     }
 
     fn cgroup_headroom(
@@ -156,7 +186,7 @@ mod linux {
         let mut available: Option<u64> = None;
         let mut incomplete = None;
         for level in relative.ancestors() {
-            match level_headroom(level, &read) {
+            match level_headroom(level, &read, &mut incomplete) {
                 Ok(Some(free)) => available = Some(available.map_or(free, |prior| prior.min(free))),
                 Ok(None) => {}
                 Err(reason) => {
@@ -364,6 +394,33 @@ mod linux {
                 assert!(warned);
                 assert_eq!(free, 1024);
                 assert!(capacity(free, 2048).is_err());
+            }
+        }
+
+        #[test]
+        fn missing_or_invalid_usage_preserves_tighter_leaf_cap() {
+            for missing in [false, true] {
+                let mut warned = false;
+                let upper = cgroup_headroom(
+                    "0::/parent/leaf",
+                    |path| match path.to_str().unwrap() {
+                        "parent/leaf/memory.max" => Ok((512_u64 << 20).to_string()),
+                        "parent/leaf/memory.current" if missing => {
+                            Err(std::io::ErrorKind::NotFound.into())
+                        }
+                        "parent/leaf/memory.current" => Ok("invalid".into()),
+                        "parent/memory.max" => Ok((4096_u64 << 20).to_string()),
+                        "parent/memory.current" => Ok("0".into()),
+                        "memory.max" => Ok("max".into()),
+                        other => panic!("unexpected read {other}"),
+                    },
+                    |reason| warned = reason.contains("memory.current"),
+                )
+                .unwrap()
+                .unwrap();
+                assert!(warned);
+                assert_eq!(upper, 512);
+                assert!(capacity(upper, 384).is_err());
             }
         }
 
