@@ -112,9 +112,14 @@ for await (const frame of nv.execStream(42, { program: "bash", args: ["-c", "for
 
 ### Named templates
 
+The registry returns `public` for shared templates and `org` for templates
+visible only to their owning organization. Older servers omit `rootfs_kind`.
+For `initramfs` and `initramfs+fork-hook`, leave `kernel`, `rootfs`, `cmdline`
+and `snapshot_dir` unset. The server selects the verified boot files.
+
 ```ts
 const templates = await nv.listTemplates();
-for (const t of templates) console.log(t.name, t.description, t.visibility);
+for (const t of templates) console.log(t.name, t.description, t.visibility, t.rootfs_kind);
 
 const vm = await nv.createVm({ template: "python-3.12", memory_mib: 2048 });
 ```

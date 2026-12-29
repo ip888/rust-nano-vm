@@ -381,7 +381,7 @@ export class NanoVM {
    * List the sandbox templates the caller's org can see.
    *
    * A template's `visibility` is either `public` (every org) or
-   * `private` (owning org only). Unknown names and out-of-tenancy names
+   * `org` (owning org only). Unknown names and out-of-tenancy names
    * both resolve to `NotFoundError` from {@link getTemplate}.
    */
   async listTemplates(signal?: AbortSignal): Promise<Template[]> {

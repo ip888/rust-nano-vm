@@ -278,8 +278,26 @@ describe("NanoVM client", () => {
     assert.equal(list[0]!.name, "python-3.12");
     const t = await nv.getTemplate("python-3.12");
     assert.equal(t.default_vcpus, 2);
+    assert.equal(t.rootfs_kind, undefined);
     assert.equal(calls[0]!.url, "http://example/v1/templates");
     assert.equal(calls[1]!.url, "http://example/v1/templates/python-3.12");
+  });
+
+  it("retains org visibility and boot mode in list and get", async () => {
+    for (const kind of ["block", "initramfs", "initramfs+fork-hook"]) {
+      const template = {
+        name: "team", description: "", visibility: "org", rootfs_kind: kind,
+        kernel: "/kernel", rootfs: "/rootfs", cmdline: "",
+      };
+      const { fn } = fakeFetch(({ url }) => jsonResponse(200,
+        url.endsWith("/templates") ? { templates: [template] } : template,
+      ));
+      const nv = new NanoVM({ baseUrl: "http://example", fetch: fn });
+      const item = await nv.getTemplate("team");
+      assert.equal(item.visibility, "org");
+      assert.equal(item.rootfs_kind, kind);
+      assert.deepEqual(await nv.listTemplates(), [item]);
+    }
   });
 
   it("createVm forwards template", async () => {

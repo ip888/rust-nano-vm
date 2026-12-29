@@ -75,12 +75,17 @@ with NanoVM(base_url=URL, api_token=TOKEN) as nv:
 
 ### Named templates
 
+The registry returns `public` for shared templates and `org` for templates
+visible only to their owning organization. Older servers omit `rootfs_kind`.
+For `initramfs` and `initramfs+fork-hook`, leave `kernel`, `rootfs`, `cmdline`
+and `snapshot_dir` unset. The server selects the verified boot files.
+
 ```python
 from nanovm import NanoVM, CreateVmRequest
 
 with NanoVM(base_url=URL, api_token=TOKEN) as nv:
     for t in nv.list_templates():
-        print(t.name, t.description, t.visibility)
+        print(t.name, t.description, t.visibility, t.rootfs_kind)
     vm = nv.create_vm(CreateVmRequest(template="python-3.12", memory_mib=2048))
 ```
 

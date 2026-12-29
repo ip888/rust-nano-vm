@@ -398,7 +398,7 @@ class NanoVM(_BaseClient):
         """List the sandbox templates the caller's org can see.
 
         A template's ``visibility`` is either ``public`` (every org) or
-        ``private`` (owning org only). Unknown names and out-of-tenancy
+        ``org`` (owning org only). Unknown names and out-of-tenancy
         names both return 404 from :meth:`get_template`.
         """
         body = self._request("GET", "/v1/templates")
