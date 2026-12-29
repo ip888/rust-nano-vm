@@ -70,6 +70,21 @@ Field reference:
 | `base_snapshot_id` | no | Reserved for warm templates (phase 2): forks from this snapshot instead of cold-booting. |
 | `labels` | no | Free-form `{string → string}` map surfaced to callers. |
 
+## Initramfs templates
+
+Registry version 1 retains its block-device behavior. Version 2 also
+accepts `"rootfs_kind": "initramfs"`. The default is `"block"`. Older
+servers reject version 2. The registry file loader requires both image
+hashes for an initramfs, even when verification is optional for disks.
+Protect the local files from changes after startup.
+
+With an initramfs template, `rootfs` names the archive to load into memory.
+The server skips the default disk, uses the template kernel and command
+line (default `rdinit=/init`), and supplies a vsock CID if omitted. The
+request must omit `kernel`, `rootfs`, `snapshot_dir` and nonempty `cmdline`.
+The kernel entropy seal stays enabled. See the [Python catalogue](../tools/demo/README.md)
+for the guest clock handshake and an authenticated two-copy example.
+
 ## Tenancy
 
 - `visibility: "public"` templates are readable and launchable by any
@@ -83,7 +98,7 @@ Field reference:
 
 `GET /v1/templates` returns `public ∪ caller-org`.
 
-## Resolution order on `POST /v1/vms`
+## Block template resolution order on `POST /v1/vms`
 
 ```
 1. request.kernel / request.rootfs    (set → wins; "explicit override")

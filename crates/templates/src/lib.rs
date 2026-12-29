@@ -29,7 +29,18 @@ use thiserror::Error;
 /// Current registry file format version. A loader refuses a file
 /// whose `version` it does not know, so old binaries don't silently
 /// ignore a new field.
-pub const REGISTRY_FORMAT_VERSION: u32 = 1;
+pub const REGISTRY_FORMAT_VERSION: u32 = 2;
+
+/// How to present the verified root filesystem to the guest.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RootfsKind {
+    /// Existing virtio block image.
+    #[default]
+    Block,
+    /// Linux early userspace archive loaded with the kernel.
+    Initramfs,
+}
 
 /// Who can see a template.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -66,6 +77,9 @@ pub struct Template {
     pub kernel_sha256: Option<String>,
     /// On-host path to the rootfs image.
     pub rootfs: PathBuf,
+    /// Version 1 registries always use block devices.
+    #[serde(default)]
+    pub rootfs_kind: RootfsKind,
     /// Optional SHA-256 of the rootfs file, lowercase hex.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rootfs_sha256: Option<String>,
@@ -124,6 +138,9 @@ pub enum TemplateError {
         /// The version this binary accepts.
         expected: u32,
     },
+    /// Earlier servers would attach this archive as a block disk.
+    #[error("initramfs templates require registry version 2")]
+    InitramfsVersion,
     /// Two templates declared the same `name`.
     #[error("duplicate template name: {0}")]
     DuplicateName(String),
@@ -214,11 +231,19 @@ impl TemplateRegistry {
     /// Parse a registry file's bytes, with no image verification.
     pub fn from_json_bytes(bytes: &[u8]) -> Result<Self, TemplateError> {
         let file: RegistryFile = serde_json::from_slice(bytes)?;
-        if file.version != REGISTRY_FORMAT_VERSION {
+        if !matches!(file.version, 1 | REGISTRY_FORMAT_VERSION) {
             return Err(TemplateError::UnsupportedVersion {
                 found: file.version,
                 expected: REGISTRY_FORMAT_VERSION,
             });
+        }
+        if file.version == 1
+            && file
+                .templates
+                .iter()
+                .any(|t| t.rootfs_kind == RootfsKind::Initramfs)
+        {
+            return Err(TemplateError::InitramfsVersion);
         }
         Self::from_templates(file.templates)
     }
@@ -238,8 +263,16 @@ impl TemplateRegistry {
     /// Hash every image a template declares and compare to the
     /// template's declared hash. See [`LoadOptions`] for the policy.
     pub fn verify_images(&self, opts: LoadOptions) -> Result<(), TemplateError> {
-        let policy = opts.hash_policy.unwrap_or(HashPolicy::Strict);
         for t in self.by_name.values() {
+            let opts = if t.rootfs_kind == RootfsKind::Initramfs {
+                LoadOptions {
+                    require_hashes: true,
+                    hash_policy: Some(HashPolicy::Strict),
+                }
+            } else {
+                opts
+            };
+            let policy = opts.hash_policy.unwrap_or(HashPolicy::Strict);
             check_one_hash(
                 t,
                 "kernel",
@@ -420,6 +453,38 @@ mod tests {
     use super::*;
     use std::io::Write;
 
+    #[test]
+    fn initramfs_requires_v2_and_verified_images() {
+        let legacy = br#"{"version":1,"templates":[{"name":"old","visibility":"public","kernel":"k","rootfs":"disk"}]}"#;
+        assert_eq!(
+            TemplateRegistry::from_json_bytes(legacy)
+                .unwrap()
+                .lookup("old")
+                .unwrap()
+                .rootfs_kind,
+            RootfsKind::Block
+        );
+        let mut t = pub_tpl("archive", "k", "archive");
+        t.rootfs_kind = RootfsKind::Initramfs;
+        let mut file = RegistryFile {
+            version: 1,
+            templates: vec![t],
+        };
+        assert!(matches!(
+            TemplateRegistry::from_json_bytes(&serde_json::to_vec(&file).unwrap()),
+            Err(TemplateError::InitramfsVersion)
+        ));
+        file.version = 2;
+        let reg = TemplateRegistry::from_json_bytes(&serde_json::to_vec(&file).unwrap()).unwrap();
+        assert!(matches!(
+            reg.verify_images(LoadOptions::default()),
+            Err(TemplateError::HashRequired {
+                which: "kernel",
+                ..
+            })
+        ));
+    }
+
     fn pub_tpl(name: &str, kernel: &str, rootfs: &str) -> Template {
         Template {
             name: name.into(),
@@ -429,6 +494,7 @@ mod tests {
             kernel: PathBuf::from(kernel),
             kernel_sha256: None,
             rootfs: PathBuf::from(rootfs),
+            rootfs_kind: RootfsKind::Block,
             rootfs_sha256: None,
             cmdline: String::new(),
             default_vcpus: None,
