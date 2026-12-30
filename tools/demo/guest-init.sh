@@ -19,8 +19,10 @@ exec </dev/null >/dev/kmsg 2>&1
 $BB hostname nanovm
 echo "127.0.0.1 localhost nanovm" >/etc/hosts
 $BB ip link set lo up
-$BB ip addr add 169.254.0.2/24 dev eth0
-$BB ip link set eth0 up
+if [ ! -e /nanovm/offline ]; then
+    $BB ip addr add 169.254.0.2/24 dev eth0
+    $BB ip link set eth0 up
+fi
 
 # The host refuses to fork a VM whose agent cannot reseed the kernel's
 # random generator, so the agent has to be up before the snapshot.
