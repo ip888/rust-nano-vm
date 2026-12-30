@@ -114,7 +114,6 @@ python3 -B tools/demo/binary.py run "$manifest" "$work/custom" \
 ## Compare and clean up
 
 ```bash
-tools/demo/static-demo.sh go "$work/runtime" "$work/go"
 tools/demo/static-demo.sh rust "$work/runtime" "$work/paired" --compare
 ```
 
