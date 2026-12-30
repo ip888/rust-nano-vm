@@ -35,7 +35,7 @@ def memory_sample(pid):
     return totals
 
 
-def wait(probe, timeout):
+def wait(probe, timeout, error="guest readiness deadline. Inspect server.log"):
     start = now()
     while True:
         try:
@@ -44,7 +44,7 @@ def wait(probe, timeout):
             if isinstance(exc, HTTPError) and exc.code in (401, 403):
                 raise
             if now() - start >= timeout * 1_000_000:
-                raise RuntimeError("guest readiness deadline. Inspect server.log") from exc
+                raise RuntimeError(error) from exc
             time.sleep(0.05)
 
 
@@ -54,6 +54,23 @@ def check_row(row, count, seed, nonces):
     nonce = row["nonce"]
     require(len(nonce) == 32 and nonce != seed and nonce not in nonces, "missing or repeated entropy")
     nonces.add(nonce)
+
+
+def verify_app(api, vm):
+    result = api(f"/vms/{vm}/exec", "POST", {
+        "program": "/nanovm/busybox", "args": ["sh", "-ec",
+            ('p=$(/nanovm/busybox cat /run/nanovm/app.pid); /nanovm/busybox kill -0 "$p"; '
+            '/nanovm/busybox grep -Eq "^Uid:[[:space:]]+65534[[:space:]]+65534" /proc/"$p"/status')],
+        "timeout_ms": 3000})
+    require(result["exit_code"] == 0, "expected live unprivileged guest app")
+
+
+def check_no_ack(api, vm):
+    absent = api(f"/vms/{vm}/exec", "POST", {
+        "program": "/nanovm/busybox", "args": ["sh", "-ec",
+            "[ ! -e /tmp/fork-ack ] && [ ! -L /tmp/fork-ack ]"],
+        "timeout_ms": 3000})
+    require(absent["exit_code"] == 0, "remove stale fork acknowledgment before snapshot")
 
 
 def exercise(api, cfg, args, count, warm, initial):
@@ -79,14 +96,6 @@ def exercise(api, cfg, args, count, warm, initial):
             return wait(lambda: api(f"/vms/{vm}/ports/{port}", raw_http=True), args.timeout)
         return wait(lambda: read(api, vm, "/tmp/" + cfg["ready_file"]), args.timeout)
 
-    def alive(vm):
-        result = api(f"/vms/{vm}/exec", "POST", {
-            "program": "/nanovm/busybox", "args": ["sh", "-ec",
-                ('p=$(/nanovm/busybox cat /run/nanovm/app.pid); /nanovm/busybox kill -0 "$p"; '
-                '/nanovm/busybox grep -Eq "^Uid:[[:space:]]+65534[[:space:]]+65534" /proc/"$p"/status')],
-            "timeout_ms": 3000})
-        require(result["exit_code"] == 0, "expected live unprivileged guest app")
-
     start = now()
     if warm:
         headroom(args.output, memory)
@@ -94,16 +103,12 @@ def exercise(api, cfg, args, count, warm, initial):
         vm = boot()
         row = ready(vm)
         parent_ready = now() - start
-        alive(vm)
+        verify_app(api, vm)
         if args.demo:
             seed = json.loads(row)["seed"]
             check_row(json.loads(row), 0, seed, nonces)
         if cfg["fork_ack"]:
-            absent = api(f"/vms/{vm}/exec", "POST", {
-                "program": "/nanovm/busybox", "args": ["sh", "-ec",
-                    "[ ! -e /tmp/fork-ack ] && [ ! -L /tmp/fork-ack ]"],
-                "timeout_ms": 3000})
-            require(absent["exit_code"] == 0, "remove stale fork acknowledgment before snapshot")
+            check_no_ack(api, vm)
         before = now()
         snapshot = api(f"/vms/{vm}/snapshot", "POST")["id"]
         elapsed = now() - before
@@ -130,7 +135,7 @@ def exercise(api, cfg, args, count, warm, initial):
             vm = boot()
         row = ready(vm)
         sample["ready_us"] = now() - case
-        alive(vm)
+        verify_app(api, vm)
         if args.demo:
             result = json.loads(row)
             if not warm:

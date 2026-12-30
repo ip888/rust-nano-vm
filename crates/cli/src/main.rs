@@ -58,7 +58,7 @@ fn parse_cp_endpoint(s: &str) -> Result<CpEndpoint, String> {
 
 mod analyze;
 
-/// Ephemeral code-execution sandbox microVM for LLM agents.
+/// Prepare and run isolated Linux workloads in microVMs.
 #[derive(Debug, Parser)]
 #[command(name = "nanovm", version, about, long_about = None)]
 struct Cli {
@@ -86,6 +86,12 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
+    /// Try a trusted workload from the Linux x86-64 release. See local --help.
+    #[command(disable_help_flag = true)]
+    Local {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<std::ffi::OsString>,
+    },
     /// Boot a sandbox from a kernel, a named template, a registered image or a snapshot.
     Run(RunArgs),
     /// Execute a command inside an already-running sandbox.
@@ -194,6 +200,51 @@ enum TemplatesAction {
     },
 }
 
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn check_local_bundle() -> std::io::Result<bool> {
+    use std::fs::{metadata, symlink_metadata};
+    use std::os::unix::fs::MetadataExt;
+
+    // Require an explicit working directory containing this same executable.
+    // Never infer a directory of executable helpers from argv[0] or a symlink.
+    let exe = metadata("/proc/self/exe")?;
+    let bundled = symlink_metadata("nanovm")?;
+    let owner = metadata("/proc/self")?.uid();
+    if (exe.dev(), exe.ino()) != (bundled.dev(), bundled.ino()) || bundled.nlink() != 1 {
+        return Ok(false);
+    }
+    for path in [".", "local", "local/session.py", "nanovm"] {
+        let entry = symlink_metadata(path)?;
+        if entry.uid() != owner || entry.mode() & 0o022 != 0 || entry.is_symlink() {
+            return Ok(false);
+        }
+    }
+    Ok(symlink_metadata("local/session.py")?.is_file())
+}
+
+fn local(args: Vec<std::ffi::OsString>) -> ExitCode {
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    {
+        use std::os::unix::process::CommandExt;
+        if check_local_bundle().unwrap_or(false) {
+            // Replace this process so cancellation reaches the session controller.
+            let err = std::process::Command::new("python3")
+                .args(["-I", "-S", "-B"])
+                .arg("local/session.py")
+                .args(args)
+                .env_remove("NANOVM_TOKEN")
+                .env_remove("NANOVM_SERVER")
+                .exec();
+            eprintln!("Cannot launch Python 3.11+ for the local session ({err})");
+            return ExitCode::FAILURE;
+        }
+    }
+    #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+    drop(args);
+    eprintln!("Run ./nanovm local inside your complete Linux x86-64 release directory. Extract privately with umask 077.");
+    ExitCode::FAILURE
+}
+
 fn main() -> ExitCode {
     let cli = Cli::parse();
 
@@ -213,6 +264,7 @@ fn main() -> ExitCode {
     // Local diagnostics must also work without a configured HTTP client.
     let client = std::cell::LazyCell::new(|| Client::new(cli.server, cli.token));
     match cli.command {
+        Command::Local { args } => local(args),
         Command::Run(args) => cmd_run(&client, args),
         Command::Exec { id, argv } => cmd_exec(&client, &id, argv),
         Command::Analyze {
