@@ -19,7 +19,16 @@ fn publish(name: &str, data: &str) {
 }
 
 fn main() {
-    let fixture = fs::read_to_string(std::env::args().nth(1).unwrap()).unwrap();
+    // Ignore argv[0] entirely. Only the explicit benchmark flag enables stdio.
+    let mut options = std::env::args_os().skip(1);
+    let path = options.next().expect("expected fixture path");
+    let stdio = match options.next() {
+        None => false,
+        Some(flag) if flag == "--stdio" => true,
+        _ => panic!("expected --stdio or no flag"),
+    };
+    assert!(options.next().is_none(), "unexpected argument");
+    let fixture = fs::read_to_string(path).unwrap();
     let fixture = fixture.trim();
     assert!(fixture.chars().all(|c| c.is_ascii_alphanumeric()));
     let seed = nonce();
@@ -29,7 +38,7 @@ fn main() {
             nonce()
         )
     };
-    if std::env::args().nth(2).as_deref() == Some("--stdio") {
+    if stdio {
         let mut count = 0;
         for line in io::stdin().lock().lines() {
             match line.unwrap().as_str() {
