@@ -1,0 +1,4 @@
+series,revision,workers,jobs,forks,completed,elapsed_us,flagged,image_sha256,model,parent_ready_us,peak_resident_children,revisions,snapshot_us,sum_cents,min_available_mib,min_disk_mib,max_full_psi_avg10,max_tree_rss_kib,max_tree_pss_kib,guard_elapsed_s,exit_code
+inv1,fe6b1a7d38904e1fd4a95d948354be752022991b,1,6,7,6,6567609,4,7d5ed5c6c05193ec5971a91ae4746fad17a0aaaa1da54a24ba3fd93f1db4745d,stub,1925432,1,1,221382,1012,2119,6072,0.85,147288,135877,7.598,0
+inv2,fe6b1a7d38904e1fd4a95d948354be752022991b,2,6,7,6,6459031,4,7d5ed5c6c05193ec5971a91ae4746fad17a0aaaa1da54a24ba3fd93f1db4745d,stub,1800941,2,1,162285,1012,2333,6048,0.58,104092,98213,7.405,0
+inv4,fe6b1a7d38904e1fd4a95d948354be752022991b,4,6,7,6,5945651,4,7d5ed5c6c05193ec5971a91ae4746fad17a0aaaa1da54a24ba3fd93f1db4745d,stub,1752266,4,1,250445,1012,2155,6032,0.23,125328,102052,7.135,0

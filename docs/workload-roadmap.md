@@ -11,7 +11,12 @@ have separate, workload-specific examples.
 On the [Intel test host](static-intel-2026-12-30.md), fresh processes
 were ready fastest for these tiny tasks. Including snapshot setup, one
 case took longer than a fresh VM boot. Three cases finished sooner than
-three fresh boots. Only those two batch sizes were tested.
+three fresh boots. That comparison tested only those two batch sizes.
+
+A [separate Intel run](mixed-intel-2026-12-30/README.md) verified 50 jobs on
+four templates in sequence, plus two-template batches with up to four
+running guests. A synthetic invoice analysis stage used a deterministic
+model stub and a host ledger. Live model integration remains future work.
 
 ## Planned workload tests
 
