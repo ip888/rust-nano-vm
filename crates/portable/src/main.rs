@@ -3,6 +3,7 @@
 
 mod simulation;
 
+use clap::{Parser, Subcommand};
 use serde_json::{json, Value};
 use simulation::Simulation;
 use std::io::{self, BufRead, Read, Write};
@@ -10,12 +11,46 @@ use std::process::ExitCode;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const STEPS: &str = "prepare, snapshot, scale [--workers 1|2|4], status, stop";
-const HELP: &str = "NanoVM portable simulation — no KVM, isolation or guest code.
-  nanovm-demo run [--workers 1|2|4]   Run a sample from start to cleanup
-  nanovm-demo session                 Type one command per line
-  nanovm-demo doctor                  Show platform and backend
-  nanovm-demo plan [--workers 1|2|4]  Print input for a Linux local session
-Only simulated lifecycle state and a counter are copied. No VM performance data.";
+#[derive(Parser)]
+#[command(
+    name = "nanovm-demo",
+    bin_name = "nanovm-demo",
+    version,
+    about = "Offline lifecycle simulation. No KVM, guest code, isolation or performance data."
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Option<Action>,
+}
+
+#[derive(Subcommand)]
+enum Action {
+    /// Run the sample from start to cleanup (default).
+    Run(Batch),
+    /// Type one lifecycle command per line.
+    Session,
+    /// Show platform, version and backend.
+    Doctor,
+    /// Print input for a Linux local session without executing it.
+    Plan(Batch),
+}
+
+#[derive(clap::Args)]
+struct Batch {
+    /// Number of sequential simulated copies or planned Linux workers.
+    #[arg(long,default_value="1",value_parser=parse_count)]
+    workers: u8,
+}
+
+fn parse_count(s: &str) -> std::result::Result<u8, String> {
+    match s {
+        "1" => Ok(1),
+        "2" => Ok(2),
+        "4" => Ok(4),
+        _ => Err("choose --workers 1, 2 or 4".into()),
+    }
+}
+
 const MAX_LINE: u64 = 128;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -31,7 +66,7 @@ trait ExecutionBackend {
 fn workers(args: &[&str]) -> Result<u8> {
     match args {
         [] => Ok(1),
-        ["--workers", n @ ("1" | "2" | "4")] => Ok(n.parse()?),
+        ["--workers", n] => Ok(parse_count(n)?),
         _ => Err("choose --workers 1, 2 or 4".into()),
     }
 }
@@ -83,36 +118,30 @@ fn session(
 }
 
 fn run() -> Result<()> {
-    // Ignore argv[0] and reject malformed input without a Unicode panic.
-    let args = std::env::args_os()
-        .skip(1)
-        .map(|arg| arg.into_string().map_err(|_| "expected UTF-8 commands"))
-        .collect::<std::result::Result<Vec<_>, _>>()?;
-    let args: Vec<_> = args.iter().map(String::as_str).collect();
     let mut out = io::stdout().lock();
-    match args.as_slice() {
-        ["--version"] => println!("nanovm-demo {VERSION}"),
-        ["--help"] | ["-h"] => println!("{HELP}"),
-        ["doctor"] => emit(
+    let action = Cli::parse()
+        .command
+        .unwrap_or(Action::Run(Batch { workers: 1 }));
+    match action {
+        Action::Doctor => emit(
             &mut out,
             json!({"event":"doctor","os":std::env::consts::OS,
             "arch":std::env::consts::ARCH,"version":VERSION,"uses_kvm":false,"isolation":false}),
         )?,
-        ["plan", rest @ ..] => print!("{}", plan(workers(rest)?)),
-        [] | ["run", ..] | ["session"] => {
+        Action::Plan(batch) => print!("{}", plan(batch.workers)),
+        Action::Run(_) | Action::Session => {
             eprintln!(
                 "SIMULATION • No KVM or isolation. Sequential in-memory copies, no guest code."
             );
             let mut backend = Simulation::default();
-            if args == ["session"] {
+            if let Action::Run(batch) = action {
+                let commands = plan(batch.workers);
+                session(&mut backend, commands.as_bytes(), out)?;
+            } else {
                 eprintln!("{STEPS}. Type cancel to abort. EOF cleans up.");
                 session(&mut backend, io::stdin().lock(), out)?;
-            } else {
-                let commands = plan(workers(args.get(1..).unwrap_or_default())?);
-                session(&mut backend, commands.as_bytes(), out)?;
             }
         }
-        _ => return Err(HELP.into()),
     }
     Ok(())
 }
@@ -145,6 +174,13 @@ mod tests {
         assert_eq!(sim.status()["guests"], 0);
         assert_eq!(sim.status()["snapshots"], 0);
         rows
+    }
+
+    #[test]
+    fn arguments_are_bounded() {
+        assert!(Cli::try_parse_from(["demo", "plan", "--workers", "10"]).is_err());
+        assert!(Cli::try_parse_from(["demo", "run", "--workers", "2"]).is_ok());
+        assert!(Cli::try_parse_from(["demo", "session", "sh"]).is_err());
     }
 
     #[test]

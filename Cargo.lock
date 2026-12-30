@@ -1849,6 +1849,7 @@ dependencies = [
 name = "nanovm-demo"
 version = "0.1.0-rc1"
 dependencies = [
+ "clap",
  "serde_json",
  "vm-core",
  "vm-mock",
