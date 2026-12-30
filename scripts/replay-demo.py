@@ -68,16 +68,27 @@ def documented_run(dist, system, name, digest):
     if invoke(dist, hash_command).split()[0].lower() != digest:
         raise ValueError("native digest mismatch")
     invoke(dist, extract)
-    info = json.loads(invoke(dist / stem, executable + " doctor"))
+    enter = f"cd {stem}\n"
+    info = json.loads(invoke(dist, enter + executable + " doctor"))
     if info["os"] != system or info["backend"] != "simulation" or info["version"] != "0.1.0-rc1":
         raise ValueError("unexpected demo identity")
-    lines = invoke(dist / stem, executable + " run --workers 2")
+    lines = invoke(dist, enter + executable + " run --workers 2")
     rows = [json.loads(line) for line in lines.splitlines()]
     jobs = rows[2]["results"]
     if (len(jobs) != 2 or len({job["fork_id"] for job in jobs}) != 2
             or any(job["counter"] != 1 or job["fixture"] != "WarmSeed" for job in jobs)
             or rows[3]["guests"] or not rows[-1]["cleaned"]):
         raise ValueError("unexpected state or incomplete cleanup")
+    # Check the guide's glob variant with the archive alone in the folder.
+    with tempfile.TemporaryDirectory() as isolated:
+        import shutil
+        shutil.copyfile(dist / name, Path(isolated) / name)
+        glob = "*.zip" if system == "windows" else "*.tar.gz"
+        if invoke(isolated, hash_command.replace(name, glob)).split()[0].lower() != digest:
+            raise ValueError("guide digest mismatch")
+        invoke(isolated, extract.replace(name, "(Get-Item *.zip).Name" if system == "windows" else glob))
+        if not (Path(isolated) / stem / executable[2:]).is_file():
+            raise ValueError("guide extraction failed")
     print("SHELL PASS", system, info["arch"], name, digest)
 
 
