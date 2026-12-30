@@ -138,19 +138,22 @@ def exercise(api, app, memory, args, initial, db):
             start = now()
             vm = api(f"/snapshots/{snapshot}/fork", "POST")["vm"]["id"]
             fork_us = now() - start
-            identity = read(api, vm, "/run/nanovm/fork_id").decode("ascii")
-            require(identity and identity not in identities, "missing or repeated identity")
+            identity = read(api, vm, "/run/nanovm/fork_id").strip().decode("ascii")
+            require(identity.isprintable() and len(identity.split()) == 1 and identity not in identities,
+                    "invalid or repeated identity")
             identities.add(identity)
             sync_clock(api, vm)
             ack = wait(lambda vm=vm: read(api, vm, "/tmp/fork-ack"), 10)
-            require(ack == identity.encode(), "fork acknowledgment mismatch")
+            require(ack.strip() == identity.encode(), "fork acknowledgment mismatch")
             stage = f"analyze-{revision}"
             sample = {"run_id": inv.run_id, "stage_id": stage, "fork_us": fork_us,
                       "ready_us": now() - start}
             # Child-local, single-use correlation only. No external access.
             binding = [inv.run_id, stage, secrets.token_hex(16), identity]
             mode = "omit" if inv == invoices[0] and revision == 0 else "all"
+            # Each guest reads once, only after the final newline is visible.
             payload = (" ".join([*binding, mode, inv.document()]) + "\n").encode()
+            require(payload.count(b"\n") == 1, "expected a single-line request")
             guests.append((vm, binding, payload, sample, start))
 
         live = {row["id"] for row in api("/vms")["vms"]}

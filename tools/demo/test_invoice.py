@@ -76,6 +76,7 @@ class Transport(unittest.TestCase):
         self.active = {}
         self.serial = 0
         self.ack = None
+        self.suffix = ""
         for name in ("headroom", "sync_clock", "memory_sample", "oom_count", "warm"):
             p = patch.object(invoice, name, return_value={"warm": (1, {}), "oom_count": 0}.get(name))
             p.start()
@@ -97,10 +98,15 @@ class Transport(unittest.TestCase):
             del self.active[vm]
         elif path.endswith("/fork_id") or path.endswith("/fork-ack"):
             identity = self.ack if self.ack and path.endswith("/fork-ack") else str(vm)
+            if path.endswith("/fork_id"):
+                identity += self.suffix
             return {"content": list(identity.encode())}
         elif path.endswith("/files") and method == "POST":
             self.assertIsNone(self.active[vm])
-            fields = bytes(body["content"]).decode().split()
+            request = bytes(body["content"])
+            self.assertEqual(request.count(b"\n"), 1)
+            self.assertTrue(request.endswith(b"\n"))
+            fields = request.decode().split()
             result = "2 30 1 1 0" if fields[4] == "omit" else "3 33 0 0 0"
             self.active[vm] = (" ".join(fields[:4]) + " " + result).encode()
             return {"bytes": len(body["content"])}
@@ -120,6 +126,10 @@ class Transport(unittest.TestCase):
         self.assertEqual(result["completed"], 1)
         self.assertFalse(self.active)
         self.assertNotIn("one-use", json.dumps(result) + "".join(self.db.iterdump()))
+
+    def test_newline_terminated_guest_identity(self):
+        self.suffix = "\n"
+        self.assertEqual(self.exercise()["completed"], 1)
 
     def test_ack_before_input(self):
         self.ack = "stale"

@@ -77,7 +77,7 @@ fn main() {
     // Exercise the parser before capture. No request or random state yet.
     assert_eq!(cents("0.10"), Some(10));
     publish("ready", "invoice-v1");
-    let id = receive("/run/nanovm/fork_id");
+    let id = receive("/run/nanovm/fork_id").trim().to_owned();
     assert!(!id.is_empty());
     publish("fork-ack", &id);
     let request = receive("request");
