@@ -184,19 +184,21 @@ def main():
     run_private(args, memory, "initramfs", exercise, initial_oom)
 
 
-def run_private(args, memory, kind, exercise, initial_oom, *, external=None):
+def run_private(args, memory, kind, exercise, initial_oom, *, external=None, templates=None):
     """Use the caller's private, newly created run directory."""
     root = args.output.absolute()
     registry = root / "templates.json"
     cmdline = "console=ttyS0,115200 panic=1 rdinit=/init"
     if getattr(args, "fork_clock", False):
         cmdline += " NANOVM_AGENT_FORK_CLOCK=1"
+    if templates is None:
+        templates = {args.app: (args.kernel, args.archive)}
     registry.write_text(json.dumps({"version": 2, "templates": [{
-        "name": args.app, "visibility": "public", "rootfs_kind": kind,
-        "kernel": str(args.kernel.resolve()), "kernel_sha256": digest(args.kernel),
-        "rootfs": str(args.archive.resolve()), "rootfs_sha256": digest(args.archive),
+        "name": name, "visibility": "public", "rootfs_kind": kind,
+        "kernel": str(kernel.resolve()), "kernel_sha256": digest(kernel),
+        "rootfs": str(archive.resolve()), "rootfs_sha256": digest(archive),
         "cmdline": cmdline
-    }]}, indent=2))
+    } for name, (kernel, archive) in templates.items()]}, indent=2))
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         addr = "127.0.0.1:" + str(sock.getsockname()[1])
