@@ -4,9 +4,11 @@
 
 NanoVM explores how to initialize an application once, capture its warmed state in a Linux/KVM microVM, and restore independent copies on infrastructure developers control. The engine uses Rust, KVM and copy-on-write guest memory.
 
-The first evaluation focus is Java integration testing and CI: measure whether reusing initialized application state reduces setup time without compromising test isolation or correctness. Self-hosted AI environments and production scale-out are additional research directions, not released product guarantees.
+Start with a trusted static Linux amd64 binary, a Java integration test or
+a Python or Node.js catalogue. Measure the full job, including preparation,
+application readiness, isolated work and cleanup, on your own CI runner.
 
-[Java quickstart](docs/java-cold-start-quickstart.md) · [Benchmarks](BENCHMARKS.md) · [Java technology comparison](docs/java-vs-crac-snapstart-leyden.md)
+[Go and Rust quickstart](docs/static-quickstart.md) · [Java quickstart](docs/java-cold-start-quickstart.md) · [Benchmarks](BENCHMARKS.md) · [Java technology comparison](docs/java-vs-crac-snapstart-leyden.md)
 
 ## Current status
 
@@ -15,6 +17,7 @@ The first evaluation focus is Java integration testing and CI: measure whether r
 | Capability | Scope |
 |---|---|
 | KVM snapshot and copy-on-write restore | One vCPU per VM in the reference flow |
+| Static Linux amd64 executables | Go HTTP service and Rust musl file worker with explicit nonsecret fixtures |
 | Spring Petclinic | Oracle JDK 21, in-memory H2, one host |
 | Java fork hook | The reference demo requires matching acknowledgments before serving traffic |
 | REST API, Java SDK and Testcontainers | Portable client tests and an opt-in JUnit 5 catalogue example using the fleet API |
@@ -55,6 +58,7 @@ check alone cannot confirm that the application will boot.
 
 | Goal | Start here | Check |
 |---|---|---|
+| Fork a static binary without Docker | [Go or Rust example](docs/static-quickstart.md) | Three sequential forks, inherited state, fresh entropy and independent outputs |
 | Restore Spring Petclinic | [Java quickstart](docs/java-cold-start-quickstart.md) | Matching fork acknowledgment, readiness and application state |
 | Fork a Python catalogue | [Python instructions](tools/demo/README.md#run-from-the-repository-root) | JVM kernel profile, 384 MiB per VM |
 | Fork a Node.js catalogue | [Node 22 instructions](tools/demo/README.md#node-22-reference) | OCI kernel profile, 640 MiB per VM |
@@ -70,6 +74,9 @@ sample cannot boot with NanoVM's bzImage loader. Use the kernel and
 archive in the selected guide for a real guest.
 
 ## Platform support
+
+Read the [Go and Rust KVM observations](docs/static-intel-2026-12-30.md) for the measured scope.
+See the [compatibility matrix and restore requirements](docs/workload-boundaries.md) before packaging a workload.
 
 The real backend requires Linux x86_64 with VT-x or AMD-V/SVM and usable /dev/kvm. Native macOS, Windows and ARM64 virtualization are not supported by this release. Validate the actual KVM host; no cloud or JDK compatibility certification is implied.
 
