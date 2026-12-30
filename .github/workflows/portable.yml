@@ -49,6 +49,10 @@ jobs:
           set -eu
           test "$RUNNER_ARCH" = "$EXPECT_ARCH"
           rustup target add "$TARGET"
+          # Do not depend on a separately installed Visual C++ runtime.
+          if [[ "$TARGET" == *-windows-msvc ]]; then
+            export RUSTFLAGS="-C target-feature=+crt-static"
+          fi
           cargo test --locked --target "$TARGET" -p nanovm-demo
           cargo build --locked --release --target "$TARGET" -p nanovm-demo
           python -IB scripts/demo-package.py build "$TARGET"
