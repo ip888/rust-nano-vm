@@ -81,6 +81,8 @@ def parse(data):
               "use an unprivileged guest_port")
     else:
         name(cfg["ready_file"])
+        check(cfg["ready_file"] != "fork-ack" and cfg.get("fork_ack") is True,
+              "file readiness requires fork_ack=true and a separate ready file")
     check(type(cfg.setdefault("fork_ack", False)) is bool, "fork_ack must be boolean")
     return cfg
 

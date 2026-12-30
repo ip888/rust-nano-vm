@@ -98,6 +98,12 @@ def exercise(api, cfg, args, count, warm, initial):
         if args.demo:
             seed = json.loads(row)["seed"]
             check_row(json.loads(row), 0, seed, nonces)
+        if cfg["fork_ack"]:
+            absent = api(f"/vms/{vm}/exec", "POST", {
+                "program": "/nanovm/busybox", "args": ["sh", "-ec",
+                    "[ ! -e /tmp/fork-ack ] && [ ! -L /tmp/fork-ack ]"],
+                "timeout_ms": 3000})
+            require(absent["exit_code"] == 0, "remove stale fork acknowledgment before snapshot")
         before = now()
         snapshot = api(f"/vms/{vm}/snapshot", "POST")["id"]
         elapsed = now() - before

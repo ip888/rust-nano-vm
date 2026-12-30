@@ -8,6 +8,7 @@ import signal
 import subprocess
 import tempfile
 import uuid
+from contextlib import suppress
 from pathlib import Path
 
 from binary import check_row, now, require
@@ -24,6 +25,23 @@ def exchange(proc, request):
     proc.stdin.flush()
     require(select.select([proc.stdout], [], [], 20)[0], "example response deadline")
     return json.loads(proc.stdout.readline())
+
+
+def cleanup_container(name):
+    # The CLI may exit before the engine removes its container. Scope any
+    # fallback removal to a unique name and matching ownership label.
+    def owned():
+        return docker("ps", "-aq", "--no-trunc", "--filter", f"name=^/{name}$",
+                      "--filter", f"label=nanovm.trial={name}", capture_output=True,
+                      text=True).stdout.split()
+
+    for container in owned():
+        try:
+            docker("rm", "-f", container)
+        except subprocess.CalledProcessError:
+            if container in owned():
+                raise
+    require(not owned(), "benchmark container survived teardown")
 
 
 def session(command, count, name=None, cwd=None):
@@ -53,12 +71,16 @@ def session(command, count, name=None, cwd=None):
         print(json.dumps({"ready_us": ready, "work": rows, "app_kib": memory,
                               "cleanup_us": now()-end}), flush=True)
     finally:
-        proc.stdout.close()
-        if proc.poll() is None:
-            proc.kill()
-            proc.wait(timeout=5)
+        try:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=5)
+            proc.stdout.close()
+            with suppress(BrokenPipeError):
+                proc.stdin.close()
+        finally:
             if name:
-                docker("rm", "-f", name)
+                cleanup_container(name)
 
 
 def main():
@@ -89,17 +111,21 @@ def main():
             f'ENTRYPOINT {json.dumps(["/app", *options])}\n')
         tag = "nanovm-test-" + uuid.uuid4().hex
         start = now()
-        docker("build", "--network=none", "--pull=false", "-t", tag, str(root))
         try:
+            docker("build", "--network=none", "--pull=false", "-t", tag, str(root))
             print(f"image_build_us={now()-start} cold x3 then one resident container x3", flush=True)
             for count in (1, 1, 1, 3):
                 name = tag + "-" + uuid.uuid4().hex
                 session([*DOCKER, "run", "--rm", "-i", "--name", name, "--pull=never",
+                         "--label", f"nanovm.trial={name}",
                          "--read-only", "--network=none", "--cap-drop=ALL", "--pids-limit=32",
                          "--security-opt=no-new-privileges", "--memory=192m", "--cpus=1", tag],
                         count, name)
         finally:
-            docker("image", "rm", tag)
+            if docker("image", "ls", "-q", tag, capture_output=True).stdout.strip():
+                docker("image", "rm", tag)
+            require(not docker("image", "ls", "-q", tag, capture_output=True).stdout.strip(),
+                    "benchmark image survived teardown")
 
 
 if __name__ == "__main__":

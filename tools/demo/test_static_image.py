@@ -51,7 +51,7 @@ class StaticImage(unittest.TestCase):
         self.fixture = self.root / "one"
         self.fixture.write_bytes(b"fixture")
         self.cfg = {"binary": "app", "args": ["a; echo $HOME", "'\" ", ""],
-                        "fixtures": ["one"], "ready_file": "ready"}
+                        "fixtures": ["one"], "ready_file": "ready", "fork_ack": True}
         self.manifest.write_text(json.dumps(self.cfg))
         self.output = self.root / "out"
         self.bb = self.root / "busybox"
@@ -84,6 +84,13 @@ class StaticImage(unittest.TestCase):
         for user_port in (22, True, 65536):
             with self.assertRaises(ValueError):
                 image.parse(json.dumps({"binary": "test", "guest_port": user_port}))
+
+    def test_file_requires_separate_ack(self):
+        for value in [False, None]:
+            with self.assertRaisesRegex(ValueError, "fork_ack"):
+                image.parse(json.dumps(dict(self.cfg, fork_ack=value)))
+        with self.assertRaisesRegex(ValueError, "separate"):
+            image.parse(json.dumps(dict(self.cfg, ready_file="fork-ack")))
 
     def test_links_and_non_regular_inputs(self):
         self.fixture.unlink()

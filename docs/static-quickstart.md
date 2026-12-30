@@ -91,10 +91,10 @@ python3 -B tools/demo/binary.py run "$manifest" "$work/custom" \
 - Choose exactly one readiness signal. Set `guest_port` to 1024–65535 for
   HTTP via the authenticated loopback API. Bind the service to
   `169.254.0.2` in the guest. No host port is published for the service.
-  Alternatively set `"ready_file": "ready"` and create `/tmp/ready`.
+  Alternatively set both `"ready_file": "ready"` and `"fork_ack": true`, then create `/tmp/ready`.
   File mode leaves the external guest interface down. A ready file is
-  inherited, so add `"fork_ack": true` to require a cooperative post-fork
-  hook. The app must copy the new `/run/nanovm/fork_id` atomically into
+  inherited, so file mode requires a fresh post-fork acknowledgment.
+  HTTP mode can opt into the same check with `"fork_ack": true`. The app must copy the new `/run/nanovm/fork_id` atomically into
   `/tmp/fork-ack` before serving work. Keep this file absent at snapshot.
 - Memory defaults to 256 MiB, range 128–512. Use 1–8 sequential forks.
   `--timeout` sets the probe retry budget in seconds. In-flight API calls
