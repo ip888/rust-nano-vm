@@ -5,6 +5,16 @@ NanoVM is an independent, open-source developer preview. Warm a supported worklo
 once, snapshot it and fork an isolated Linux microVM for each job. A lightweight
 Rust engine uses KVM and copy-on-write guest memory.
 
+## Choose your Quick Start
+
+[Choose your platform](https://nanovm.app/#quick-start) or use a guide below.
+Check the target OS and CPU. Stop if either differs from the archive.
+
+| What you want to do | Download and run |
+|---|---|
+| Run real microVMs | [Linux x86-64 KVM runtime](#quick-start-from-the-linux-download). WSL, Docker or a Linux VM alone cannot guarantee KVM access. |
+| Practice the lifecycle | [Portable demo for Windows, macOS or Linux on x64 and ARM64](docs/portable.md). In-memory simulation only. No application execution, VM isolation or acceleration claims. |
+
 ## Quick Start from the Linux download
 
 Run the bundled Rust worker on your own machine. You need a **Linux x86-64**
@@ -13,7 +23,7 @@ and Python 3.11+ with lzma. Allow 2 GiB each of available RAM and disk.
 Use a writable home directory that allows executables.
 Use a regular user account. No compiler, Docker or checkout required.
 
-This block downloads [v0.0.4-rc2](https://github.com/ip888/rust-nano-vm/releases/tag/v0.0.4-rc2), verifies the archive before extraction
+This block downloads the [Linux x86-64 v0.0.4-rc2 prerelease](https://github.com/ip888/rust-nano-vm/releases/download/v0.0.4-rc2/rust-nano-vm-0.0.4-rc2-x86_64-unknown-linux-gnu.tar.gz), verifies the archive before extraction
 and checks the files inside. Setup downloads and verifies a pinned Debian
 BusyBox package for the guest. The sample runs locally.
 
@@ -98,8 +108,8 @@ in separate Go and Rust trials. See the [Intel report, tested commits and raw ti
 ## Current status
 
 See the [compatibility matrix](docs/workload-boundaries.md) for restore constraints.
-Local OCI packaging is experimental. General OCI images, dynamic ELF, ARM64,
-NanoVM Remote, Web Console and AI orchestration remain research directions.
+Local OCI packaging is experimental. General OCI images, dynamic ELF, ARM64 KVM,
+Web Console and AI orchestration remain research directions.
 
 | Capability | Scope |
 |---|---|
