@@ -1,31 +1,33 @@
 //! Explicit, allocation-only Linux AArch64 KVM probe. See docs/arm64-kvm.md.
 //! No guest RAM, kernel, register payload, device setup or KVM_RUN.
 
+use clap::Parser;
 use std::process::ExitCode;
 
-const USAGE: &str = "arm64_probe --probe (Linux ARM64 only, initializes one temporary vCPU without running guest code)";
+#[derive(Parser)]
+#[command(
+    name = "arm64_probe",
+    bin_name = "arm64_probe",
+    about = "Linux ARM64 KVM initialization check. Does not run guest code."
+)]
+struct Options {
+    /// Initialize one temporary vCPU on this authorized host.
+    #[arg(long, required = true)]
+    probe: bool,
+}
 
 fn main() -> ExitCode {
-    let mut args = std::env::args_os().skip(1);
-    let first = args.next();
-    match (first.as_deref().and_then(|s| s.to_str()), args.next()) {
-        (Some("--help"), None) => {
-            println!("{USAGE}");
+    let Options { probe: true } = Options::parse() else {
+        return ExitCode::from(2);
+    };
+    match probe() {
+        Ok(target) => {
+            println!("Linux ARM64 KVM API 12, initialized vCPU target {target}, resources released. No guest boot or snapshot tested.");
             ExitCode::SUCCESS
         }
-        (Some("--probe"), None) => match probe() {
-            Ok(target) => {
-                println!("Linux ARM64 KVM API 12, initialized vCPU target {target}, resources released. No guest boot or snapshot tested.");
-                ExitCode::SUCCESS
-            }
-            Err(reason) => {
-                eprintln!("ARM64 probe unavailable. {reason}");
-                ExitCode::FAILURE
-            }
-        },
-        _ => {
-            eprintln!("{USAGE}");
-            ExitCode::from(2)
+        Err(reason) => {
+            eprintln!("ARM64 probe unavailable. {reason}");
+            ExitCode::FAILURE
         }
     }
 }
@@ -78,6 +80,18 @@ fn probe() -> Result<u32, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn explicit_opt_in_only() {
+        assert!(Options::try_parse_from(["arm64_probe"]).is_err());
+        assert!(Options::try_parse_from(["--probe"]).is_err());
+        assert!(Options::try_parse_from(["arm64_probe", "--probe", "extra"]).is_err());
+        assert!(
+            Options::try_parse_from(["arm64_probe", "--probe"])
+                .unwrap()
+                .probe
+        );
+    }
 
     #[test]
     fn require_both_extensions_and_api_12() {
