@@ -5,7 +5,50 @@ NanoVM is an independent, open-source developer preview. Warm a supported worklo
 once, snapshot it and fork an isolated Linux microVM for each job. A lightweight
 Rust engine uses KVM and copy-on-write guest memory.
 
-## Binary first QuickStart
+## Quick Start from the Linux download
+
+Run the bundled Rust worker on your own machine. You need a **Linux x86-64**
+host with glibc 2.34+ and libgcc, read/write access to `/dev/kvm`, Bash, curl, tar, sha256sum
+and Python 3.11+ with lzma. Allow 2 GiB each of available RAM and disk.
+Use a writable home directory that allows executables.
+Use a regular user account. No compiler, Docker or checkout required.
+
+This block downloads [v0.0.4-rc2](https://github.com/ip888/rust-nano-vm/releases/tag/v0.0.4-rc2), verifies the archive before extraction
+and checks the files inside. Setup downloads and verifies a pinned Debian
+BusyBox package for the guest. The sample runs locally.
+
+```bash
+(
+  set -eu
+  umask 077
+  cd "$(mktemp -d "$HOME/nanovm.XXXXXXXX")"
+  pkg=rust-nano-vm-0.0.4-rc2-x86_64-unknown-linux-gnu
+  url=https://github.com/ip888/rust-nano-vm/releases/download/v0.0.4-rc2
+  curl --proto '=https' --proto-redir '=https' -fLsS "$url/$pkg.tar.gz" -o bundle.tar.gz
+  echo '4beddae9f9b4b9a737b038d5d4bcd77534baca3b2d778575753bbafc7c65d7b6  bundle.tar.gz' | sha256sum -c -
+  tar xzf bundle.tar.gz
+  cd "$pkg"
+  pwd
+  sha256sum --quiet --strict -c SHA256SUMS
+  ./nanovm local doctor
+  ./nanovm local setup
+  ./nanovm local run
+)
+```
+
+Look for **`"counter": 1`** and a final **`"cleaned": true`** in the JSON
+output with exit code 0. The session removes the guest and snapshot. The
+printed directory contains the reusable bundle. In that directory run
+`./nanovm local run --workers 2` on a host with two available CPUs or
+`./nanovm local session` to reuse a snapshot across batches.
+
+[Bring a trusted static binary](docs/local.md#bring-a-trusted-application)
+or check [troubleshooting](docs/local.md#troubleshooting),
+[host requirements](docs/kvm-host.md), [compatibility](docs/workload-boundaries.md)
+and the [release trial](docs/local-intel.md). Custom apps need an idle,
+snapshot-safe state. The local CLI checks readiness. Verify your own results.
+
+## Binary first QuickStart from source
 
 Start with a **trusted static Linux amd64 ET_EXEC** binary and nonsecret fixtures.
 The Go HTTP service and Rust musl worker each check three sequential restores,
@@ -29,7 +72,7 @@ or try the separate [Java](docs/java-cold-start-quickstart.md),
 
 ## Try a batch or an invoice stage
 
-With Go and the Rust musl target installed, reuse the QuickStart runtime.
+With Go and the Rust musl target installed, reuse the source-build runtime above.
 Use fresh paths and run one command at a time. Check memory and disk between runs.
 
 ```bash
@@ -198,7 +241,7 @@ The KVM feature is opt-in. A green portable CI build does not establish real-KVM
 
 The [workload roadmap](docs/workload-roadmap.md) covers eight use cases,
 their test plans and the remaining compatibility and isolation work.
-Distribution, clean-host setup and private deployment still need validation.
+Wider host coverage and private deployments still need validation.
 
 ## License
 

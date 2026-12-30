@@ -1,4 +1,5 @@
 import Link from "next/link";
+import QuickStart from "./components/QuickStart";
 import GitHubStats from "./components/GitHubStats";
 import styles from "./home.module.css";
 
@@ -7,6 +8,24 @@ export const revalidate = 300;
 const repo = "https://github.com/ip888/rust-nano-vm";
 const file = repo + "/blob/main/";
 const tested = "3e0748b45bbc833377da9fe3b513208aafc85334";
+const release = repo + "/releases/tag/v0.0.4-rc2";
+const local = file + "docs/local.md";
+const install = `(
+  set -eu
+  umask 077
+  cd "$(mktemp -d "$HOME/nanovm.XXXXXXXX")"
+  pkg=rust-nano-vm-0.0.4-rc2-x86_64-unknown-linux-gnu
+  url=https://github.com/ip888/rust-nano-vm/releases/download/v0.0.4-rc2
+  curl --proto '=https' --proto-redir '=https' -fLsS "$url/$pkg.tar.gz" -o bundle.tar.gz
+  echo '4beddae9f9b4b9a737b038d5d4bcd77534baca3b2d778575753bbafc7c65d7b6  bundle.tar.gz' | sha256sum -c -
+  tar xzf bundle.tar.gz
+  cd "$pkg"
+  pwd
+  sha256sum --quiet --strict -c SHA256SUMS
+  ./nanovm local doctor
+  ./nanovm local setup
+  ./nanovm local run
+)`;
 const catalogue = file + "tools/demo/README.md";
 const quickstart = file + "docs/static-quickstart.md";
 const report = repo + "/blob/f8ecc2de832d080702c1d9cec70d5063d588d611/docs/static-intel-2026-12-30.md";
@@ -45,6 +64,7 @@ export default function Home() {
       <header>
         <Link href="/" className={styles.brand}>nano<span>vm</span></Link>
         <nav aria-label="Main">
+          <a href="#quick-start">Quick Start</a>
           <a href="#results">Results</a>
           <a href={file + "README.md"}>README</a>
           <a href={repo}>GitHub ↗</a>
@@ -55,38 +75,54 @@ export default function Home() {
           <div>
             <p className={styles.label}>Our vision · Developer preview</p>
             <h1>Universal Workload <span>Acceleration</span></h1>
-            <p>Warm a workload once. Take a snapshot. Fork an isolated Linux
-              microVM for each job on your own hardware.</p>
-            <p>NanoVM is an independent, open-source Rust project.
-              Its lightweight KVM runtime uses copy-on-write memory.
-              Start with a trusted static binary and adapt the readiness check to your app.</p>
+            <p>Start an application once. Save its ready state and give each test
+              or batch job a fresh Linux microVM on your own hardware.</p>
+            <p>Teams can reuse startup work while keeping each job’s changes
+              separate. NanoVM is an independent, open-source Rust runtime
+              built on Linux KVM.</p>
             <div className={styles.actions}>
-              <a href={quickstart}>Try the binary QuickStart →</a>
+              <a href="#quick-start">Run the sample →</a>
               <a href="#results">See the measurements</a>
             </div>
           </div>
           <Snapshot />
         </section>
 
-        <section aria-labelledby="start">
-          <p className={styles.label}>Binary first / Local build</p>
-          <h2 id="start">Run the Go service or Rust worker</h2>
-          <p>Use a <a href={file + "docs/kvm-host.md"}>Linux x86-64 host</a> with
-            read/write access to <code>/dev/kvm</code>. The binary path takes trusted
-            static Linux amd64 <code>ET_EXEC</code> files and explicit, nonsecret fixtures.
-            It runs without Docker.</p>
-          <p>From a clean checkout, follow the <a href={quickstart}>build steps</a> for
-            the kernel and runtime. You need Rust, Python 3.11+, kernel build tools,
-            several GiB of disk space and Go for the HTTP demo.
-            With <code>$work</code> set in that shell, run either example once.</p>
-          <pre className={styles.commands}><code>{`tools/demo/static-demo.sh go "$work/runtime" "$work/go"
-tools/demo/static-demo.sh rust "$work/runtime" "$work/rust"`}</code></pre>
+        <section id="quick-start" aria-labelledby="start">
+          <p className={styles.label}>Linux x86-64 / Developer preview</p>
+          <h2 id="start">Run your first isolated job</h2>
+          <p>Use the <a href={release}>v0.0.4-rc2 download</a> to try the included
+            Rust worker. No checkout, compilation or Docker required.</p>
+          <p>Use a regular account on a <a href={file + "docs/kvm-host.md"}>Linux KVM host</a> with
+            access to <code>/dev/kvm</code>, glibc 2.34+, libgcc, Bash, curl, tar, sha256sum
+            and Python 3.11+ with lzma. Allow 2 GiB each of free RAM and disk.</p>
+          <p>The commands verify the archive before extraction. Setup fetches
+            a checksum-verified Debian BusyBox package for the guest.</p>
+          <QuickStart commands={install} />
+          <p><strong>What to look for</strong> · A fresh fork ID, <code>&quot;counter&quot;: 1</code> and
+            a final <code>&quot;cleaned&quot;: true</code> with exit code 0. The guest and snapshot
+            are gone. The printed directory holds the reusable bundle.</p>
+          <nav aria-label="Local session guides">
+            <a href={local + "#reuse-a-snapshot"}>Run more workers</a>
+            <a href={local + "#troubleshooting"}>Troubleshooting</a>
+            <a href={file + "docs/local-intel.md"}>Release test results</a>
+          </nav>
+        </section>
+        <section aria-labelledby="adapt">
+          <p className={styles.label}>Compatibility / Advanced guides</p>
+          <h2 id="adapt">Bring your own workload</h2>
+          <p>In the extracted directory, try <code>./nanovm local run --binary ./my-server</code> for
+            a trusted static Linux amd64 <code>ET_EXEC</code> server with a safe
+            HTTP readiness check on port 8080. Keep secrets, live connections
+            and unfinished work out of snapshots.</p>
+          <p>See the <a href={local + "#bring-a-trusted-application"}>application contract</a> or
+            follow the <a href={quickstart}>advanced source build</a> for the separate examples below.</p>
           <div className={styles.columns}>
             <article>
               <h3>Go and Rust</h3>
               <p>Verify three sequential forks per example. Check HTTP responses
                 in Go or a fresh fork acknowledgment and file outputs in Rust.</p>
-              <a href={quickstart + "#supply-your-own-executable"}>Bring a binary ↗</a>
+              <a href={quickstart + "#supply-your-own-executable"}>Static binary guide ↗</a>
             </article>
             <article>
               <h3>Python and Node.js</h3>

@@ -32,12 +32,22 @@ describe("Developer preview", () => {
     expect(html).toContain("/docs/workload-roadmap.md");
   });
 
-  it("leads with the local binary workflow", () => {
+  it("leads with a pinned download and verifies it before extraction", () => {
     expect(html).toContain("Universal Workload");
-    expect(html.indexOf("docs/static-quickstart")).toBeLessThan(html.indexOf("docs/java-cold"));
-    for (const lang of ["go", "rust"]) {
-      expect(html).toContain(`tools/demo/static-demo.sh ${lang}`);
+    expect(html).toContain('id="quick-start"');
+    expect(html).toContain("/releases/tag/v0.0.4-rc2");
+    expect(html).toContain("4beddae9f9b4b9a737b038d5d4bcd77534baca3b2d778575753bbafc7c65d7b6");
+    const commands = ["curl --proto", "sha256sum -c -", "tar xzf", "SHA256SUMS",
+      "./nanovm local doctor", "./nanovm local setup", "./nanovm local run"];
+    let previous = -1;
+    for (const command of commands) {
+      const position = html.indexOf(command);
+      expect(position).toBeGreaterThan(previous);
+      previous = position;
     }
+    expect(html).toContain("docs/local-intel.md");
+    expect(html).toContain("docs/local.md#troubleshooting");
+    expect(previous).toBeLessThan(html.indexOf("docs/static-quickstart"));
   });
 
   it("points readers to the supported examples and canonical site", () => {
