@@ -1,0 +1,52 @@
+name: arm64-probe
+on:
+  pull_request:
+    branches: [main]
+    paths: &sources
+      - ".github/workflows/arm64-probe.yml"
+      - "crates/vm-kvm/Cargo.toml"
+      - "crates/vm-kvm/examples/arm64_probe.rs"
+      - "Cargo.*"
+      - "rust-toolchain.toml"
+  push:
+    branches: [main]
+    paths: *sources
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    name: ARM64 probe checks on ${{ matrix.cpu }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 10
+    strategy:
+      matrix:
+        include:
+          - { runner: ubuntu-24.04-arm, cpu: aarch64 }
+          - { runner: ubuntu-24.04, cpu: x86_64 }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Build and test without guest execution
+        env:
+          CPU: ${{ matrix.cpu }}
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = "$CPU"
+          args=(--locked -p vm-kvm --features arm64-probe --example arm64_probe)
+          cargo clippy "${args[@]}" -- -D warnings
+          cargo test "${args[@]}"
+          cargo build "${args[@]}"
+          exe=target/debug/examples/arm64_probe
+          "$exe" --help
+          rc=0
+          "$exe" --probe extra || rc=$?
+          test "$rc" = 2
+          # No VM creation on hosted runners. Exercise only refusal paths.
+          if [[ "$CPU" = x86_64 || ! -e /dev/kvm ]]; then
+            rc=0
+            "$exe" --probe || rc=$?
+            test "$rc" = 1
+          fi
