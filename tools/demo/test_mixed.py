@@ -39,7 +39,7 @@ class MixedWork(unittest.TestCase):
             elif path == "/snapshots/8/fork":
                 return {"vm": {"id": 12}}
             elif path == "/vms":
-                return {"vms": [{"id": 12}]}
+                return {"vms": [{"id": 12, "state": "running"}, {"id": 13, "state": "created"}]}
             elif path.endswith("/fork_id"):
                 return {"content": list(b"fresh")}
             elif path.endswith("/8080"):
@@ -57,6 +57,19 @@ class MixedWork(unittest.TestCase):
         self.deleted = []
         with patch("mixed.headroom"), patch("mixed.oom_count", return_value=0), patch("mixed.sync_clock"):
             return fleet.invoke(GO, 1, time.monotonic()+2, threading.Event())
+
+    def test_catalogue_work_is_not_polled(self):
+        calls = []
+        def api(path):
+            calls.append(path)
+            if len(calls) == 1:
+                raise HTTPError(path, 502, "lost response", {}, None)
+            self.fail("retried stateful work in the same guest")
+        with self.assertRaises(HTTPError) as error:
+            Fleet(api, None, 0).work(api, 3, dict(GO, template="node"),
+                                     time.monotonic()+1, threading.Event())
+        error.exception.close()
+        self.assertEqual(calls, ["/vms/3/ports/8080"])
 
     def test_one_fresh_guest(self):
         self.assertEqual(self.attempt()["total"], 2750)

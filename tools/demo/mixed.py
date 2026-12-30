@@ -79,6 +79,12 @@ def native(root, job, attempt, deadline, cancel):
     return dict(ready_us=ready-start, first_result_us=end-start, delete_us=now()-end, total=total)
 
 
+def catalogue(row, lang):
+    require(row["app"] == lang and row["rows_in_memory"] == 300000
+            and row["cheapest"] == "product-0", "wrong catalogue")
+    return row
+
+
 def probe(api, vm, lang, deadline, cancel):
     def ready():
         remaining(deadline, cancel)
@@ -87,8 +93,7 @@ def probe(api, vm, lang, deadline, cancel):
         return api(f"/vms/{vm}/ports/8080")
     row = wait(ready, remaining(deadline, cancel))
     if lang in ("python", "node"):
-        require(row["app"] == lang and row["rows_in_memory"] == 300000
-                and row["cheapest"] == "product-0", "wrong catalogue")
+        catalogue(row, lang)
     return row
 
 
@@ -104,6 +109,9 @@ class Fleet:
     def __init__(self, api, args, initial):
         self.api, self.args, self.initial = api, args, initial
         self.lock = threading.Lock()
+        # A fleet list walks VM IDs and looks up each worker. Never delete
+        # a sibling between those two operations.
+        self.inventory = threading.Lock()
         self.seeds, self.snapshots, self.setup = {}, {}, {}
         self.ids, self.nonces = set(), set()
         self.forks = self.active = self.peak = 0
@@ -146,11 +154,12 @@ class Fleet:
                 "path": "/tmp/input", "content": list(payload), "mode": 0o644})
             require(written["bytes"] == len(payload), "incomplete input")
             r = api(f"/vms/{vm}/exec", "POST", {
-                "program": "/nanovm/busybox", "args": ["mv", "/tmp/input", "/tmp/job1"],
+                "program": "/nanovm/busybox", "args": ["mv", "/tmp/input", "/tmp/document1"],
                 "timeout_ms": 3000})
             require(r["exit_code"] == 0, "document submission failed")
             return json.loads(wait(lambda: read(api, vm, "/tmp/out1"), remaining(deadline, cancel)))
-        return probe(api, vm, lang, deadline, cancel)
+        # This GET increments a counter. Do not poll it for a work result.
+        return catalogue(api(f"/vms/{vm}/ports/8080"), lang)
 
     def invoke(self, job, attempt, deadline, cancel):
         lang = job["template"]
@@ -173,7 +182,8 @@ class Fleet:
             self.active += 1
             self.forks += int(warm)
         try:
-            live = {v["id"] for v in api("/vms")["vms"]}
+            with self.inventory:
+                live = {v["id"] for v in api("/vms")["vms"] if v["state"] == "running"}
             require(vm in live and len(live) <= self.args.workers, "unexpected guest inventory")
             with self.lock:
                 self.peak = max(len(live), self.peak)
@@ -214,9 +224,10 @@ class Fleet:
                         self.nonces.add(data["token"])
                     sample["cheapest"] = result["cheapest"]
         finally:
-            before = now()
-            self.api(f"/vms/{vm}", "DELETE")
-            sample["delete_us"] = now()-before
+            with self.inventory:
+                before = now()
+                self.api(f"/vms/{vm}", "DELETE")
+                sample["delete_us"] = now()-before
             with self.lock:
                 self.active -= 1
         return sample

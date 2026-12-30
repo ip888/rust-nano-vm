@@ -71,7 +71,7 @@ private and verify empty snapshot and IPC directories before removing output.
 
 On success, inspect `summary.json`. Results are sorted by job ID. Timing
 values and actual completion order vary. Counts distinguish attempts,
-successful logical jobs, retries, actual forks and the maximum observed VM
+successful logical jobs, retries, actual forks and the maximum observed running VM
 inventory during jobs. The samples do not establish CPU overlap.
 
 - `prepare_us` includes preflight, compilation and packing. `total_us` measures

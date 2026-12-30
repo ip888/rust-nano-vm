@@ -81,13 +81,12 @@ fn main() {
         }
         if std::path::Path::new(&format!("job{}", count + 1)).exists() {
             count += 1;
-            let data = fs::read(format!("job{count}")).unwrap();
-            let result = if data == [1] {
-                row(count)
-            } else {
-                document(row(count), std::str::from_utf8(&data).unwrap())
-            };
-            publish(&format!("out{count}"), &result);
+            publish(&format!("out{count}"), &row(count));
+        } else if count == 0 && std::path::Path::new("document1").exists() {
+            // The host atomically renames the complete mixed input into place.
+            count = 1;
+            let data = fs::read_to_string("document1").unwrap();
+            publish("out1", &document(row(count), &data));
         }
         std::thread::sleep(Duration::from_millis(10));
     }
