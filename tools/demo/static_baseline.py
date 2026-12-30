@@ -26,10 +26,10 @@ def exchange(proc, request):
     return json.loads(proc.stdout.readline())
 
 
-def session(command, count, name=None):
+def session(command, count, name=None, cwd=None):
     start = now()
     proc = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                            text=True, env={"PATH": os.defpath})
+                            text=True, cwd=cwd, env={"PATH": os.defpath, "NANOVM_DEMO_STDIO": "1"})
     rows = []
     try:
         seen = set()
@@ -74,17 +74,19 @@ def main():
         subprocess.run([script, root, args.demo], check=True, timeout=180)
         app = root / ("service" if args.demo == "go" else "worker")
         fixture = root / "fixture.txt"
+        options = ["fixture.txt", "--stdio"] if args.demo == "go" else []
         print(f"build_us={now()-start} native process x3", flush=True)
         for _ in range(3):
-            session([app, fixture, "--stdio"], 1)
+            session([app, *options], 1, cwd=root)
         if not args.docker:
             return
         # The build context is a fresh directory containing only example files.
         app.chmod(0o555)
         fixture.chmod(0o444)
         (root / "Dockerfile").write_text(
-            f"FROM scratch\nCOPY {app.name} /app\nCOPY fixture.txt /fixture\n"
-            'USER 65534:65534\nENTRYPOINT ["/app", "/fixture", "--stdio"]\n')
+            f"FROM scratch\nCOPY {app.name} /app\nCOPY fixture.txt /fixture.txt\n"
+            "ENV NANOVM_DEMO_STDIO=1\nUSER 65534:65534\n"
+            f'ENTRYPOINT {json.dumps(["/app", *options])}\n')
         tag = "nanovm-test-" + uuid.uuid4().hex
         start = now()
         docker("build", "--network=none", "--pull=false", "-t", tag, str(root))

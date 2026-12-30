@@ -19,15 +19,14 @@ fn publish(name: &str, data: &str) {
 }
 
 fn main() {
-    // Ignore argv[0] entirely. Only the explicit benchmark flag enables stdio.
-    let mut options = std::env::args_os().skip(1);
-    let path = options.next().expect("expected fixture path");
-    let stdio = match options.next() {
-        None => false,
-        Some(flag) if flag == "--stdio" => true,
-        _ => panic!("expected --stdio or no flag"),
+    // The benchmark launches the same executable in a private fixture directory.
+    // The guest launcher supplies an empty environment.
+    let stdio = std::env::var_os("NANOVM_DEMO_STDIO").as_deref() == Some("1".as_ref());
+    let path = if stdio {
+        "fixture.txt"
+    } else {
+        "/data/fixture.txt"
     };
-    assert!(options.next().is_none(), "unexpected argument");
     let fixture = fs::read_to_string(path).unwrap();
     let fixture = fixture.trim();
     assert!(fixture.chars().all(|c| c.is_ascii_alphanumeric()));
