@@ -71,9 +71,10 @@ function Linux({ commands }: { commands: string }) {
       </div>
       <p className={styles.digest}>{version} prerelease · SHA-256 <code>{digest}</code></p>
       <h3>1. Verify and extract</h3>
-      <p>For a manual download, open a new private folder containing only the archive and
-        checksum. Compare the digest from <code>sha256sum *.tar.gz</code> with
-        the value above, only if they match run <code>tar -xzf *.tar.gz</code> and enter the extracted folder.</p>
+      <p>Place the archive alone in a new private folder. In that folder run <code>umask 077</code> and
+        compare <code>sha256sum *.tar.gz</code> with the value above. Stop on a mismatch.
+        Run <code>tar -xzf *.tar.gz</code>, enter the extracted folder and
+        run <code>sha256sum --quiet --strict -c SHA256SUMS</code>. Continue only on success.</p>
       <h3>2. Run the included Rust worker</h3>
       <p>Run <code>./nanovm local doctor</code>, <code>./nanovm local setup</code> and <code>./nanovm local run</code> in
         order. Setup downloads and verifies Debian BusyBox. No checkout, compiler or Docker required.</p>
