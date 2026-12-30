@@ -58,6 +58,26 @@ class LocalTests(unittest.TestCase):
                 s.scale(1)
         self.assertEqual(deleted, ["/vms/9"])
 
+    def test_invalid_parent_probe_cannot_be_snapshotted(self):
+        for bad, error, message in [(b"x"*4097, RuntimeError, "4096"), (b"\xff", ValueError, "UTF-8")]:
+            def api(path, method="GET", body=None, **kw):
+                if path.endswith("/snapshot"):
+                    self.fail("invalid readiness allowed a snapshot")
+                return bad if kw.get("raw_http") else {"id": 1}
+
+            s = session.Session(api, {"memory_mib": 192, "guest_port": 8080}, False, None, 0)
+            with patch("session.headroom"), patch("session.oom_count", return_value=0), \
+                    patch("session.sync_clock"), self.assertRaisesRegex(error, message):
+                s.capture()
+
+    def test_server_failure_points_to_available_diagnostics(self):
+        with patch("session.doctor"), patch("session.oom_count"), \
+                patch("session.prepare", return_value={"memory_mib": 192}), \
+                patch("session.run_private", side_effect=RuntimeError("server failed, inspect server.log")), \
+                self.assertRaisesRegex(RuntimeError, "checksums") as caught:
+            session.run(session.parser().parse_args(["run"]), Path("/tmp"))
+        self.assertNotIn("server.log", str(caught.exception))
+
     def test_automatic_session(self):
         events = []
         deleted = []

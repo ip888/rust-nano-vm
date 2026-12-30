@@ -113,11 +113,18 @@ class Session:
 
     def ready(self, api, vm):
         if self.port:
-            data = wait(lambda: api(f"/vms/{vm}/ports/{self.port}", raw_http=True), 15)
+            data = wait(lambda: api(f"/vms/{vm}/ports/{self.port}", raw_http=True), 15,
+                        f"GET / on guest port {self.port} must return HTTP 200 within 15 seconds")
         else:
-            data = wait(lambda: read(api, vm, "/tmp/" + self.cfg["ready_file"]), 15)
+            path = "/tmp/" + self.cfg["ready_file"]
+            data = wait(lambda: read(api, vm, path), 15, f"worker must publish {path} within 15 seconds")
+        require(len(data) <= 4096, "readiness response exceeds 4096 bytes")
+        try:
+            text = data.decode()
+        except UnicodeDecodeError as err:
+            raise ValueError("readiness response must be UTF-8") from err
         verify_app(api, vm)
-        return data
+        return text
 
     def capture(self):
         require(self.snapshot is None, "snapshot already exists. Use scale")
@@ -164,20 +171,21 @@ class Session:
                 self.ids.add(identity)
             sync_clock(api, vm)
             if self.cfg["fork_ack"]:
-                ack = wait(lambda: read(api, vm, "/tmp/fork-ack"), 15)
+                ack = wait(lambda: read(api, vm, "/tmp/fork-ack"), 15,
+                           "worker must write the fresh fork ID to /tmp/fork-ack within 15 seconds")
                 require(ack.strip() == identity, "wrong fork acknowledgment")
             data = self.ready(api, vm)
             ready = now()
             if self.sample:
                 api(f"/vms/{vm}/files", "POST", {"path": "/tmp/job1", "content": [1], "mode": 0o644})
-                row = json.loads(wait(lambda: read(api, vm, "/tmp/out1"), 15))
+                row = json.loads(wait(lambda: read(api, vm, "/tmp/out1"), 15,
+                                      "sample did not publish /tmp/out1. Verify the release checksums"))
                 with self.lock:
                     check_row(row, 1, self.seed, self.nonces)
                 output = {"counter": row["count"], "fixture": row["fixture"]}
             else:
                 output = {"http": 200} if self.port else {"acknowledged": True}
-                require(len(data) <= 4096, "readiness response exceeds 4096 bytes")
-                output["ready"] = data.decode()
+                output["ready"] = data
             return dict(fork_id=identity.decode(), fork_api_us=forked-start, ready_us=ready-start,
                         result_us=now()-start, **output)
         finally:
@@ -231,7 +239,13 @@ def run(args, root):
         emit("prepare", memory_mib=memory, cpus=cpus)
         Session(api, cfg, not (args.binary or args.manifest), root, initial).commands(commands)
 
-    run_private(config, memory, "initramfs", control, initial)
+    try:
+        run_private(config, memory, "initramfs", control, initial)
+    except RuntimeError as err:
+        if "server.log" in str(err) or "server startup failed" in str(err):
+            raise RuntimeError("local server failed. Check release checksums, loopback access "
+                               "and /var/tmp permissions") from err
+        raise
 
 
 def main():

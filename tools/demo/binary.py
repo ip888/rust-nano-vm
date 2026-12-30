@@ -35,7 +35,7 @@ def memory_sample(pid):
     return totals
 
 
-def wait(probe, timeout):
+def wait(probe, timeout, error="guest readiness deadline. Inspect server.log"):
     start = now()
     while True:
         try:
@@ -44,7 +44,7 @@ def wait(probe, timeout):
             if isinstance(exc, HTTPError) and exc.code in (401, 403):
                 raise
             if now() - start >= timeout * 1_000_000:
-                raise RuntimeError("guest readiness deadline. Inspect server.log") from exc
+                raise RuntimeError(error) from exc
             time.sleep(0.05)
 
 
