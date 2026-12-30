@@ -10,6 +10,9 @@ const tested = "3e0748b45bbc833377da9fe3b513208aafc85334";
 const catalogue = file + "tools/demo/README.md";
 const quickstart = file + "docs/static-quickstart.md";
 const report = repo + "/blob/f8ecc2de832d080702c1d9cec70d5063d588d611/docs/static-intel-2026-12-30.md";
+const mixedReport = repo + "/blob/0fd33b56d8fa9e7b29269d80d4e7f0ad9bad464d/docs/mixed-intel-2026-12-30/README.md";
+const batchGuide = repo + "/blob/d36e9192ae53418a59533cdcea0b3a76f9201ccc/docs/mixed-workloads.md";
+const invoiceGuide = repo + "/blob/fe6b1a7d38904e1fd4a95d948354be752022991b/docs/invoice-stages.md";
 const guests = [
   ["Go HTTP", "20.130", "78.088", "94.198"],
   ["Rust worker", "19.816", "65.634", "132.078"],
@@ -108,12 +111,43 @@ tools/demo/static-demo.sh rust "$work/runtime" "$work/rust"`}</code></pre>
             a compatible guest and an application that can safely resume. Reconnect
             external services and refresh identity before accepting work.
             See the <a href={file + "docs/workload-boundaries.md"}>compatibility matrix</a>.</p>
-          <p><strong>Roadmap.</strong> Local OCI packaging is experimental.
+          <p><a href={file + "docs/workload-roadmap.md"}>Workload roadmap</a> · Local OCI packaging is experimental.
             Dynamic executables, general OCI images, ARM64, NanoVM Remote,
             a web console and AI orchestration are planned research.</p>
         </section>
 
-        <section id="results" aria-labelledby="measurements">
+        <section id="results" aria-labelledby="mixed">
+          <p className={styles.label}>Intel KVM / Mixed workloads</p>
+          <h2 id="mixed">50 jobs from four snapshots</h2>
+          <p>One Intel Core i5-5250U laptop ran <strong>one guest at a time</strong>.
+            Each job got a fresh fork. We checked 20 Go quotes, 20 Rust document
+            totals, five Python lookups and five Node.js lookups.</p>
+          <table>
+            <caption>Same 50 inputs · seconds per batch</caption>
+            <thead><tr><th scope="col">Method</th><th scope="col">Setup</th><th scope="col">Total</th></tr></thead>
+            <tbody>
+              <tr><th scope="row">50 forks</th><td>25.619</td><td>33.322</td></tr>
+              <tr><th scope="row">50 fresh boots</th><td>7.013</td><td>117.792</td></tr>
+            </tbody>
+          </table>
+          <p>One run per method. Totals include server setup, execution and cleanup.
+            Fork setup includes warming and snapshotting each application.
+            Both totals exclude builds, packaging and local input preparation.
+            In separate Go and Rust trials, native processes finished fastest
+            and shared the host kernel.</p>
+          <h3>Testing an agent workflow</h3>
+          <p>Six synthetic invoices took seven forks, including one correction.
+            A deterministic parser stood in for the model. The host verified the
+            amounts and recorded each invoice once in SQLite. No live inference
+            or email was involved.</p>
+          <nav aria-label="Mixed workload sources">
+            <a href={mixedReport}>Intel report and raw timings ↗</a>
+            <a href={batchGuide}>Run the mixed queue</a>
+            <a href={invoiceGuide}>Try the invoice stages</a>
+          </nav>
+        </section>
+
+        <section aria-labelledby="measurements">
           <p className={styles.label}>Intel KVM / 30 December 2026</p>
           <h2 id="measurements">When can a fork do useful work?</h2>
           <p>One run per example on an Intel Core i5-5250U with 7,835 MiB RAM.
