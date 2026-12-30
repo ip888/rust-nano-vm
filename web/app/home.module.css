@@ -42,7 +42,7 @@
   text-transform: uppercase;
   letter-spacing: .09em;
 }
-.home .hero { display: grid; align-items: center; grid-template-columns: 1.23fr 1fr; gap: 5%; padding-block: 7rem; }
+.home .hero { display: grid; align-items: center; grid-template-columns: minmax(0, 1.23fr) minmax(0, 1fr); gap: 5%; padding-block: clamp(3rem, 6vw, 5rem); }
 .hero > div > p:not(.label) { font-size: 1.12rem; max-width: 50ch; }
 .actions { margin-top: 2rem; gap: .8rem; }
 .actions a { padding: .78rem 1rem; border-radius: .45rem; border: 1px solid var(--color-accent); color: var(--color-fg); font-weight: 600; }
@@ -71,6 +71,16 @@
 .columns article { background: var(--color-bg-elev); padding: 1.5rem; border-radius: 1rem; border: 1px solid var(--color-border); }
 .columns article h3 { margin-top: 0; }
 .columns nav { gap: .65rem; }
+.commands {
+  color: var(--color-fg);
+  background: var(--color-panel);
+  border-left: .25rem solid var(--color-accent);
+  padding: 1.2rem;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font-size: .9rem;
+  line-height: 1.9;
+}
 .home thead { background: var(--color-panel); }
 .home table { background: var(--color-bg-elev); width: 100%; margin: 2.5rem 0 1rem; color: var(--color-fg); }
 .home caption { text-align: left; color: var(--color-accent); margin-bottom: .6rem; }
@@ -81,7 +91,7 @@
 .commit { font-size: .9rem; overflow-wrap: anywhere; }
 .commit a { font-family: ui-monospace, monospace; }
 @media (max-width: 900px) {
-  .home .hero, .columns { grid-template-columns: 1fr; gap: 2rem; }
+  .home .hero, .columns { grid-template-columns: minmax(0, 1fr); gap: 2rem; }
   .home .hero { padding-block: 3rem; }
   .home h1 { font-size: clamp(2.2rem, 10vw, 4.25rem); }
   .diagram { max-width: 32rem; }

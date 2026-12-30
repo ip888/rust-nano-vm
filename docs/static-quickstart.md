@@ -27,13 +27,15 @@ mkdir "$work/kernel"
 cp tools/kernel/build-tiny-kernel.sh tools/kernel/*.fragment "$work/kernel/"
 KERNEL_JOBS=1 KERNEL_PROFILE=oci "$work/kernel/build-tiny-kernel.sh"
 tools/demo/build-static-runtime.sh "$work/runtime" "$work/kernel/cache/bzImage-oci"
-tools/demo/static-demo.sh go "$work/runtime" "$work/go"
 ```
 
-Use `rust` in place of `go` to skip the Go dependency. To try Rust in the
-same shell after Go, run the following.
+## Run an example
+
+In the same shell, run either command or both. The Rust demo does not require Go.
+Use a fresh output directory each time.
 
 ```bash
+tools/demo/static-demo.sh go "$work/runtime" "$work/go"
 tools/demo/static-demo.sh rust "$work/runtime" "$work/rust"
 ```
 
@@ -112,6 +114,7 @@ python3 -B tools/demo/binary.py run "$manifest" "$work/custom" \
 ## Compare and clean up
 
 ```bash
+tools/demo/static-demo.sh go "$work/runtime" "$work/go"
 tools/demo/static-demo.sh rust "$work/runtime" "$work/paired" --compare
 ```
 

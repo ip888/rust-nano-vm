@@ -1,18 +1,37 @@
-# rust-nano-vm
+# NanoVM · Universal Workload Acceleration
 
-**NanoVM — open-source application snapshot and execution runtime (developer preview).**
+**Our vision is a language-neutral way to reuse application startup work on your own hardware.**
+NanoVM is an independent, open-source developer preview. Warm a supported workload
+once, snapshot it and fork an isolated Linux microVM for each job. A lightweight
+Rust engine uses KVM and copy-on-write guest memory.
 
-NanoVM explores how to initialize an application once, capture its warmed state in a Linux/KVM microVM, and restore independent copies on infrastructure developers control. The engine uses Rust, KVM and copy-on-write guest memory.
+## Binary first QuickStart
 
-Start with a trusted static Linux amd64 binary, a Java integration test or
-a Python or Node.js catalogue. Measure the full job, including preparation,
-application readiness, isolated work and cleanup, on your own CI runner.
+Start with a **trusted static Linux amd64 ET_EXEC** binary and nonsecret fixtures.
+The Go HTTP service and Rust musl worker each check three sequential restores,
+fresh identity, independent counters and cleanup. No Docker required for this path.
 
-[Go and Rust quickstart](docs/static-quickstart.md) · [Java quickstart](docs/java-cold-start-quickstart.md) · [Benchmarks](BENCHMARKS.md) · [Java technology comparison](docs/java-vs-crac-snapstart-leyden.md)
+Follow the [local build steps](docs/static-quickstart.md#build-once) in a clean
+checkout on Linux x86-64 with read/write access to `/dev/kvm`. You need the Rust
+toolchain, Python 3.11+, kernel build dependencies, several GiB of free disk and
+Go for the Go example. After building the kernel and runtime, use the same shell
+and its `$work` directory. Choose either command with a fresh output path.
+
+```bash
+tools/demo/static-demo.sh go "$work/runtime" "$work/go"
+tools/demo/static-demo.sh rust "$work/runtime" "$work/rust"
+```
+
+[Bring your own executable](docs/static-quickstart.md#supply-your-own-executable)
+or try the separate [Java](docs/java-cold-start-quickstart.md),
+[Python](tools/demo/README.md#run-from-the-repository-root) and
+[Node.js](tools/demo/README.md#node-22-reference) examples.
 
 ## Current status
 
-[See the Intel KVM acceptance record](docs/intel-kvm-acceptance.md) for the exact integration commit, commands, timings, test scope and remaining limitations. Run the [Java quickstart](docs/java-cold-start-quickstart.md) on Linux x86_64 with KVM.
+See the [compatibility matrix](docs/workload-boundaries.md) for restore constraints.
+Local OCI packaging is experimental. General OCI images, dynamic ELF, ARM64,
+NanoVM Remote, Web Console and AI orchestration remain research directions.
 
 | Capability | Scope |
 |---|---|
@@ -35,12 +54,24 @@ CRaC, AWS Lambda SnapStart, GraalVM Native Image and other microVM solutions add
 
 ## Measuring performance
 
+The [Intel KVM report](docs/static-intel-2026-12-30.md) records three sequential
+restores per static example at [3e0748b](https://github.com/ip888/rust-nano-vm/commit/3e0748b45bbc833377da9fe3b513208aafc85334).
+Internal restore excludes probes. Readiness and first work both start at the fork
+request. The snapshot batch including warm setup and cleanup took longer than
+fresh boot for one case and less time for three. Two was unmeasured. Native
+processes started fastest for these tiny fixtures and share the host kernel.
+
 Measure startup, snapshot creation, first restore and subsequent restores separately.
 The [Intel acceptance record](docs/intel-kvm-acceptance.md) distinguishes a successful
 Java hook acknowledgment, the readiness file and the first response from Petclinic.
 [Historical benchmarks](BENCHMARKS.md) use different configurations and timing boundaries.
 
-## Start here
+[Share a non-sensitive workload](https://github.com/ip888/rust-nano-vm/issues)
+or contribute an adapter or integration test. See [nanovm.app](https://nanovm.app)
+for the measured examples and [Java comparison](docs/java-vs-crac-snapstart-leyden.md)
+for JVM-specific options.
+
+## Build and test the workspace
 
 ```sh
 cargo build --workspace --locked

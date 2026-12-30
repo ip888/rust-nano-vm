@@ -8,13 +8,22 @@ vi.mock("./components/GitHubStats", () => ({ default: () => null }));
 describe("Developer preview", () => {
   const html = renderToStaticMarkup(<Home />);
   it("keeps the evidence attached to its revision and timing boundaries", () => {
-    expect(html).toContain("/commit/f0bdf7aacc8ab103d5966285e988658472c5d613");
+    expect(html).toContain("/commit/3e0748b45bbc833377da9fe3b513208aafc85334");
+    expect(html).toContain("/docs/static-intel-2026-12-30.md");
     expect(html).toContain("/docs/intel-kvm-acceptance-2026-12-29.md");
-    expect(html).toContain("worker spans exclude HTTP probes");
-    expect(html).toMatch(/4\.661877.*0\.490066.*0\.113473/);
-    expect(html).toContain("cumulative seconds");
-    expect(html).toContain("Memory pressure");
-    expect(html).toContain("before client correction");
+    expect(html).toMatch(/20\.130.*78\.088.*94\.198/);
+    expect(html).toMatch(/19\.816.*65\.634.*132\.078/);
+    expect(html).toContain("internal worker only");
+    expect(html).toContain("both start at the fork request");
+    expect(html).toContain("Native processes started fastest");
+  });
+
+  it("leads with the local binary workflow", () => {
+    expect(html).toContain("Universal Workload");
+    expect(html.indexOf("docs/static-quickstart")).toBeLessThan(html.indexOf("docs/java-cold"));
+    for (const lang of ["go", "rust"]) {
+      expect(html).toContain(`tools/demo/static-demo.sh ${lang}`);
+    }
   });
 
   it("points readers to the supported examples and canonical site", () => {
