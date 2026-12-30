@@ -32,6 +32,19 @@ describe("Developer preview", () => {
     expect(html).toContain("/docs/workload-roadmap.md");
   });
 
+  it("offers manual choices and pins the KVM download, checksum, source and inventory", () => {
+    const base = "/releases/download/v0.0.4-rc2/rust-nano-vm-0.0.4-rc2-x86_64-unknown-linux-gnu";
+    for (const suffix of [".tar.gz", ".tar.gz.sha256", ".spdx.json"]) {
+      expect(html).toContain(base + suffix + '"');
+    }
+    expect(html).toContain("/tree/v0.0.4-rc2");
+    expect(html.match(/<option /g)).toHaveLength(7);
+    expect(html).toContain("Windows · ARM64");
+    expect(html).toContain("macOS · Apple Silicon");
+    expect(html).toContain("macOS · Intel");
+    expect(html).toContain("Linux · ARM64");
+  });
+
   it("leads with a pinned download and verifies it before extraction", () => {
     expect(html).toContain("Universal Workload");
     expect(html).toContain('id="quick-start"');

@@ -1,5 +1,5 @@
 import Link from "next/link";
-import QuickStart from "./components/QuickStart";
+import Download from "./components/Download";
 import GitHubStats from "./components/GitHubStats";
 import styles from "./home.module.css";
 
@@ -8,7 +8,6 @@ export const revalidate = 300;
 const repo = "https://github.com/ip888/rust-nano-vm";
 const file = repo + "/blob/main/";
 const tested = "3e0748b45bbc833377da9fe3b513208aafc85334";
-const release = repo + "/releases/tag/v0.0.4-rc2";
 const local = file + "docs/local.md";
 const install = `(
   set -eu
@@ -64,7 +63,7 @@ export default function Home() {
       <header>
         <Link href="/" className={styles.brand}>nano<span>vm</span></Link>
         <nav aria-label="Main">
-          <a href="#quick-start">Quick Start</a>
+          <a href="#quick-start">Download</a>
           <a href="#results">Results</a>
           <a href={file + "README.md"}>README</a>
           <a href={repo}>GitHub ↗</a>
@@ -81,7 +80,7 @@ export default function Home() {
               separate. NanoVM is an independent, open-source Rust runtime
               built on Linux KVM.</p>
             <div className={styles.actions}>
-              <a href="#quick-start">Run the sample →</a>
+              <a href="#quick-start">Download NanoVM →</a>
               <a href="#results">See the measurements</a>
             </div>
           </div>
@@ -89,29 +88,14 @@ export default function Home() {
         </section>
 
         <section id="quick-start" aria-labelledby="start">
-          <p className={styles.label}>Linux x86-64 / Developer preview</p>
-          <h2 id="start">Run your first isolated job</h2>
-          <p>Use the <a href={release}>v0.0.4-rc2 download</a> to try the included
-            Rust worker. No checkout, compilation or Docker required.</p>
-          <p>Use a regular account on a <a href={file + "docs/kvm-host.md"}>Linux KVM host</a> with
-            access to <code>/dev/kvm</code>, glibc 2.34+, libgcc, Bash, curl, tar, sha256sum
-            and Python 3.11+ with lzma. Allow 2 GiB each of free RAM and disk.</p>
-          <p>The commands verify the archive before extraction. Setup fetches
-            a checksum-verified Debian BusyBox package for the guest.</p>
-          <QuickStart commands={install} />
-          <p><strong>What to look for</strong> · A fresh fork ID, <code>&quot;counter&quot;: 1</code> and
-            a final <code>&quot;cleaned&quot;: true</code> with exit code 0. The guest and snapshot
-            are gone. The printed directory holds the reusable bundle.</p>
-          <nav aria-label="Local session guides">
-            <a href={local + "#reuse-a-snapshot"}>Run more workers</a>
-            <a href={local + "#troubleshooting"}>Troubleshooting</a>
-            <a href={file + "docs/local-intel.md"}>Release test results</a>
-          </nav>
+          <p className={styles.label}>Quick Start / Developer preview</p>
+          <h2 id="start">Download NanoVM</h2>
+          <Download commands={install} />
         </section>
         <section aria-labelledby="adapt">
           <p className={styles.label}>Compatibility / Advanced guides</p>
           <h2 id="adapt">Bring your own workload</h2>
-          <p>In the extracted directory, try <code>./nanovm local run --binary ./my-server</code> for
+          <p>In the Linux x86-64 KVM bundle, try <code>./nanovm local run --binary ./my-server</code> for
             a trusted static Linux amd64 <code>ET_EXEC</code> server with a safe
             HTTP readiness check on port 8080. Keep secrets, live connections
             and unfinished work out of snapshots.</p>
