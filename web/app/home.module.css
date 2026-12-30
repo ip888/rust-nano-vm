@@ -120,3 +120,11 @@
 .install button:hover { background: var(--color-hover); }
 .install code { user-select: all; }
 .home p code { overflow-wrap: anywhere; }
+
+.chooser { display: grid; gap: .55rem; max-width: 32rem; font-weight: 600; color: var(--color-fg); margin-bottom: .8rem; }
+.chooser select { width: 100%; padding: .8rem .7rem; background: var(--color-bg-elev); border: 1px solid var(--color-accent); border-radius: .45rem; cursor: pointer; }
+.home .digest { font-size: .9rem; margin-top: .8rem; }
+.digest code { display: block; user-select: all; }
+.notice { border-left: .25rem solid var(--color-accent); padding: 1.1rem; background: var(--color-panel); }
+.notice p { margin: .6rem 0 0; }
+.home nav[aria-label="Developer downloads"] { border-top: 1px solid var(--color-border); padding-top: 1.3rem; margin-top: 1.3rem; }

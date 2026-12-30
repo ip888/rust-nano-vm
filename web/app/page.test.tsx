@@ -32,6 +32,19 @@ describe("Developer preview", () => {
     expect(html).toContain("/docs/workload-roadmap.md");
   });
 
+  it("offers manual choices and pins the KVM download, checksum, source and inventory", () => {
+    const base = "/releases/download/v0.0.4-rc2/rust-nano-vm-0.0.4-rc2-x86_64-unknown-linux-gnu";
+    for (const suffix of [".tar.gz", ".tar.gz.sha256", ".spdx.json"]) {
+      expect(html).toContain(base + suffix + '"');
+    }
+    expect(html).toContain("/tree/v0.0.4-rc2");
+    expect(html.match(/<option /g)).toHaveLength(7);
+    expect(html).toContain("Windows · ARM64");
+    expect(html).toContain("macOS · Apple Silicon");
+    expect(html).toContain("macOS · Intel");
+    expect(html).toContain("Linux · ARM64");
+  });
+
   it("leads with a pinned download and verifies it before extraction", () => {
     expect(html).toContain("Universal Workload");
     expect(html).toContain('id="quick-start"');
@@ -39,15 +52,17 @@ describe("Developer preview", () => {
     expect(html).toContain("4beddae9f9b4b9a737b038d5d4bcd77534baca3b2d778575753bbafc7c65d7b6");
     const commands = ["curl --proto", "sha256sum -c -", "tar xzf", "SHA256SUMS",
       "./nanovm local doctor", "./nanovm local setup", "./nanovm local run"];
+    const block = html.match(/<pre[^>]*><code>([^<]+)<\/code><\/pre>/)?.[1] ?? "";
+    expect(block).toContain("4beddae9f9b4b9a737b038d5d4bcd77534baca3b2d778575753bbafc7c65d7b6");
     let previous = -1;
     for (const command of commands) {
-      const position = html.indexOf(command);
+      const position = block.indexOf(command);
       expect(position).toBeGreaterThan(previous);
       previous = position;
     }
     expect(html).toContain("docs/local-intel.md");
     expect(html).toContain("docs/local.md#troubleshooting");
-    expect(previous).toBeLessThan(html.indexOf("docs/static-quickstart"));
+    expect(html.indexOf(block) + previous).toBeLessThan(html.indexOf("docs/static-quickstart"));
   });
 
   it("points readers to the supported examples and canonical site", () => {
