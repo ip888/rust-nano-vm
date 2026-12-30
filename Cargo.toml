@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/vm-core",
     "crates/vm-mock",
+    "crates/portable",
     "crates/vm-kvm",
     "crates/virtio-fs",
     "crates/virtio-net",
