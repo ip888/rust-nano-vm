@@ -83,7 +83,11 @@ fn session(
 }
 
 fn run() -> Result<()> {
-    let args: Vec<_> = std::env::args().skip(1).collect();
+    // Ignore argv[0] and reject malformed input without a Unicode panic.
+    let args = std::env::args_os()
+        .skip(1)
+        .map(|arg| arg.into_string().map_err(|_| "expected UTF-8 commands"))
+        .collect::<std::result::Result<Vec<_>, _>>()?;
     let args: Vec<_> = args.iter().map(String::as_str).collect();
     let mut out = io::stdout().lock();
     match args.as_slice() {

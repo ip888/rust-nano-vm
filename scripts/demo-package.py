@@ -7,6 +7,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 from pathlib import Path
 
 VERSION = "0.1.0-rc1"
@@ -75,12 +76,16 @@ def replay(archive, base, exe, system, arch):
         # Force a process interruption after an acknowledged snapshot.
         with subprocess.Popen([str(binary), "session"], cwd=folder, env=env, text=True,
                               stdin=subprocess.PIPE, stdout=subprocess.PIPE) as proc:
+            deadline = threading.Timer(15, proc.kill)
+            deadline.start()
             try:
                 proc.stdin.write("prepare\nsnapshot\n")
                 proc.stdin.flush()
                 for event in ("prepare", "snapshot"):
                     assert json.loads(proc.stdout.readline())["event"] == event
             finally:
+                deadline.cancel()
+                deadline.join()
                 proc.terminate()
                 proc.wait(timeout=10)
             assert proc.returncode != 0 and set(root.rglob("*")) == before
