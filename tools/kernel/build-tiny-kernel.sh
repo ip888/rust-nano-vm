@@ -223,7 +223,7 @@ if ! newer_than_fragments .config; then
 fi
 
 # ----------------------------------------------------------------------
-# Step 4: build. -j defaults to nproc; override with MAKEFLAGS.
+# Step 4: build. Set KERNEL_JOBS=1 on memory-constrained hosts.
 #
 # We force `-std=gnu11` onto the compiler binary itself. Linux 6.12
 # predates the kernel's C23 readiness, and modern toolchains (GCC 15,
@@ -238,7 +238,9 @@ fi
 # ----------------------------------------------------------------------
 readonly CC_BASE="${CC:-gcc}"
 echo "${LOG_TAG}: building bzImage (CC=\"${CC_BASE} -std=gnu11\")"
-make CC="${CC_BASE} -std=gnu11" -j"$(nproc 2>/dev/null || echo 2)" bzImage
+jobs="${KERNEL_JOBS:-$(nproc 2>/dev/null || echo 2)}"
+[[ "$jobs" =~ ^[1-9][0-9]*$ ]] || { echo "expected positive KERNEL_JOBS" >&2; exit 2; }
+make CC="${CC_BASE} -std=gnu11" -j"$jobs" bzImage
 
 # ----------------------------------------------------------------------
 # Step 5: make the result easy for the test harness to find.
