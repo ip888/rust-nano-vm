@@ -106,3 +106,17 @@
   .home td { font-size: clamp(.64rem, 3.35vw, .9rem); }
   .copies { font-size: clamp(.68rem, 3.2vw, .92rem); }
 }
+
+.install { margin: 1.5rem 0; }
+.install > div { display: flex; gap: 1rem; align-items: center; flex-wrap: wrap; margin-bottom: .75rem; }
+.install button {
+  padding: .65rem 1rem;
+  border-radius: .45rem;
+  background: var(--color-accent);
+  color: white;
+  font-weight: 600;
+  cursor: pointer;
+}
+.install button:hover { background: var(--color-hover); }
+.install code { user-select: all; }
+.home p code { overflow-wrap: anywhere; }

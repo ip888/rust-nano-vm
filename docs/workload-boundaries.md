@@ -5,6 +5,11 @@ A snapshot includes guest memory and machine state. A remote system's state
 does not roll back with the VM. Treat every external resource as a separate
 lifecycle decision.
 
+The [downloadable Quick Start](../README.md#quick-start-from-the-linux-download)
+runs the bundled Rust worker. The [local CLI](local.md) also accepts
+trusted binaries or manifests on the same static Linux amd64 path.
+Use the separate example guides for managed runtimes.
+
 ## Compatibility matrix
 
 | Input | Current route | Acceptance boundary |

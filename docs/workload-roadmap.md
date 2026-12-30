@@ -2,8 +2,9 @@
 
 ## Verified developer preview
 
-Start with the [binary QuickStart](static-quickstart.md) on Linux x86-64
-KVM. Build locally and supply a trusted, self-contained static Linux amd64
+Start with the [verified download](../README.md#quick-start-from-the-linux-download)
+on Linux x86-64 KVM. The [advanced source build](static-quickstart.md) also
+accepts a trusted, self-contained static Linux amd64
 `ET_EXEC` binary. The Go HTTP service and Rust musl worker each passed
 three sequential restores without Docker. [Java, Python and Node.js](intel-kvm-acceptance-2026-12-29.md)
 have separate, workload-specific examples.
@@ -58,12 +59,11 @@ batches by wall clock. Use [`nanovm analyze`](analyze.md) for sequential pairs.
 
 ## Distribution and platform gates
 
-- **Runtime bundle.** Extend [release staging](../scripts/stage-kvm-runtime.sh)
-  with a matched kernel alongside the CLI, control plane, worker, jailer
-  and agent. Verify signatures, checksums, provenance, SBOM and redistribution
-  terms for each version. On a clean host, verify the whole path from
-  `doctor` to packing, boot, snapshot, fork and cleanup. Test bad inputs,
-  resource refusal and cancellation.
+- **Runtime bundle.** The [Intel trial](local-intel.md) covers a clean
+  download through cleanup on one existing KVM host. Repeat on fresh hosts
+  with different distributions, kernel versions and CPU models. Verify the
+  published checksums and SBOM for each release. Add release archive
+  signatures and repeat failure and interruption tests before wider use.
 - **Dynamic ELF and OCI.** Resolve the loader and libraries inside a pinned
   root filesystem without executing submitted code on the host. Pin OCI
   manifests by platform and digest. Apply layer order, whiteouts and launch

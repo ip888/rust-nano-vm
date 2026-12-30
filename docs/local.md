@@ -1,12 +1,13 @@
 # Local KVM sessions
 
-Use a complete Linux x86-64 bundle containing this file. Earlier archives
+Start with the [verified download](../README.md#quick-start-from-the-linux-download)
+or follow these steps with an existing Linux x86-64 bundle containing this file. Earlier archives
 without `local/session.py` cannot run these commands. Verify the archive
 and checksum from a trusted release before extraction. Work as a regular
 user. Extract with `umask 077` in a private directory. Change into the
 extracted directory and run `./nanovm` from there. Keep the files together.
 
-You need Linux x86-64, access to KVM, Python 3.11+ with lzma, glibc,
+You need Linux x86-64, access to KVM, Python 3.11+ with lzma, glibc 2.34+, libgcc,
 and free space in `/var/tmp`. Allow at least 2 GiB each of available RAM
 and disk. The default sample uses one vCPU and 192 MiB per guest.
 No Docker, account, cloud service, compiler or repository checkout is needed.
@@ -94,6 +95,10 @@ the extracted directory when finished if you no longer need it.
 
 ## Troubleshooting
 
+- Setup cannot download BusyBox — check network access to Debian and
+  try the offline package option above. Keep checksum verification enabled.
+- Host library error — check `getconf GNU_LIBC_VERSION`. For older hosts
+  use the [source build](static-quickstart.md#build-once).
 - Device unavailable or permission denied — check virtualization and
   ask your administrator for KVM access. Never run the sample as root.
 - Pressure or quota refusal — wait for available RAM and disk, then retry
