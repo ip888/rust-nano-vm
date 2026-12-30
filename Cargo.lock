@@ -3147,6 +3147,7 @@ dependencies = [
 name = "vm-kvm"
 version = "0.0.3"
 dependencies = [
+ "clap",
  "kvm-bindings",
  "kvm-ioctls",
  "libc",
