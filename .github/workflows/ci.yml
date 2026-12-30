@@ -254,7 +254,7 @@ jobs:
       - name: Image smoke test
         run: bash scripts/image-smoke.sh nanovm-kvm:smoke
       - name: Create kind cluster
-        uses: helm/kind-action@ef37e7f390d99f746eb8b610417061a60e82a6cc # v1
+        uses: helm/kind-action@ea822c7bf1874f08e5a491df991c228edffc3376 # v1.15.2
       - name: Helm install (mock backend) and rollout
         run: |
           kind load docker-image nanovm-kvm:smoke --name chart-testing
@@ -279,7 +279,7 @@ jobs:
           key: ${{ runner.os }}-cargo-deny-${{ hashFiles('**/Cargo.lock', 'deny.toml') }}
           restore-keys: |
             ${{ runner.os }}-cargo-deny-
-      - uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b # v2
+      - uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2
         with:
           tool: cargo-deny@0.22.2
       - name: cargo-deny
