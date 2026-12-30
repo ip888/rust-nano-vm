@@ -16,7 +16,7 @@ on:
     tags: ["v*.*.*"]
 
 permissions:
-  contents: write  # create release + upload assets
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
@@ -92,6 +92,7 @@ jobs:
           set -euo pipefail
           umask 022
           version="${GITHUB_REF_NAME#v}"
+          [[ "$version" =~ ^[0-9][0-9A-Za-z.+-]*$ ]]
           stage="rust-nano-vm-${version}-${{ matrix.target }}"
           mkdir -p "dist/${stage}"
           cp target/${{ matrix.target }}/release/nanovm-control-plane "dist/${stage}/"
@@ -112,9 +113,11 @@ jobs:
 
       - name: Generate SBOM (SPDX JSON)
         shell: bash
+        env:
+          STAGE: ${{ steps.package.outputs.stage }}
         run: |
           set -euo pipefail
-          stage="${{ steps.package.outputs.stage }}"
+          stage="$STAGE"
           # Syft reads the auditable metadata embedded in the Rust binaries
           # and the licenses shipped in the staged release directory.
           syft scan "dir:dist/${stage}" \
@@ -148,6 +151,8 @@ jobs:
 
   publish:
     name: publish release
+    permissions:
+      contents: write  # create release + upload assets
     needs: build
     runs-on: ubuntu-latest
     steps:
@@ -162,6 +167,14 @@ jobs:
           set -euo pipefail
           test -s linux-6.12.tar.xz
           test -s linux-6.12.tar.xz.sha256
+          for target in x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu aarch64-apple-darwin; do
+            base="rust-nano-vm-${GITHUB_REF_NAME#v}-$target"
+            for file in "$base.tar.gz" "$base.spdx.json"; do
+              test -s "$file"
+              test -s "$file.sha256"
+              sha256sum "$file" | cmp - "$file.sha256"
+            done
+          done
           sha256sum --strict -c ./*.sha256
           stage="rust-nano-vm-${GITHUB_REF_NAME#v}-x86_64-unknown-linux-gnu"
           tar xzf "$stage.tar.gz"
