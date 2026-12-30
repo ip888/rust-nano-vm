@@ -1,6 +1,7 @@
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
 import Home from "./page";
+import catalog from "./portable.json";
 import Download, { Selection } from "./components/Download";
 import { metadata } from "./layout";
 
@@ -38,14 +39,30 @@ describe("Developer preview", () => {
     const start = renderToStaticMarkup(<Download />);
     expect(start).toMatch(/<option[^>]*selected[^>]*>Choose a platform/);
     expect(start).toContain("README.md#quick-start-from-the-linux-download");
-    expect(start).not.toMatch(/releases|SBOM|nanovm local|<pre/);
-    for (const platform of ["arm", "apple", "intel", "windows", "winarm", "other"] as const) {
-      const panel = renderToStaticMarkup(<Selection platform={platform} />);
-      expect(panel).toContain("No executable download");
-      expect(panel).toContain("View benchmark results");
-      expect(panel).not.toMatch(/github|SBOM|<code|<pre|\.tar\.gz|\.zip/);
-    }
+    expect(start.replace(/<noscript>.*?<\/noscript>/s, "")).not.toMatch(/releases|SBOM|nanovm local|<pre/);
+    const panel = renderToStaticMarkup(<Selection platform="other" />);
+    expect(panel).toContain("No executable download");
+    expect(panel).toContain("View benchmark results");
+    expect(panel).not.toMatch(/github|SBOM|<code|<pre|\.tar\.gz|\.zip/);
   });
+
+  for (const target of Object.keys(catalog) as Array<keyof typeof catalog>) {
+    it("offers only the matching simulation and checksum for " + target, () => {
+      const markup = renderToStaticMarkup(<Selection platform={target} />);
+      const windows = target.startsWith("windows");
+      const name = "nanovm-demo-0.1.0-rc1-" + target;
+      const file = name + (windows ? ".zip" : ".tar.gz");
+      expect(markup).toContain("/releases/download/demo-v0.1.0-rc1/" + file + '"');
+      expect(markup).toContain(file + ".sha256");
+      expect(markup.match(/releases\/download/g)).toHaveLength(2);
+      expect(markup).not.toMatch(/SBOM|spdx|nanovm local|releases\/tag|rust-nano-vm-0/);
+      expect(html).toContain(name + ".spdx.json");
+      expect(catalog[target]).toMatch(/^[0-9a-f]{64}$/);
+      expect(markup).toContain(catalog[target]);
+      expect(markup).toContain("Offline simulation");
+      expect(markup).toContain(windows ? "nanovm-demo.exe doctor" : "./nanovm-demo doctor");
+    });
+  }
 
   it("offers manual choices and pins the KVM download, checksum, source and inventory", () => {
     const base = "/releases/download/v0.0.4-rc2/rust-nano-vm-0.0.4-rc2-x86_64-unknown-linux-gnu";
@@ -53,7 +70,7 @@ describe("Developer preview", () => {
       expect(linux + html).toContain(base + suffix + '"');
     }
     expect(html).toContain("/tree/v0.0.4-rc2");
-    expect(html.match(/<option /g)).toHaveLength(8);
+    expect(html.match(/<option /g)).toHaveLength(9);
     expect(html).toContain("Windows · ARM64");
     expect(html).toContain("macOS · Apple Silicon");
     expect(html).toContain("macOS · Intel");

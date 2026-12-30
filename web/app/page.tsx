@@ -116,7 +116,7 @@ export default function Home() {
             external services and refresh identity before accepting work.
             See the <a href={file + "docs/workload-boundaries.md"}>compatibility matrix</a>.</p>
           <p><a href={file + "docs/workload-roadmap.md"}>Workload roadmap</a> · Local OCI packaging is experimental.
-            Dynamic executables, general OCI images, ARM64, NanoVM Remote,
+            Dynamic executables, general OCI images, ARM64 KVM, a managed remote service,
             a web console and AI orchestration are planned research.</p>
         </section>
 
