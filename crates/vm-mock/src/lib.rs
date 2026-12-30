@@ -36,6 +36,7 @@ struct MockSnapshot {
 /// developer machines without KVM.
 #[derive(Default, Debug)]
 pub struct MockHypervisor {
+    lifecycle_only: bool,
     inner: Mutex<Inner>,
 }
 
@@ -49,6 +50,24 @@ impl MockHypervisor {
     /// Construct a new, empty mock hypervisor.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Keep simulation state in memory. Disable host processes, guest file
+    /// operations, temporary directory removal and snapshot import/export.
+    pub fn lifecycle_only() -> Self {
+        Self {
+            lifecycle_only: true,
+            ..Self::default()
+        }
+    }
+
+    fn require_host_io(&self) -> VmResult<()> {
+        if self.lifecycle_only {
+            return Err(VmError::Backend(
+                "host I/O disabled for lifecycle demo".into(),
+            ));
+        }
+        Ok(())
     }
 
     /// Number of VMs currently tracked (incl. stopped, excl. destroyed).
@@ -80,6 +99,7 @@ impl Hypervisor for MockHypervisor {
         let cfg = match &cfg.snapshot_dir {
             None => cfg.clone(),
             Some(dir) => {
+                self.require_host_io()?;
                 let manifest = snapshot::Manifest::read_from_dir(dir)
                     .map_err(|e| VmError::Backend(format!("snapshot manifest: {e}")))?;
                 let mib = manifest.memory_bytes / (1024 * 1024);
@@ -194,7 +214,9 @@ impl Hypervisor for MockHypervisor {
         let Some(vm) = inner.vms.remove(&id) else {
             return Err(VmError::UnknownVm(id));
         };
-        let _ = std::fs::remove_dir_all(vm.guest_root);
+        if !self.lifecycle_only {
+            let _ = std::fs::remove_dir_all(vm.guest_root);
+        }
         Ok(())
     }
 
@@ -257,6 +279,7 @@ impl Hypervisor for MockHypervisor {
     }
 
     fn snapshot_export_dir(&self, snap: SnapshotId) -> VmResult<Option<std::path::PathBuf>> {
+        self.require_host_io()?;
         // Mock snapshots are in-memory by design. Materialize on
         // demand so the durable-storage path can ship them out: we
         // write `manifest.json` (no memory.cow) into a per-snapshot
@@ -289,6 +312,7 @@ impl Hypervisor for MockHypervisor {
     }
 
     fn snapshot_adopt(&self, dir: &std::path::Path) -> VmResult<SnapshotId> {
+        self.require_host_io()?;
         let manifest = snapshot::Manifest::read_from_dir(dir).map_err(|e| {
             VmError::Backend(format!(
                 "mock: adopt: read manifest from {}: {e}",
@@ -325,6 +349,7 @@ impl Hypervisor for MockHypervisor {
     // ---- Guest operations (M2 offline-testable subset) -------------------
 
     fn exec_in_guest(&self, id: VmId, req: GuestExecRequest) -> VmResult<GuestExecResult> {
+        self.require_host_io()?;
         // Verify the VM exists and is Running before we spawn anything.
         {
             let inner = self.inner.lock().expect("mock hypervisor poisoned");
@@ -392,6 +417,7 @@ impl Hypervisor for MockHypervisor {
         id: VmId,
         req: GuestExecRequest,
     ) -> VmResult<Box<dyn ExecStream>> {
+        self.require_host_io()?;
         // Same lifecycle preconditions as `exec_in_guest`: the VM must
         // exist and be `Running` before we spawn anything.
         {
@@ -577,6 +603,7 @@ impl Hypervisor for MockHypervisor {
     }
 
     fn write_file(&self, id: VmId, path: String, content: Vec<u8>, mode: u32) -> VmResult<u64> {
+        self.require_host_io()?;
         let guest_root = {
             let inner = self.inner.lock().expect("mock hypervisor poisoned");
             let vm = inner.vms.get(&id).ok_or(VmError::UnknownVm(id))?;
@@ -614,6 +641,7 @@ impl Hypervisor for MockHypervisor {
     }
 
     fn read_file(&self, id: VmId, path: String) -> VmResult<Vec<u8>> {
+        self.require_host_io()?;
         let guest_root = {
             let inner = self.inner.lock().expect("mock hypervisor poisoned");
             let vm = inner.vms.get(&id).ok_or(VmError::UnknownVm(id))?;
@@ -669,6 +697,19 @@ mod tests {
 
     fn cfg() -> VmConfig {
         VmConfig::default()
+    }
+
+    #[test]
+    fn lifecycle_mode_disallows_host_io() {
+        let h = MockHypervisor::lifecycle_only();
+        let id = h.create_vm(&cfg()).unwrap().id;
+        h.start(id).unwrap();
+        let snap = h.snapshot(id).unwrap();
+        assert!(h.snapshot_export_dir(snap).is_err());
+        assert!(h.read_file(id, "/file".into()).is_err());
+        assert!(h.write_file(id, "/file".into(), vec![], 0o600).is_err());
+        h.destroy(id).unwrap();
+        h.delete_snapshot(snap).unwrap();
     }
 
     #[test]
