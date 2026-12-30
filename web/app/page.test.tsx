@@ -20,6 +20,9 @@ describe("Developer preview", () => {
   it("points readers to the supported examples and canonical site", () => {
     expect(metadata.alternates?.canonical).toBe("https://nanovm.app");
     expect(html).toContain("/docs/java-cold-start-quickstart.md");
+    expect(html).toContain("/docs/static-quickstart.md");
+    expect(html).toContain("/docs/workload-boundaries.md");
+    expect(html).toContain("static Linux amd64");
     expect(html).toContain("/tools/demo/README.md#node-22-reference");
     expect(html).toContain("/tools/demo/junit.md");
     expect(html).toContain('href="/assessment"');

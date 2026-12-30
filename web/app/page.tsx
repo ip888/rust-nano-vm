@@ -92,6 +92,11 @@ export default function Home() {
               </nav>
             </article>
           </div>
+          <p><strong>Have a static Linux amd64 binary?</strong>{" "}
+            <a href={file + "docs/static-quickstart.md"}>Try the Go service or Rust worker</a>{" "}
+            without Docker. Both examples load a fixture once and check independent
+            outputs across three sequential restores. See the{" "}
+            <a href={file + "docs/workload-boundaries.md"}>compatibility matrix</a> for limits.</p>
           <p><strong>Verified on KVM.</strong> One JUnit 5 test used the Java SDK and
             Testcontainers driver to check two Python guests with independent counters.
             A separate recovery test confirmed a prewarmed copy kept the original
