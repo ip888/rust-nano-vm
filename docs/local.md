@@ -1,0 +1,115 @@
+# Local KVM sessions
+
+Use a complete Linux x86-64 bundle containing this file. Earlier archives
+without `local/session.py` cannot run these commands. Verify the archive
+and checksum from a trusted release before extraction. Work as a regular
+user in a private, writable directory. Keep the files together.
+
+You need Linux x86-64, access to KVM, Python 3.11+ with lzma, glibc,
+and free space in `/var/tmp`. Allow at least 2 GiB each of available RAM
+and disk. The default sample uses one vCPU and 192 MiB per guest.
+No Docker, account, cloud service, compiler or repository checkout is needed.
+
+```bash
+sha256sum --check --strict SHA256SUMS
+./nanovm local doctor
+./nanovm local setup
+./nanovm local run
+```
+
+Setup downloads [one Debian BusyBox package](https://deb.debian.org/debian/pool/main/b/busybox/busybox-static_1.37.0-6+b9_amd64.deb)
+over HTTPS and checks both the package and executable SHA-256 before
+writing `guest/busybox`. For offline setup use `setup --package /path/to/package.deb`
+with that exact file. No system install or package scripts. The sample
+and guest agent are included. Run and session use only local resources.
+
+Expect JSON Lines on stdout. Diagnostics go to stderr. A successful sample
+reports prepare, snapshot, scale, status and stop. Each child reports its
+own `fork_id`, `"fixture": "WarmSeed"` and `"counter": 1`. The controller
+checks the inherited fixture, fresh identity, fork acknowledgment and
+independent result before deleting each guest. Final status shows zero
+guests and one reusable snapshot. Stop reports `"cleaned": true` only
+after cleanup. Require exit code zero.
+
+## Reuse a snapshot
+
+Run `./nanovm local session` and type one command per line, or paste this
+whole block on a host with two available CPUs and enough memory.
+
+```bash
+./nanovm local session <<'END'
+prepare
+snapshot
+scale
+scale --workers 2
+status
+stop
+END
+```
+
+Prepare packs the app and starts an authenticated loopback control plane.
+Snapshot boots one parent, waits for readiness, captures it and deletes
+the parent. Each scale runs one fresh child per worker in a bounded
+batch. The limit is 1 (default), 2 or 4 within CPU and memory headroom.
+Status in this example should report three forks. The snapshot lives only
+in this foreground session. Stop, EOF, Ctrl-C, SIGTERM or a command error
+ends the session and requests teardown. No persistent daemon. The advanced
+`nanovm snapshot` and `nanovm stop` still address server-side IDs.
+
+Times are microseconds. Parent readiness starts at VM creation, snapshot
+time covers the API request. Fork API, readiness and result clocks each
+start at the fork request and overlap. Custom applications return readiness
+data only. Application correctness requires your own checks.
+
+## Bring a trusted application
+
+```bash
+./nanovm local run --binary ./my-server --port 8080
+./nanovm local session --manifest ./app.json
+```
+
+Use a trusted static Linux amd64 ET_EXEC up to 32 MiB. The first form
+expects an HTTP service listening on all guest interfaces that returns
+200 and a short UTF-8 body for GET / on port 8080 by default. Use a
+side-effect-free probe and close the connection. The second form accepts
+the [static manifest](https://github.com/ip888/rust-nano-vm/blob/main/docs/static-quickstart.md#supply-your-own-executable).
+For a service with a configuration fixture alongside the executable, use
+
+```json
+{"binary":"my-server","args":["/data/example.txt"],"fixtures":["example.txt"],"guest_port":8080}
+```
+
+For a file worker see `sample/rust.json`. Write readiness under `/tmp`
+and atomically publish the current `/run/nanovm/fork_id` to
+`/tmp/fork-ack` on each restore. A ready file alone can be inherited.
+Both probes must return at most 4096 bytes of UTF-8. Keep output nonsecret.
+Only the built-in demo sends a job and checks the counter.
+
+Use idle, snapshot-safe applications with no embedded credentials, cached
+random secrets, active connections or pending side effects at capture.
+No arbitrary dynamic ELF, untrusted code, network service deployment or
+production isolation claim. Keep the bundle under your control. Delete
+the extracted directory when finished if you no longer need it.
+
+## Troubleshooting
+
+- Device unavailable or permission denied — check virtualization and
+  ask your administrator for KVM access. Never run the sample as root.
+- Pressure or quota refusal — wait for available RAM and disk, then retry
+  with one worker. Checks run before dispatch and cannot reserve resources.
+- Startup or readiness deadline — check the binary type, port, fixture
+  paths and acknowledgment. Use the advanced CLI for longer investigations.
+- Missing or modified files — verify the archive again in a fresh directory.
+  Unexpected host failure or SIGKILL can prevent cleanup. Check for surviving
+  processes and private `/var/tmp/nanovm-*` directories before retrying.
+
+## Guest kernel
+
+The guest kernel uses the repository's Linux 6.12 OCI profile for trusted
+developer examples. It is separate from the host kernel. See `guest/COPYING`,
+`guest/GPL-2.0`, `guest/Linux-syscall-note` and `guest/kernel.config`.
+The corresponding unmodified source is the separate `linux-6.12.tar.xz`
+asset in the same release. To rebuild, put the verified source archive
+in `tools/kernel/cache/` and run
+`KERNEL_PROFILE=oci tools/kernel/build-tiny-kernel.sh` with the Linux build
+dependencies listed in the script. The script includes the SHA-256 pin.

@@ -58,7 +58,7 @@ fn parse_cp_endpoint(s: &str) -> Result<CpEndpoint, String> {
 
 mod analyze;
 
-/// Ephemeral code-execution sandbox microVM for LLM agents.
+/// Prepare and run isolated Linux workloads in microVMs.
 #[derive(Debug, Parser)]
 #[command(name = "nanovm", version, about, long_about = None)]
 struct Cli {
@@ -86,6 +86,12 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
+    /// Try a trusted workload from the Linux x86-64 release. See local --help.
+    #[command(disable_help_flag = true)]
+    Local {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<std::ffi::OsString>,
+    },
     /// Boot a sandbox from a kernel, a named template, a registered image or a snapshot.
     Run(RunArgs),
     /// Execute a command inside an already-running sandbox.
@@ -194,6 +200,32 @@ enum TemplatesAction {
     },
 }
 
+fn local(args: Vec<std::ffi::OsString>) -> ExitCode {
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    {
+        use std::os::unix::process::CommandExt;
+        if let Ok(exe) = std::env::current_exe() {
+            let script = exe.with_file_name("local").join("session.py");
+            if script.is_file() {
+                // Replace this process so cancellation reaches the session controller.
+                let err = std::process::Command::new("python3")
+                    .args(["-I", "-S", "-B"])
+                    .arg(script)
+                    .args(args)
+                    .env_remove("NANOVM_TOKEN")
+                    .env_remove("NANOVM_SERVER")
+                    .exec();
+                eprintln!("Cannot launch Python 3.11+ for the local session ({err})");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+    #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+    drop(args);
+    eprintln!("Use the complete Linux x86-64 release directory for nanovm local (including local/session.py).");
+    ExitCode::FAILURE
+}
+
 fn main() -> ExitCode {
     let cli = Cli::parse();
 
@@ -213,6 +245,7 @@ fn main() -> ExitCode {
     // Local diagnostics must also work without a configured HTTP client.
     let client = std::cell::LazyCell::new(|| Client::new(cli.server, cli.token));
     match cli.command {
+        Command::Local { args } => local(args),
         Command::Run(args) => cmd_run(&client, args),
         Command::Exec { id, argv } => cmd_exec(&client, &id, argv),
         Command::Analyze {
