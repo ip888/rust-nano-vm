@@ -63,7 +63,9 @@ control plane keeps a separate worker for each VM. A bounded host queue
 admits jobs by stable ID. Each attempt receives a fresh guest or process.
 The default 30-second job budget starts at admission and includes teardown
 and up to one retry. Set `--timeout` in seconds and `--retries 0` to disable
-replays. A transient gateway failure during isolated work may retry the same
+replays. The private fleet pauses new fork requests on a recognized HTTP 429
+fork quota refusal. It respects the server's Retry-After and charges the retry
+to the same job budget. The refused request created no guest. A transient gateway failure during isolated work may retry the same
 ID after successful deletion. Cleanup has its own transport timeout and can
 outlast the job budget. Cancellation stops admission, joins worker threads
 and tears down the private fleet. A failed batch exits nonzero. Keep logs
@@ -71,7 +73,7 @@ private and verify empty snapshot and IPC directories before removing output.
 
 On success, inspect `summary.json`. Results are sorted by job ID. Timing
 values and actual completion order vary. Counts distinguish attempts,
-successful logical jobs, retries, actual forks and the maximum observed running VM
+successful logical jobs, retries, quota refusals, actual forks and the maximum observed running VM
 inventory during jobs. The samples do not establish CPU overlap.
 
 - `prepare_us` includes preflight, compilation and packing. `total_us` measures

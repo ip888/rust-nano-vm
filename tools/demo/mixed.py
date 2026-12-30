@@ -115,6 +115,8 @@ class Fleet:
         self.seeds, self.snapshots, self.setup = {}, {}, {}
         self.ids, self.nonces = set(), set()
         self.forks = self.active = self.peak = 0
+        self.quota_refusals = 0
+        self.resume_at = 0.0
 
     def prepare(self, lang, cancel):
         headroom(self.args.output, MIB[lang])
@@ -161,6 +163,39 @@ class Fleet:
         # This GET increments a counter. Do not poll it for a work result.
         return catalogue(api(f"/vms/{vm}/ports/8080"), lang)
 
+    def admit(self, deadline, cancel):
+        # A quota refusal applies to this whole private fleet. In-flight
+        # requests finish normally. Pause subsequent admissions, including
+        # the retry, without extending anyone's job deadline.
+        while True:
+            with self.lock:
+                delay = self.resume_at - time.monotonic()
+            if delay <= 0:
+                return
+            cancel.wait(min(delay, remaining(deadline, cancel)))
+
+    def fork(self, api, job, deadline, cancel):
+        snap = self.snapshots[job["template"]]
+        self.admit(deadline, cancel)
+        start = now()
+        try:
+            vm = api(f"/snapshots/{snap}/fork", "POST")["vm"]["id"]
+        except HTTPError as exc:
+            if exc.code != 429:
+                raise
+            with exc:
+                delay = exc.headers.get("Retry-After", "")
+                body = json.loads(exc.read(4096))
+            require(body["error"]["code"] == "fork_quota_exceeded"
+                    and delay.isdigit() and 1 <= int(delay) <= 300,
+                    "unknown rate limit or invalid Retry-After")
+            with self.lock:
+                self.resume_at = max(self.resume_at, time.monotonic() + int(delay))
+                self.quota_refusals += 1
+            print(f"{job['id']} fork quota refused, Retry-After {delay}s", flush=True)
+            raise Retryable(job["id"]) from exc
+        return vm, start, now() - start
+
     def invoke(self, job, attempt, deadline, cancel):
         lang = job["template"]
         warm = lang in self.snapshots
@@ -170,14 +205,13 @@ class Fleet:
 
         headroom(self.args.output, MIB[lang])
         require(oom_count() == self.initial, "host OOM")
-        start = now()
-        sample = {"start_us": start-self.start}
+        sample = {}
         if warm:
-            snap = self.snapshots[lang]
-            vm = api(f"/snapshots/{snap}/fork", "POST")["vm"]["id"]
-            sample["fork_api_us"] = now()-start
+            vm, start, sample["fork_api_us"] = self.fork(api, job, deadline, cancel)
         else:
+            start = now()
             vm = boot(api, lang)
+        sample["start_us"] = start-self.start
         with self.lock:
             self.active += 1
             self.forks += int(warm)
@@ -254,7 +288,8 @@ def run(args, jobs, templates, initial):
             api(f"/snapshots/{snap}", "DELETE")
         require(not api("/vms")["vms"] and not api("/snapshots")["snapshots"], "inventory leak")
         require(fleet.active == 0 and len(fleet.ids) == fleet.forks, "missing fork evidence")
-        metrics.update(forks=fleet.forks, peak_observed_vms=fleet.peak,
+        metrics.update(forks=fleet.forks, quota_refusals=fleet.quota_refusals,
+                       peak_observed_vms=fleet.peak,
                        snapshot_setup=fleet.setup)
 
     if args.mode == "native":

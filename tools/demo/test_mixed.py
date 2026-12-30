@@ -1,3 +1,5 @@
+from concurrent.futures import CancelledError
+import io
 import threading
 import time
 import unittest
@@ -57,6 +59,24 @@ class MixedWork(unittest.TestCase):
         self.deleted = []
         with patch("mixed.headroom"), patch("mixed.oom_count", return_value=0), patch("mixed.sync_clock"):
             return fleet.invoke(GO, 1, time.monotonic()+2, threading.Event())
+
+    def test_quota_backoff_is_shared_and_cancellable(self):
+        fleet = Fleet(None, None, 0)
+        fleet.snapshots["go"] = 6
+        def refuse(path, method):
+            raise HTTPError(path, 429, "quota", {"Retry-After": "1"},
+                            io.BytesIO(b'{"error":{"code":"fork_quota_exceeded"}}'))
+        event = threading.Event()
+        with self.assertRaises(Retryable):
+            fleet.fork(refuse, GO, time.monotonic()+3, event)
+        self.assertEqual(fleet.quota_refusals, 1)
+        self.assertEqual(fleet.forks, 0)
+        self.assertGreater(fleet.resume_at, time.monotonic())
+        with self.assertRaises(TimeoutError):
+            fleet.admit(time.monotonic()+0.01, event)
+        event.set()
+        with self.assertRaises(CancelledError):
+            fleet.admit(time.monotonic()+1, event)
 
     def test_catalogue_work_is_not_polled(self):
         calls = []
