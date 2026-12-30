@@ -1,5 +1,5 @@
 import Link from "next/link";
-import Download from "./components/Download";
+import Download, { DeveloperResources } from "./components/Download";
 import GitHubStats from "./components/GitHubStats";
 import styles from "./home.module.css";
 
@@ -8,23 +8,7 @@ export const revalidate = 300;
 const repo = "https://github.com/ip888/rust-nano-vm";
 const file = repo + "/blob/main/";
 const tested = "3e0748b45bbc833377da9fe3b513208aafc85334";
-const local = file + "docs/local.md";
-const install = `(
-  set -eu
-  umask 077
-  cd "$(mktemp -d "$HOME/nanovm.XXXXXXXX")"
-  pkg=rust-nano-vm-0.0.4-rc2-x86_64-unknown-linux-gnu
-  url=https://github.com/ip888/rust-nano-vm/releases/download/v0.0.4-rc2
-  curl --proto '=https' --proto-redir '=https' -fLsS "$url/$pkg.tar.gz" -o bundle.tar.gz
-  echo '4beddae9f9b4b9a737b038d5d4bcd77534baca3b2d778575753bbafc7c65d7b6  bundle.tar.gz' | sha256sum -c -
-  tar xzf bundle.tar.gz
-  cd "$pkg"
-  pwd
-  sha256sum --quiet --strict -c SHA256SUMS
-  ./nanovm local doctor
-  ./nanovm local setup
-  ./nanovm local run
-)`;
+const local = repo + "/blob/f758b2436c2324f355b4d0e329ed9c2c876f18df/docs/local.md";
 const catalogue = file + "tools/demo/README.md";
 const quickstart = file + "docs/static-quickstart.md";
 const report = repo + "/blob/f8ecc2de832d080702c1d9cec70d5063d588d611/docs/static-intel-2026-12-30.md";
@@ -90,7 +74,7 @@ export default function Home() {
         <section id="quick-start" aria-labelledby="start">
           <p className={styles.label}>Quick Start / Developer preview</p>
           <h2 id="start">Download NanoVM</h2>
-          <Download commands={install} />
+          <Download />
         </section>
         <section aria-labelledby="adapt">
           <p className={styles.label}>Compatibility / Advanced guides</p>
@@ -198,6 +182,7 @@ export default function Home() {
           </nav>
         </section>
 
+        <DeveloperResources />
         <section>
           <h2>Share your workload</h2>
           <p>Help adapt NanoVM to your build, test or batch job. Share a reproducible,
