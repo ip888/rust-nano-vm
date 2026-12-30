@@ -18,6 +18,14 @@ fn publish(name: &str, data: &str) {
     fs::rename("pending", name).unwrap();
 }
 
+// The mixed demo supplies three synthetic line items as decimal cents.
+fn document(row: String, text: &str) -> String {
+    let items: Vec<u32> = text.lines().map(|s| s.parse().unwrap()).collect();
+    assert!(items.len() == 3 && items.iter().all(|&v| v <= 10000));
+    let total: u32 = items.iter().sum();
+    format!(r#"{},"total":{total}}}"#, row.strip_suffix('}').unwrap())
+}
+
 fn main() {
     // The benchmark launches the same executable in a private fixture directory.
     // The guest launcher supplies an empty environment.
@@ -40,7 +48,13 @@ fn main() {
     if stdio {
         let mut count = 0;
         for line in io::stdin().lock().lines() {
-            match line.unwrap().as_str() {
+            let request = line.unwrap();
+            if let Some(text) = request.strip_prefix("/document/") {
+                count += 1;
+                println!("{}", document(row(count), &text.replace(',', "\n")));
+                continue;
+            }
+            match request.as_str() {
                 "/memory" => {
                     let data = fs::read_to_string("/proc/self/smaps_rollup").unwrap();
                     println!("{:?}", data);
@@ -67,7 +81,13 @@ fn main() {
         }
         if std::path::Path::new(&format!("job{}", count + 1)).exists() {
             count += 1;
-            publish(&format!("out{count}"), &row(count));
+            let data = fs::read(format!("job{count}")).unwrap();
+            let result = if data == [1] {
+                row(count)
+            } else {
+                document(row(count), std::str::from_utf8(&data).unwrap())
+            };
+            publish(&format!("out{count}"), &result);
         }
         std::thread::sleep(Duration::from_millis(10));
     }

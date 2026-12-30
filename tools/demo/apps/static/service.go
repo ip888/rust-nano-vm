@@ -12,6 +12,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -49,13 +50,28 @@ func main() {
 	serve := func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Connection", "close")
 		w.Header().Set("Content-Type", "application/json")
-		if r.URL.Path == "/work" {
+		row := map[string]any{"seed": seed, "fixture": strings.TrimSpace(string(data)), "nonce": nonce()}
+		if strings.HasPrefix(r.URL.Path, "/quote/") {
+			units, err := strconv.Atoi(strings.TrimPrefix(r.URL.Path, "/quote/"))
+			if err != nil || units < 1 || units > 50 {
+				http.Error(w, "invalid quantity", http.StatusBadRequest)
+				return
+			}
+			// Synthetic volume pricing in integer cents.
+			price := 125
+			if units >= 25 {
+				price = 110
+			}
+			row["units"], row["total"] = units, units*price
+			count.Add(1)
+		} else if r.URL.Path == "/work" {
 			count.Add(1)
 		} else if r.URL.Path != "/" {
 			http.NotFound(w, r)
 			return
 		}
-		json.NewEncoder(w).Encode(map[string]any{"seed": seed, "fixture": strings.TrimSpace(string(data)), "count": count.Load(), "nonce": nonce()})
+		row["count"] = count.Load()
+		json.NewEncoder(w).Encode(row)
 	}
 	server := &http.Server{Handler: http.HandlerFunc(serve), ReadHeaderTimeout: 3 * time.Second}
 	server.SetKeepAlivesEnabled(false)
@@ -82,7 +98,7 @@ func main() {
 			count.Store(0)
 			path = "/"
 		}
-		if path != "/" && path != "/work" {
+		if path != "/" && path != "/work" && !strings.HasPrefix(path, "/quote/") {
 			panic("unknown request")
 		}
 		res, err := client.Get("http://" + listener.Addr().String() + path)

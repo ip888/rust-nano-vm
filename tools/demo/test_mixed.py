@@ -1,0 +1,70 @@
+import threading
+import time
+import unittest
+from types import SimpleNamespace
+from unittest.mock import patch
+from urllib.error import HTTPError
+
+from mixed import Fleet, document, verify, remaining
+from mixed_queue import Retryable
+
+SEED = "a" * 32
+ROW = dict(fixture="WarmSeed", seed=SEED, nonce="b"*32, count=1)
+GO = {"template": "go", "id": "job-025", "value": 25}
+
+
+class MixedWork(unittest.TestCase):
+    def test_rules_and_wrong_outputs(self):
+        for value, cents in [(1, 125), (24, 3000), (25, 2750), (50, 5500)]:
+            job = dict(GO, value=value)
+            row = dict(ROW, units=value, total=cents)
+            self.assertEqual(verify(job, row, SEED, set()), cents)
+            for bad in [dict(total=0), dict(units=99), dict(count=2), dict(seed="wrong")]:
+                with self.assertRaises(RuntimeError):
+                    verify(job, dict(row, **bad), SEED, set())
+        self.assertEqual(document(2), [2, 20, 102])
+        self.assertEqual(verify(dict(template="rust", value=2),
+                                dict(ROW, total=124), SEED, set()), 124)
+
+    def test_expired(self):
+        with self.assertRaises(TimeoutError):
+            remaining(time.monotonic()-1, threading.Event())
+
+    def attempt(self, fail_delete=False, fail_work=False):
+        def api(path, method="GET", **kwargs):
+            if method == "DELETE":
+                self.deleted.append(path)
+                if fail_delete:
+                    raise RuntimeError("refused delete")
+            elif path == "/snapshots/8/fork":
+                return {"vm": {"id": 12}}
+            elif path == "/vms":
+                return {"vms": [{"id": 12}]}
+            elif path.endswith("/fork_id"):
+                return {"content": list(b"fresh")}
+            elif path.endswith("/8080"):
+                return dict(ROW, count=0, nonce="c"*32)
+            elif path.endswith("/quote/25"):
+                if fail_work:
+                    raise HTTPError(path, 503, "unavailable", {}, None)
+                return dict(ROW, total=2750, units=25)
+            else:
+                self.fail(path)
+        fleet = Fleet(api, SimpleNamespace(output=None, workers=1), 0)
+        fleet.snapshots = {"go": 8}
+        fleet.seeds = {"go": SEED}
+        fleet.start = 0
+        self.deleted = []
+        with patch("mixed.headroom"), patch("mixed.oom_count", return_value=0), patch("mixed.sync_clock"):
+            return fleet.invoke(GO, 1, time.monotonic()+2, threading.Event())
+
+    def test_one_fresh_guest(self):
+        self.assertEqual(self.attempt()["total"], 2750)
+        self.assertEqual(self.deleted, ["/vms/12"])
+
+    def test_retry_requires_teardown(self):
+        with self.assertRaises(Retryable):
+            self.attempt(fail_work=True)
+        self.assertEqual(self.deleted, ["/vms/12"])
+        with self.assertRaisesRegex(RuntimeError, "refused delete"):
+            self.attempt(fail_work=True, fail_delete=True)
