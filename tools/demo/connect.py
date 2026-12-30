@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import platform
 import re
+import signal
 import subprocess
 import sys
 import threading
@@ -55,7 +56,8 @@ def exchange(argv, cwd, request):
             if proc.poll() is None:
                 proc.terminate()
                 try:
-                    proc.wait(10)
+                    # Give GNU timeout its full 15 s escalation period.
+                    proc.wait(20)
                 except subprocess.TimeoutExpired:
                     proc.kill()
     return [json.loads(line) for line in data.splitlines()]
@@ -106,7 +108,12 @@ def main():
 
 
 if __name__ == "__main__":
+    signal.signal(signal.SIGTERM, signal.default_int_handler)
+    if hasattr(signal, "SIGHUP"):
+        signal.signal(signal.SIGHUP, signal.default_int_handler)
     try:
         main()
+    except KeyboardInterrupt:
+        sys.exit("Client interrupted. Verify cleanup on the Linux engine.")
     except (ValueError, OSError, KeyError) as error:
         sys.exit(f"Connection failed. {error}")

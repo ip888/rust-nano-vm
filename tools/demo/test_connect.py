@@ -24,6 +24,17 @@ class Client(unittest.TestCase):
             with self.assertRaises(ValueError):
                 connect.command("dev@lab", folder, True)
 
+    @patch("connect.subprocess.Popen")
+    def test_interrupted_exchange(self, popen):
+        child = popen.return_value.__enter__.return_value
+        child.stdout.read.side_effect = KeyboardInterrupt
+        child.poll.return_value = None
+        with self.assertRaises(KeyboardInterrupt):
+            connect.exchange(["engine"], None, b"prepare\n")
+        child.terminate.assert_called_once()
+        child.wait.assert_called_once_with(20)
+        child.kill.assert_not_called()
+
     def test_output(self):
         connect.validate([dict(event="doctor", busybox_installed=True)], None)
         child = dict(fork_id="a", counter=1, fixture="WarmSeed")
