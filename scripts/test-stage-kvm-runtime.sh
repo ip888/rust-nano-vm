@@ -28,3 +28,30 @@ if (cd "$stage" && sha256sum --check --quiet --strict SHA256SUMS); then
   echo "checksum missed a modified jailer" >&2
   exit 1
 fi
+
+# Exercise the same staging script as the x86-64 release. These are test
+# fixtures only. No guest kernel, host runtime or KVM is executed here.
+test -x scripts/package-local-release.sh
+bash -n scripts/package-local-release.sh
+cp /bin/true "$stage/nanovm-jailer"
+kernel="$work/cache/linux-6.12-oci"
+mkdir -p "$kernel"/{arch/x86/boot,LICENSES/preferred,LICENSES/exceptions} "$work/sample"
+echo fixture >"$kernel/arch/x86/boot/bzImage"
+echo fixture >"$kernel/.config"
+touch "$kernel"/{COPYING,LICENSES/preferred/GPL-2.0,LICENSES/exceptions/Linux-syscall-note}
+cp tools/demo/apps/static/{rust.json,fixture.txt} "$work/sample/"
+cp "$work/nanovm-agent" "$work/sample/worker"
+scripts/stage-local.sh "$stage" "$work/cache" "$work/sample"
+test -f "$stage/LOCAL.md"
+test -s "$stage/guest/kernel"
+test -f "$stage/sample/worker"
+(cd "$stage"; python3 -I -S -B local/session.py run --help | grep -q -- '--workers')
+for file in guest/kernel sample/worker local/session.py; do
+  cp "$stage/$file" "$work/backup"
+  printf 'changed' >>"$stage/$file"
+  if (cd "$stage" && sha256sum --check --quiet --strict SHA256SUMS); then
+    echo "missed tampered $file" >&2
+    exit 1
+  fi
+  mv "$work/backup" "$stage/$file"
+done
