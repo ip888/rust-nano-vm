@@ -3,6 +3,7 @@ import hashlib
 import json
 import os
 import platform
+import re
 import shutil
 import subprocess
 import sys
@@ -39,6 +40,13 @@ def replay(archive, base, exe, system, arch):
         folder = root / base
         assert sorted(p.name for p in folder.iterdir()) == ["LICENSE-APACHE", "LICENSE-MIT", "README.md", exe]
         binary = folder / exe
+        if system == "windows":
+            # The hosted runner has the VC redistributable installed. Running
+            # there alone would miss this dependency on a clean desktop.
+            runtime = re.search(rb"(?:vcruntime|msvcp|concrt)[0-9_]+[a-z0-9_]*[.]dll\x00",
+                                binary.read_bytes(), re.IGNORECASE)
+            if runtime:
+                raise ValueError(f"unexpected external MSVC runtime {runtime.group()!r}")
         env = {k: v for k, v in os.environ.items() if k.upper() in ("SYSTEMROOT", "WINDIR")}
         env.update(HOME=tmp, USERPROFILE=tmp, TMPDIR=tmp, TEMP=tmp, TMP=tmp)
         before = set(root.rglob("*"))
