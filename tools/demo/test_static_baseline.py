@@ -23,3 +23,19 @@ class Cleanup(unittest.TestCase):
         self.assertIn("label=nanovm.trial=trial", query)
         self.assertIn("name=^/trial$", query)
         self.assertEqual(invoke.call_args_list[1].args, ("rm", "-f", "abc"))
+
+    def test_concurrent_autoremove_waits_until_absent(self):
+        found = subprocess.CompletedProcess([], 0, "abc\n")
+        absent = subprocess.CompletedProcess([], 0, "")
+        busy = subprocess.CalledProcessError(1, ["docker", "rm"])
+        with patch("static_baseline.docker", side_effect=[found, busy, found, absent, absent]), \
+                patch("static_baseline.time.sleep") as sleep:
+            cleanup_container("trial")
+        sleep.assert_called_once_with(0.25)
+
+    def test_persistent_removal_error_is_reported(self):
+        found = subprocess.CompletedProcess([], 0, "abc\n")
+        busy = subprocess.CalledProcessError(1, ["docker", "rm"])
+        with patch("static_baseline.docker", side_effect=[found, busy] + [found] * 40), \
+                patch("static_baseline.time.sleep"), self.assertRaises(subprocess.CalledProcessError):
+            cleanup_container("trial")

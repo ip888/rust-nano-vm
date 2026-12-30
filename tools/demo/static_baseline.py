@@ -7,6 +7,7 @@ import select
 import signal
 import subprocess
 import tempfile
+import time
 import uuid
 from contextlib import suppress
 from pathlib import Path
@@ -36,10 +37,16 @@ def cleanup_container(name):
                       text=True).stdout.split()
 
     for container in owned():
+        # Docker --rm may already be removing the container when the CLI
+        # exits. Wait for the engine before trying to untag its image.
         try:
-            docker("rm", "-f", container)
+            docker("rm", "-f", container, capture_output=True)
         except subprocess.CalledProcessError:
-            if container in owned():
+            for _ in range(40):
+                if container not in owned():
+                    break
+                time.sleep(0.25)
+            else:
                 raise
     require(not owned(), "benchmark container survived teardown")
 
