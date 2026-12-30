@@ -18,6 +18,20 @@ describe("Developer preview", () => {
     expect(html).toContain("Native processes started fastest");
   });
 
+  it("separates the sequential batch and offline invoice trial from live AI", () => {
+    expect(html).toContain("one guest at a time");
+    expect(html).toMatch(/50 forks.*25\.619.*33\.322/);
+    expect(html).toMatch(/50 fresh boots.*7\.013.*117\.792/);
+    expect(html).toContain("One run per method");
+    expect(html).toContain("exclude builds, packaging and local input preparation");
+    expect(html).toContain("Six synthetic invoices took seven forks");
+    expect(html).toContain("No live inference");
+    expect(html).toContain("/blob/0fd33b56d8fa9e7b29269d80d4e7f0ad9bad464d/docs/mixed-intel-2026-12-30/README.md");
+    expect(html).toContain("/blob/d36e9192ae53418a59533cdcea0b3a76f9201ccc/docs/mixed-workloads.md");
+    expect(html).toContain("/blob/fe6b1a7d38904e1fd4a95d948354be752022991b/docs/invoice-stages.md");
+    expect(html).toContain("/docs/workload-roadmap.md");
+  });
+
   it("leads with the local binary workflow", () => {
     expect(html).toContain("Universal Workload");
     expect(html.indexOf("docs/static-quickstart")).toBeLessThan(html.indexOf("docs/java-cold"));

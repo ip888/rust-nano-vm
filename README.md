@@ -27,6 +27,31 @@ or try the separate [Java](docs/java-cold-start-quickstart.md),
 [Python](tools/demo/README.md#run-from-the-repository-root) and
 [Node.js](tools/demo/README.md#node-22-reference) examples.
 
+## Try a batch or an invoice stage
+
+With Go and the Rust musl target installed, reuse the QuickStart runtime.
+Use fresh paths and run one command at a time. Check memory and disk between runs.
+
+```bash
+python3 -B tools/demo/mixed.py warm "$work/mixed" --runtime "$work/runtime" --workers 1
+tools/demo/invoice-demo.sh "$work/runtime" "$work/invoices" --jobs 6 --workers 1
+```
+
+The [default queue](docs/mixed-workloads.md) runs 25 Go quotes and 25 Rust
+document totals. The [invoice demo](docs/invoice-stages.md) uses a deterministic
+parser in place of an AI model. Six synthetic invoices used seven forks,
+including one correction. The host checked the amounts and recorded each
+result once in SQLite. No live inference or email was involved.
+
+**50 jobs from four snapshots.** The [four-template queue](docs/mixed-workloads.md#add-the-two-catalogue-services)
+requires two additional catalogue images and a matching Python kernel.
+On an Intel i5-5250U, 20 Go, 20 Rust, five Python and five Node.js jobs
+ran in 50 fresh forks, one guest at a time. The batch took **33.322 s**
+including 25.619 s of setup. Fresh boots took **117.792 s** for the same
+inputs. One run per method, including cleanup and excluding builds,
+packaging and local input preparation. Native processes finished fastest
+in separate Go and Rust trials. See the [Intel report, tested commits and raw timings](https://github.com/ip888/rust-nano-vm/blob/0fd33b56d8fa9e7b29269d80d4e7f0ad9bad464d/docs/mixed-intel-2026-12-30/README.md).
+
 ## Current status
 
 See the [compatibility matrix](docs/workload-boundaries.md) for restore constraints.
@@ -171,11 +196,9 @@ The KVM feature is opt-in. A green portable CI build does not establish real-KVM
 
 ## Roadmap
 
-1. Integrate the generic application demo and application-aware restore lifecycle into the supported API.
-2. Publish a verified clean-host quickstart, preflight checks and simpler distribution of kernels, agents and binaries.
-3. Validate Java integration testing (JUnit/Testcontainers) on real KVM, against optimized conventional test setups.
-4. Add validated Python and Node.js examples; measure application readiness, first HTTP response and break-even points.
-5. Establish supported private deployment with networking, storage, recovery and security validation before production claims.
+The [workload roadmap](docs/workload-roadmap.md) covers eight use cases,
+their test plans and the remaining compatibility and isolation work.
+Distribution, clean-host setup and private deployment still need validation.
 
 ## License
 
