@@ -33,7 +33,10 @@ The later group includes different applications. Job order, caching and
 host pressure can change these numbers.
 
 [Per-job data](jobs.csv) uses microseconds. Each row describes a successful
-attempt. The clock starts at the fork request, cold launch or native launch.
+attempt. For KVM, sort by the lowest `start_us` to find the first request.
+For example, job-002 began before job-001 at four workers. Later medians
+exclude that first request. Rows in the file are sorted by job ID.
+The clock starts at the fork request, cold launch or native launch.
 Rust checks a fresh fork acknowledgment. The HTTP probes check responses
 before a separate operation. Deletion has its own timer.
 [Template data](templates.csv) records parent readiness, snapshot API calls
