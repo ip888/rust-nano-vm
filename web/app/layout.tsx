@@ -1,9 +1,9 @@
 import type { Metadata } from "next";
 import "./globals.css";
 
-const title = "NanoVM — application snapshots with Rust and KVM";
+const title = "NanoVM — Universal Workload Acceleration";
 const description =
-  "Warm an application once and restore isolated microVMs for CI. Explore Java, Python and Node.js reference workloads on Linux x86-64. Developer preview.";
+  "Warm an application once and restore isolated microVMs for CI. Try Go, Rust, Java, Python and Node.js examples on self-hosted Linux KVM. Developer preview.";
 
 export const metadata: Metadata = {
   title: { default: title, template: "%s · NanoVM" },
