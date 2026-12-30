@@ -2,6 +2,7 @@
 import io
 import json
 from pathlib import Path
+import ssl
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -22,6 +23,18 @@ class LocalTests(unittest.TestCase):
         for invalid in ("", "scale 1", "scale --workers 0", "scale --workers 10", "stop x"):
             with self.assertRaises(ValueError):
                 session.parse_step(invalid)
+
+    def test_setup_requires_verified_tls_and_no_redirect(self):
+        with tempfile.TemporaryDirectory() as tmp, patch("local_setup.build_opener") as build:
+            client = build.return_value
+            client.open.return_value.__enter__.return_value.status = 302
+            with self.assertRaisesRegex(ValueError, "download"):
+                local_setup.setup(Path(tmp) / "tool")
+            redirect, tls = build.call_args.args
+            self.assertIsNone(redirect.redirect_request(None, None, 302, "", {}, "http://other/"))
+            self.assertTrue(tls._context.check_hostname)
+            self.assertEqual(tls._context.verify_mode, ssl.CERT_REQUIRED)
+            self.assertTrue(client.open.call_args.args[0].startswith("https://deb.debian.org/"))
 
     def test_setup_rejects_changed_bytes(self):
         with self.assertRaisesRegex(ValueError, "checksum"):
