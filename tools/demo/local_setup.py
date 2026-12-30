@@ -5,11 +5,11 @@ import os
 from pathlib import Path
 import tarfile
 import tempfile
-from urllib.request import urlopen
+from http.client import HTTPSConnection
 
 from static_image import BUSYBOX, MIB, check, file_bytes
 
-URL = "https://deb.debian.org/debian/pool/main/b/busybox/busybox-static_1.37.0-6+b9_amd64.deb"
+PACKAGE_PATH = "/debian/pool/main/b/busybox/busybox-static_1.37.0-6+b9_amd64.deb"
 PACKAGE = "598a3fd92bdafc34cd81196b2952ad36e910e47a4ecf162f8ce5e8e262598e53"
 
 
@@ -40,8 +40,15 @@ def setup(target: Path, package=None):
     if package:
         blob = file_bytes(package, 4 * MIB)
     else:
-        with urlopen(URL, timeout=30) as response:
-            blob = response.read(4 * MIB)
+        connection = HTTPSConnection("deb.debian.org", timeout=30)
+        try:
+            connection.request("GET", PACKAGE_PATH)
+            with connection.getresponse() as response:
+                check(response.status == 200,
+                      f"Debian HTTP {response.status}. Use setup --package with the pinned .deb")
+                blob = response.read(4 * MIB)
+        finally:
+            connection.close()
     data = extract(blob)
     with tempfile.NamedTemporaryFile(dir=target.parent) as tmp:
         tmp.write(data)

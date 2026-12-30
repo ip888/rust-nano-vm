@@ -200,29 +200,48 @@ enum TemplatesAction {
     },
 }
 
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn check_local_bundle() -> std::io::Result<bool> {
+    use std::fs::{metadata, symlink_metadata};
+    use std::os::unix::fs::MetadataExt;
+
+    // Require an explicit working directory containing this same executable.
+    // Never infer a directory of executable helpers from argv[0] or a symlink.
+    let exe = metadata("/proc/self/exe")?;
+    let bundled = symlink_metadata("nanovm")?;
+    let owner = metadata("/proc/self")?.uid();
+    if (exe.dev(), exe.ino()) != (bundled.dev(), bundled.ino()) || bundled.nlink() != 1 {
+        return Ok(false);
+    }
+    for path in [".", "local", "local/session.py", "nanovm"] {
+        let entry = symlink_metadata(path)?;
+        if entry.uid() != owner || entry.mode() & 0o022 != 0 || entry.is_symlink() {
+            return Ok(false);
+        }
+    }
+    Ok(symlink_metadata("local/session.py")?.is_file())
+}
+
 fn local(args: Vec<std::ffi::OsString>) -> ExitCode {
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     {
         use std::os::unix::process::CommandExt;
-        if let Ok(exe) = std::env::current_exe() {
-            let script = exe.with_file_name("local").join("session.py");
-            if script.is_file() {
-                // Replace this process so cancellation reaches the session controller.
-                let err = std::process::Command::new("python3")
-                    .args(["-I", "-S", "-B"])
-                    .arg(script)
-                    .args(args)
-                    .env_remove("NANOVM_TOKEN")
-                    .env_remove("NANOVM_SERVER")
-                    .exec();
-                eprintln!("Cannot launch Python 3.11+ for the local session ({err})");
-                return ExitCode::FAILURE;
-            }
+        if check_local_bundle().unwrap_or(false) {
+            // Replace this process so cancellation reaches the session controller.
+            let err = std::process::Command::new("python3")
+                .args(["-I", "-S", "-B"])
+                .arg("local/session.py")
+                .args(args)
+                .env_remove("NANOVM_TOKEN")
+                .env_remove("NANOVM_SERVER")
+                .exec();
+            eprintln!("Cannot launch Python 3.11+ for the local session ({err})");
+            return ExitCode::FAILURE;
         }
     }
     #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
     drop(args);
-    eprintln!("Use the complete Linux x86-64 release directory for nanovm local (including local/session.py).");
+    eprintln!("Run ./nanovm local inside your complete Linux x86-64 release directory. Extract privately with umask 077.");
     ExitCode::FAILURE
 }
 

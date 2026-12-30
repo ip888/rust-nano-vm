@@ -3,7 +3,8 @@
 Use a complete Linux x86-64 bundle containing this file. Earlier archives
 without `local/session.py` cannot run these commands. Verify the archive
 and checksum from a trusted release before extraction. Work as a regular
-user in a private, writable directory. Keep the files together.
+user. Extract with `umask 077` in a private directory. Change into the
+extracted directory and run `./nanovm` from there. Keep the files together.
 
 You need Linux x86-64, access to KVM, Python 3.11+ with lzma, glibc,
 and free space in `/var/tmp`. Allow at least 2 GiB each of available RAM
