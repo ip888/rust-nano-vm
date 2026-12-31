@@ -53,20 +53,26 @@ def guest(api, vm):
 def profile(args, trace, record):
     start = now()
     b = args.runtime / "bin"
+    initial = oom_count()
     verify_runtime(b)
     app = args.app
     java = app == "java"
     memory = 256 if java else mixed.MIB[app]
-    initial = oom_count()
-    headroom(args.output, memory)
+    minimum = args.workers * (memory + 64)
+    require(args.budget_mib >= minimum, f"requested width needs at least {minimum} MiB budget")
+    headroom(args.output, memory * args.workers)
     require(digest(args.archive) == args.sha256, "archive mismatch")
     args.kernel = b / "kernel"
     args.fork_clock = True
     args.server, args.worker, args.jailer = (b / name for name in
         ("nanovm-control-plane", "nanovm-vmm-child", "nanovm-jailer"))
-    subprocess.run([b / "nanovm", "doctor", "--memory-mib", str(memory),
+    subprocess.run([b / "nanovm", "doctor", "--memory-mib", str(memory * args.workers),
                     "--snapshot-dir", args.output], check=True, timeout=20)
     gate = Admission({app: memory}, args.workers, args.budget_mib, lambda: Host.read(args.output))
+    require(gate.initial == initial, "host OOM during verification")
+    capacity = gate.status(app)
+    if capacity["available_slots"] < args.workers:
+        raise Busy(dict(capacity, status="BUSY", reason="requested_width", retryable=True))
     cancel = threading.Event()
     ids, seen = set(), set()
     record.update(app=app, archive=args.sha256, engine=digest(args.worker), kernel=digest(args.kernel),
@@ -110,7 +116,7 @@ def profile(args, trace, record):
                 else:
                     check_row(first, 0, first["seed"], seen)
                 record.update(start_us=started-before, clock_us=clock-before,
-                              cold_result_us=ready-before, warmup_us=now()-warm)
+                              parent_probe_us=ready-before, warmup_us=now()-warm)
                 record["before_capture"] = observe(vm)
                 if java or app == "rust":
                     ack_path = "/run/nanovm/java/ack" if java else "/tmp/fork-ack"
@@ -142,6 +148,7 @@ def profile(args, trace, record):
                 vm = api(f"/snapshots/{snap}/fork", "POST")["vm"]["id"]
                 fork = now()-begin
                 stack.callback(api, f"/vms/{vm}", "DELETE")
+                require(vm not in live, "reused VM")
                 live.add(vm)
                 identity = read(api, vm, "/run/nanovm/fork_id").strip().decode("ascii")
                 require(identity and identity not in ids, "fork identity")
@@ -154,7 +161,7 @@ def profile(args, trace, record):
                 if not java:
                     row = mixed.probe(api, vm, app, time.monotonic()+10, cancel)
                     require(row["count"] == 0 and row["seed"] == first["seed"], "dirty sibling")
-                item = dict(vm=vm, fork_us=fork, ready_us=now()-begin)
+                item = dict(vm=vm, identity=identity, fork_us=fork, verified_ready_us=now()-begin)
                 if java:
                     answer = jvm(vm, identity, 4)
                 else:
@@ -171,6 +178,11 @@ def profile(args, trace, record):
                 require(inventory == live, "unexpected live guest set")
                 item.update(observe(vm))
                 record["forks"].append(item)
+            if java:
+                for sibling in record["forks"]:
+                    for path in ("/tmp/worker", "/run/nanovm/fork_id", "/run/nanovm/java/ack"):
+                        require(read(api, sibling["vm"], path).strip().decode() == sibling["identity"],
+                                "sibling file mismatch")
             trace.mark("steady")
             time.sleep(0.3)
             record["steady"] = list(processes(os.getpid()))
