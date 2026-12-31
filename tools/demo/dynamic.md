@@ -9,6 +9,7 @@ Run from the repository root with a private directory on a local filesystem.
 
 ```bash
 set -euo pipefail
+(cd "$pkg" && ./nanovm local doctor && ./nanovm local setup)
 work=$(mktemp -d)
 bash tools/demo/prepare-runtime.sh "$work/runtime"
 src=tools/demo/apps/static
