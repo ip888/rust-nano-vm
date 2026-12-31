@@ -179,3 +179,11 @@ class Limits(unittest.TestCase):
             self.assertEqual(self.gate.status("big")["stale_reservations"], 0)
             self.t = 30
             self.assertEqual(self.gate.status("big")["stale_reservations"], 1)
+
+    def test_expired_after_quota_wait(self):
+        fleet = Fleet(None, SimpleNamespace(gate=self.gate), 3)
+        fleet.snapshots["go"] = 1
+        fleet.admit = Mock()
+        with self.assertRaises(TimeoutError):
+            fleet.invoke(dict(template="go"), 1, 0, self.cancel)
+        fleet.admit.assert_called_once()

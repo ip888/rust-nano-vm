@@ -221,6 +221,8 @@ class Fleet:
         # Bound admission separately so saturation is returned to the queue
         # before its outer execution watchdog. Preserve the original deadline.
         now_s = time.monotonic()
+        if deadline <= now_s:
+            raise TimeoutError("execution deadline")
         admit_by = min(now_s + 5, now_s + (deadline - now_s) / 2)
         with self.gate.reserve(job["template"], admit_by, cancel, wait=True, job_deadline=deadline) as delay:
             row = self._invoke(job, attempt, deadline, cancel)
