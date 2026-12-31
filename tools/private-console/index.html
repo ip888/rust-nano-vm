@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>NanoVM · Private KVM trial</title>
+<link rel="stylesheet" href="/style.css">
+<script defer src="/app.js"></script>
+<main>
+<header><b>◩ NanoVM</b><span>LOCAL ONLY · LINUX x86-64</span></header>
+<section>
+<p class="tag">RUST WORKER · REAL KVM</p>
+<h1>One snapshot. Three workers.</h1>
+<p>Start one 192 MiB guest. Each restored worker reads the same fixture and increments its own counter once.</p>
+<div id="login"><label for="code">One-use code from your terminal</label>
+<div class="actions"><input type="password" autocomplete="off" id="code" maxlength="64" spellcheck="false"><button id="claim">Connect</button></div></div>
+<div class="actions" id="controls" hidden><button id="run">Run trial</button><button id="stop">Stop and close</button></div>
+<p id="status" role="status">Waiting for a local operator</p>
+</section>
+<section id="results" hidden>
+<h2>WarmSeed results</h2>
+<p id="times"></p>
+<div class="table"><table><thead><tr><th>Worker</th><th>Fork</th><th>Ready</th><th>Result</th><th>Counter</th></tr></thead><tbody></tbody></table></div>
+<p>Times in milliseconds from each fork request. Readiness and result times include the fork. The reference workload uses synthetic data.</p>
+</section>
+<footer>One trial per session. Closes after 120 seconds or 30 seconds without contact. Press Ctrl+C in the terminal to stop.</footer>
+</main></html>
