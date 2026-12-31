@@ -20,6 +20,10 @@ def check(ok, reason):
 
 def static_elf(blob):
     """Accept a narrow ET_EXEC subset. Never invoke a loader or ldd."""
+    elf_headers(blob, dynamic=False)
+
+
+def elf_headers(blob, dynamic):
     if blob.startswith(b"MZ"):
         raise ValueError("PE/Windows executable. Cross-compile for Linux amd64")
     if blob[:4] in (b"\xcf\xfa\xed\xfe", b"\xfe\xed\xfa\xcf", b"\xca\xfe\xba\xbe",
@@ -33,11 +37,13 @@ def static_elf(blob):
     size, stride, count = struct.unpack_from("<HHH", blob, 52)
     check(version == 1 and size == 64 and stride == 56 and 0 < count <= 128
           and 64 <= offset <= len(blob) - count * stride, "malformed ELF program headers")
+    headers = []
     executable = False
     for n in range(count):
         tag, flags, start, addr, _, length, memory, align = struct.unpack_from(
             "<IIQQQQQQ", blob, offset + n * stride)
-        check(tag not in (2, 3), "dynamic ELF or interpreter. Use CGO_ENABLED=0 or Rust musl with static relocation")
+        headers.append((tag, start, addr, length))
+        check(dynamic or tag not in (2, 3), "dynamic ELF or interpreter. Use CGO_ENABLED=0 or Rust musl with static relocation")
         check(start + length <= len(blob), "truncated ELF segment")
         if tag == 1:
             check(length <= memory and addr + memory <= 1 << 47
@@ -45,7 +51,11 @@ def static_elf(blob):
                   and (align <= 1 or (align & (align - 1) == 0 and (addr - start) % align == 0)),
                   "malformed ELF load segment")
             executable |= bool(flags & 1 and addr <= entry < addr + length)
-    check(kind == 2 and executable, "expected static ET_EXEC with a file-backed executable entry point")
+    if dynamic:
+        check(kind in (2, 3) and executable, "expected ET_EXEC or PIE with executable entry point")
+    else:
+        check(kind == 2 and executable, "expected static ET_EXEC with a file-backed executable entry point")
+    return headers
 
 
 def unique(pairs):
@@ -130,12 +140,17 @@ def file_bytes(path, limit):
         os.close(folder)
 
 
-def inputs(manifest, agent, busybox):
+def inputs(manifest, agent, busybox, runtime=None):
     folder = directory(manifest.parent)
     try:
         cfg = parse(read_at(folder, manifest.name, 64 * 1024))
         app = read_at(folder, cfg["binary"], 32 * MIB)
-        static_elf(app)
+        libraries = {}
+        if runtime is None:
+            static_elf(app)
+        else:
+            from dynamic_elf import resolve
+            libraries = resolve(app, runtime)
         data = {f: read_at(folder, f, MIB) for f in cfg["fixtures"]}
     finally:
         os.close(folder)
@@ -143,10 +158,10 @@ def inputs(manifest, agent, busybox):
     static_elf(agent)
     bb = file_bytes(busybox, 4 * MIB)
     check(hashlib.sha256(bb).hexdigest() == BUSYBOX, "wrong BusyBox digest. See binary QuickStart")
-    return cfg, app, data, agent, bb
+    return cfg, app, data, agent, bb, libraries
 
 
-def archive(stream, cfg, app, data, agent, bb):
+def archive(stream, cfg, app, data, agent, bb, libraries=None):
     # Only newc regular files and directories. No archive or link input.
     ino = 0
 
@@ -175,14 +190,19 @@ def archive(stream, cfg, app, data, agent, bb):
     command = shlex.join(["/app", *cfg["args"]])
     start = "set -eu\ncd /tmp\nexec /nanovm/busybox env -i " + command + "\n"
     emit("nanovm/start", 0o100444, start.encode())
+    if libraries:
+        for path in ("lib64", "lib", "lib/x86_64-linux-gnu"):
+            emit(path, 0o40755)
+        for path, content in sorted(libraries.items()):
+            emit(path, 0o100555, content)
     emit("app", 0o100555, app)
     for filename in sorted(data):
         emit("data/" + name(filename), 0o100444, data[filename])
     emit("TRAILER!!!", 0)
 
 
-def pack(manifest, agent, busybox, output):
-    values = inputs(manifest, agent, busybox)
+def pack(manifest, agent, busybox, output, runtime=None):
+    values = inputs(manifest, agent, busybox, runtime)
     parent = directory(output.parent)
     try:
         os.mkdir(output.name, mode=0o700, dir_fd=parent)
