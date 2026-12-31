@@ -43,7 +43,7 @@ cd /tmp
 exec /nanovm/busybox env -i HOME=/tmp LANG=C LD_LIBRARY_PATH=/lib /java/bin/java -Xms16m -Xmx64m -cp /classes Ledger
 START
 chmod -R a+rX .
-chmod 755 init nanovm/clock
+chmod 755 init nanovm/clock nanovm/busybox bin/sh
 sha256sum lib/* lib64/* java/lib/modules java/lib/server/libjvm.so nanovm/* >../inputs.sha256
 find . -print0 | LC_ALL=C sort -z | cpio --null -o -H newc --owner=0:0 | gzip -n -1 > ../guest.cpio.gz
 cd ..
