@@ -35,6 +35,21 @@ The `/dev/console` node is faked into the cpio by the kernel's own
 `gen_init_cpio` helper (compiled from the kernel source), so no root
 or `mknod` privilege is needed.
 
+## Check guest file transfer
+
+The two agent variants include an empty `/tmp` with mode `01777`. The
+write API expects an existing parent directory. Rebuild older archives
+before running the round-trip test. With the kernel built as above and
+`x86_64-unknown-linux-musl` installed, run from the repository root
+
+```sh
+NANOVM_INIT=agent tools/initramfs/build-initramfs.sh
+cargo test -p vm-kvm --features kvm --test file_roundtrip_boot -- --nocapture
+```
+
+Check the log for 256 bytes written and read back. A missing fixture
+can cause the test to skip and still exit successfully.
+
 ## Note
 
 `init.c` is a **test fixture**, not the product. The real guest

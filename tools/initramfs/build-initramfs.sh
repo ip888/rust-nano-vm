@@ -95,7 +95,6 @@ case "${VARIANT}" in
         && RUSTFLAGS="-C relocation-model=static" \
            cargo build -p guest-agent --target "${MUSL_TARGET}" --release )
     INIT_BIN="${WORKSPACE}/target/${MUSL_TARGET}/release/nanovm-agent"
-    INIT_SRC="${INIT_BIN}"
     ;;
   net-echo)
     OUT="${CACHE}/initramfs-net-echo.cpio"
@@ -125,7 +124,6 @@ case "${VARIANT}" in
     URANDOM_HEX_SRC="${HERE}/urandom-hex.c"
     URANDOM_HEX_BIN="${CACHE}/urandom-hex"
     gcc -static -no-pie -Os -s -Wall -Wextra -o "${URANDOM_HEX_BIN}" "${URANDOM_HEX_SRC}"
-    INIT_SRC="${INIT_BIN}"
     ;;
   *)
     echo "initramfs: unknown NANOVM_INIT='${VARIANT}'" >&2
@@ -135,7 +133,9 @@ case "${VARIANT}" in
 esac
 
 # ---- short-circuit ---------------------------------------------------
-if [[ "${VARIANT}" != "net-echo" && -f "${OUT}" && "${OUT}" -nt "${INIT_SRC}" ]]; then
+# Repack agent variants even when Cargo reused /init. The archive also
+# depends on the directory layout and, for agent-fork-test, a helper.
+if [[ "${VARIANT}" == "test" && -f "${OUT}" && "${OUT}" -nt "${INIT_SRC}" ]]; then
   echo "initramfs: ${OUT} is up to date ('rm ${OUT}' forces a rebuild)"
   exit 0
 fi
@@ -174,6 +174,12 @@ nod /dev/random 0666 0 0 c 1 8
 nod /dev/urandom 0666 0 0 c 1 9
 file /init ${INIT_BIN} 0755 0 0
 EOF
+
+# The file RPC writes into existing guest directories. Provide the
+# conventional sticky scratch directory in both minimal agent images.
+if [[ "${VARIANT}" == "agent" || "${VARIANT}" == "agent-fork-test" ]]; then
+  echo "dir /tmp 01777 0 0" >> "${CPIO_LIST}"
+fi
 
 # Fork-test variant ships one extra helper beside /init.
 if [[ "${VARIANT}" == "agent-fork-test" ]]; then
