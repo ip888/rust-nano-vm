@@ -11,6 +11,14 @@ from smoke import ipc_directory, shutdown
 
 
 class SocketDirectoryTests(unittest.TestCase):
+    @unittest.skipUnless(sys.platform == "linux", "Linux socket limit")
+    def test_boundary(self):
+        suffix = "/ipc/vm-18446744073709551615.sock"
+        for size in (107, 108):
+            root = Path("/" + "a" * (size - 1 - len(suffix)))
+            with ipc_directory(root) as ipc:
+                self.assertEqual(ipc == root / "ipc", size == 107)
+
     def test_normal_output_layout_is_unchanged(self):
         with ipc_directory(Path("/var/tmp/test")) as ipc:
             self.assertEqual(ipc, Path("/var/tmp/test/ipc"))

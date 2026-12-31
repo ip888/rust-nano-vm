@@ -2,6 +2,7 @@
 """Authenticated, local-only KVM acceptance for the catalogue templates."""
 import argparse
 from contextlib import contextmanager
+from functools import partial
 import hashlib
 import json
 import os
@@ -198,10 +199,12 @@ def ipc_directory(root):
             yield Path(short)
 
 
-def run_private(args, memory, kind, exercise, initial_oom, *, external=None, templates=None):
+def run_private(args, memory, kind, exercise, initial_oom, *, external=None, templates=None, pass_ipc=False):
     """Use the caller's private, newly created run directory."""
     root = args.output.absolute()
     with ipc_directory(root) as ipc:
+        if pass_ipc:
+            exercise = partial(exercise, ipc=ipc)
         _run_private(args, memory, kind, exercise, initial_oom, external, templates, root, ipc)
 
 
