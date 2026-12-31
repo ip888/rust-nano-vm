@@ -82,7 +82,7 @@ use linux_loader::loader::bootparam::{boot_params, setup_header};
 #[cfg(feature = "kvm")]
 use linux_loader::loader::{load_cmdline, BzImage, KernelLoader};
 #[cfg(feature = "kvm")]
-use snapshot::{BackingFileHeader, Manifest, BACKING_HDR_LEN, MEMORY_DATA_OFFSET};
+use snapshot::{Architecture, BackingFileHeader, Manifest, BACKING_HDR_LEN, MEMORY_DATA_OFFSET};
 #[cfg(feature = "kvm")]
 use vm_memory::mmap::MmapRegion;
 #[cfg(feature = "kvm")]
@@ -244,32 +244,62 @@ fn hard_link_or_copy(src: &Path, dst: &Path) -> std::io::Result<()> {
 }
 
 #[cfg(feature = "kvm")]
-fn validate_adoptable_snapshot(dir: &Path, manifest: &Manifest) -> VmResult<()> {
+fn validate_platform(manifest: &Manifest) -> VmResult<()> {
+    let arch = manifest
+        .guest_architecture()
+        .map_err(|e| VmError::Backend(format!("snapshot platform: {e}")))?;
+    if arch != Architecture::X86_64 {
+        return Err(VmError::Unsupported(
+            "x86_64 KVM cannot restore a foreign snapshot architecture",
+        ));
+    }
+    if manifest.vcpu_count != 1
+        || manifest.page_size != PAGE_SIZE as u32
+        || manifest.memory_bytes == 0
+        || !manifest.memory_bytes.is_multiple_of(PAGE_SIZE)
+        || manifest.memory_bytes > isize::MAX as u64
+    {
+        return Err(VmError::Unsupported(
+            "incompatible x86_64 snapshot geometry",
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(feature = "kvm")]
+fn open_snapshot_memory(dir: &Path, manifest: &Manifest) -> VmResult<File> {
+    validate_platform(manifest)?;
     let mut backing = File::open(manifest.backing_file_path(dir))
-        .map_err(|e| VmError::Backend(format!("vm-kvm: adopt: open memory backing: {e}")))?;
+        .map_err(|e| VmError::Backend(format!("vm-kvm: open memory backing: {e}")))?;
     let mut bytes = [0_u8; BACKING_HDR_LEN];
     backing
         .read_exact(&mut bytes)
-        .map_err(|e| VmError::Backend(format!("vm-kvm: adopt: read memory header: {e}")))?;
+        .map_err(|e| VmError::Backend(format!("vm-kvm: read memory header: {e}")))?;
     let header = BackingFileHeader::from_bytes(&bytes)
-        .map_err(|e| VmError::Backend(format!("vm-kvm: adopt: invalid memory header: {e}")))?;
+        .map_err(|e| VmError::Backend(format!("vm-kvm: invalid memory header: {e}")))?;
     if header.memory_bytes != manifest.memory_bytes || header.page_size != manifest.page_size {
         return Err(VmError::Backend(
-            "vm-kvm: adopt: memory header disagrees with manifest".to_owned(),
+            "vm-kvm: memory header disagrees with manifest".to_owned(),
         ));
     }
     let required_len = MEMORY_DATA_OFFSET
         .checked_add(manifest.memory_bytes)
-        .ok_or_else(|| VmError::Backend("vm-kvm: adopt: backing length overflow".to_owned()))?;
+        .ok_or_else(|| VmError::Backend("vm-kvm: backing length overflow".to_owned()))?;
     let actual_len = backing
         .metadata()
-        .map_err(|e| VmError::Backend(format!("vm-kvm: adopt: memory metadata: {e}")))?
+        .map_err(|e| VmError::Backend(format!("vm-kvm: memory metadata: {e}")))?
         .len();
     if actual_len < required_len {
         return Err(VmError::Backend(format!(
-            "vm-kvm: adopt: memory backing is truncated (have {actual_len}, need {required_len})"
+            "vm-kvm: memory backing is truncated (have {actual_len}, need {required_len})"
         )));
     }
+    Ok(backing)
+}
+
+#[cfg(feature = "kvm")]
+fn validate_adoptable_snapshot(dir: &Path, manifest: &Manifest) -> VmResult<()> {
+    open_snapshot_memory(dir, manifest)?;
     vmstate::VcpuState::read_from_dir(dir)?;
     vmstate::MachineState::read_from_dir(dir)?;
     Ok(())
@@ -2100,7 +2130,7 @@ impl KvmHypervisor {
         // guest touches them, and writes go to private anonymous copies.
         // N restores of the same snapshot share the read pages via the
         // page cache — "snapshot once, fork many".
-        let guest_mem = cow_guest_memory(&manifest.backing_file_path(dir), manifest.memory_bytes)?;
+        let guest_mem = cow_guest_memory(dir, manifest)?;
         let vm_fd = Arc::new(
             self.kvm
                 .create_vm()
@@ -2558,7 +2588,8 @@ impl Hypervisor for KvmHypervisor {
                 std::fs::create_dir_all(&dir)
                     .map_err(|e| VmError::Backend(format!("vm-kvm: create snapshot dir: {e}")))?;
                 let mut manifest =
-                    Manifest::new(snap_id.0, mem_bytes, PAGE_SIZE as u32, vm.config.vcpus);
+                    Manifest::new(snap_id.0, mem_bytes, PAGE_SIZE as u32, vm.config.vcpus)
+                        .with_architecture(Architecture::X86_64);
                 manifest.created_at_unix_ms = now_unix_ms();
                 manifest.kernel_cmdline = cmdline.clone();
                 manifest
@@ -2693,6 +2724,16 @@ impl Hypervisor for KvmHypervisor {
         };
         let manifest = Manifest::read_from_dir(&dir)
             .map_err(|e| VmError::Backend(format!("vm-kvm: read snapshot manifest: {e}")))?;
+        validate_platform(&manifest)?;
+        if manifest.snapshot_id != snap.0
+            || manifest.memory_bytes != meta.memory_bytes
+            || manifest.page_size != meta.page_size
+            || manifest.vcpu_count != meta.vcpu_count
+        {
+            return Err(VmError::Backend(
+                "snapshot identity or geometry changed after registration".into(),
+            ));
+        }
         // Reconstruct the VM and resume it from the captured rip.
         let mut config = source_config;
         config.vcpus = meta.vcpu_count;
@@ -3858,28 +3899,10 @@ fn dump_memory(guest_mem: &GuestMemoryMmap, mem_bytes: u64, path: &Path) -> VmRe
 /// unmodified pages via the kernel's page cache and only diverge for
 /// pages they actually dirty — the unit-economics win.
 #[cfg(feature = "kvm")]
-fn cow_guest_memory(path: &Path, mem_bytes: u64) -> VmResult<GuestMemoryMmap> {
-    let file = File::open(path)
-        .map_err(|e| VmError::Backend(format!("vm-kvm: open memory image: {e}")))?;
-    // Quick header sanity check (validates magic, page-count consistency)
-    // so we fail loudly on a foreign or corrupt file before mmap'ing.
-    {
-        let mut hdr = [0u8; snapshot::BACKING_HDR_LEN];
-        let mut h = &file;
-        h.read_exact(&mut hdr)
-            .map_err(|e| VmError::Backend(format!("vm-kvm: read memory header: {e}")))?;
-        let header = snapshot::BackingFileHeader::from_bytes(&hdr)
-            .map_err(|e| VmError::Backend(format!("vm-kvm: parse memory header: {e}")))?;
-        header
-            .validate()
-            .map_err(|e| VmError::Backend(format!("vm-kvm: invalid memory header: {e}")))?;
-        if header.memory_bytes != mem_bytes {
-            return Err(VmError::Backend(format!(
-                "vm-kvm: snapshot memory size {} does not match manifest {mem_bytes}",
-                header.memory_bytes,
-            )));
-        }
-    }
+fn cow_guest_memory(dir: &Path, manifest: &Manifest) -> VmResult<GuestMemoryMmap> {
+    // Map the same descriptor whose header and length were validated.
+    let file = open_snapshot_memory(dir, manifest)?;
+    let mem_bytes = manifest.memory_bytes;
     let mem_len = usize::try_from(mem_bytes)
         .map_err(|_| VmError::Backend("vm-kvm: snapshot memory size overflows usize".into()))?;
     let file_offset = FileOffset::new(file, snapshot::MEMORY_DATA_OFFSET);
@@ -4321,6 +4344,45 @@ mod tests {
             std::fs::metadata(&target).expect("target metadata").ino()
         );
         std::fs::remove_dir_all(root).expect("remove test directory");
+    }
+
+    #[test]
+    #[cfg(all(feature = "kvm", unix))]
+    fn restore_rechecks_page_size_and_length_before_mapping() {
+        let scratch = vmm_sys_util::tempdir::TempDir::new().unwrap();
+        let dir = scratch.as_path();
+        let m = Manifest::new(1, 65536, 4096, 1);
+        let file = m.backing_file_path(dir);
+        for (size, pages, expected) in [(65536, 1, "disagrees"), (4096, 16, "truncated")] {
+            std::fs::write(
+                &file,
+                BackingFileHeader::new(size, pages).unwrap().to_bytes(),
+            )
+            .unwrap();
+            let err = cow_guest_memory(dir, &m).unwrap_err();
+            assert!(err.to_string().contains(expected), "{err}");
+        }
+        scratch.remove().unwrap();
+    }
+
+    #[test]
+    #[cfg(all(feature = "kvm", unix))]
+    fn reject_foreign_state_before_touching_backing_files() {
+        let legacy = Manifest::new(7, 4096, 4096, 1);
+        validate_platform(&legacy).unwrap();
+        validate_platform(&legacy.clone().with_architecture(Architecture::X86_64)).unwrap();
+        let foreign = legacy.clone().with_architecture(Architecture::Aarch64);
+        let err = validate_adoptable_snapshot(Path::new("no-backing-file"), &foreign).unwrap_err();
+        assert!(err.to_string().contains("foreign snapshot architecture"));
+        for (size, page, cpus) in [
+            (0, 4096, 1),
+            (4097, 4096, 1),
+            (65536, 65536, 1),
+            (4096, 4096, 2),
+            (1 << 63, 4096, 1),
+        ] {
+            assert!(validate_platform(&Manifest::new(7, size, page, cpus)).is_err());
+        }
     }
 
     #[test]
