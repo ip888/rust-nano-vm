@@ -49,6 +49,7 @@ def verify_runtime(directory):
 class InvoiceDriver:
     def __init__(self, api, gate):
         self.api, self.gate = api, gate
+        self.before_input = None
         self.snapshot = None
         self.inventory = threading.Lock()
         self.peak = self.peak_pss = 0
@@ -90,6 +91,8 @@ class InvoiceDriver:
             ack = wait(lambda: read(call, vm, "/tmp/fork-ack"), remaining(deadline, cancel))
             require(ack.strip() == identity.encode(), "wrong acknowledgment")
             ready = now() - start
+            if self.before_input is not None:
+                self.before_input(job, identity)
             # Ticket binds this particular job to one private fork.
             binding = [job.run_id, job.stage_id, job.job_id + "-" + secrets.token_hex(16), identity]
             mode = "pipeline" if job.operation == "pipeline" else "all"
@@ -184,7 +187,7 @@ def batch(backend, count, workers, operation, run_id):
     return sorted(rows, key=lambda r: int(r["job"]["job_id"].split("-")[1]))
 
 
-def run(args):
+def run(args, *, batch_runner=batch):
     initial = oom_count()
     start = now()
     b = args.runtime / "bin"
@@ -219,7 +222,7 @@ def run(args):
             backend.prepare()
             report["setup"] = driver.setup
             begin = now()
-            rows = batch(backend, args.jobs, args.workers, args.operation, secrets.token_hex(12))
+            rows = batch_runner(backend, args.jobs, args.workers, args.operation, secrets.token_hex(12))
             report.update(results=rows, batch_us=now()-begin, peak_vms=driver.peak,
                           sampled_tree_pss_kib=driver.peak_pss, verified=len(rows),
                           capacity=backend.status()["capacity"], deferrals=gate.deferrals, retries=0,
