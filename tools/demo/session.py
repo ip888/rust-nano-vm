@@ -19,6 +19,7 @@ if __name__ == "__main__":
         sys.exit("Install Python 3.11 or newer with lzma support.")
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+from admission import Admission, Busy, Host, worker_peak
 from binary import check_no_ack, check_row, now, verify_app, wait
 from local_setup import setup
 from recovery import read
@@ -42,8 +43,13 @@ def parser():
                                 else "enter commands on stdin", description=STEPS)
         app = p.add_mutually_exclusive_group()
         app.add_argument("--binary", type=Path, help="trusted static Linux amd64 HTTP server")
-        app.add_argument("--manifest", type=Path, help="static workload JSON with explicit inputs")
+        app.add_argument("--manifest", type=Path, help="workload JSON with explicit inputs")
         p.add_argument("--port", type=int, help="HTTP port for --binary (default 8080)")
+        p.add_argument("--sha256", help="expected lowercase SHA-256 of the application ELF")
+        p.add_argument("--runtime-dir", type=Path, help="pinned glibc files for a dynamic manifest")
+        p.add_argument("--oci-layout", type=Path, help="trusted local OCI layout for a manifest")
+        p.add_argument("--oci-digest", help="expected sha256:... OCI manifest digest")
+        p.add_argument("--budget-mib", type=int, help="enable aggregate memory admission (MiB)")
         if action == "run":
             p.add_argument("--workers", type=int, choices=(1, 2, 4), default=1)
     return cli
@@ -66,18 +72,26 @@ def doctor(root, memory, workers):
 
 
 def prepare(args, root):
+    require((args.oci_layout is None) == (args.oci_digest is None),
+            "supply both --oci-layout and --oci-digest")
+    require(args.manifest or not (args.runtime_dir or args.oci_layout),
+            "use --manifest for dynamic or OCI inputs")
+    require(args.budget_mib is None or 1 <= args.budget_mib <= 65536,
+            "choose --budget-mib between 1 and 65536")
     require(BUSYBOX.exists(), "run ./nanovm local setup first")
     manifest = args.manifest or ROOT / "sample/rust.json"
     if args.binary:
         binary = name(args.binary.name)
-        payload = file_bytes(args.binary, 32 * MIB)
+        payload = file_bytes(args.binary, 32 * MIB, executable=True)
         source = root / "input"
         source.mkdir()
         (source / binary).write_bytes(payload)
         manifest = source / ".app.json"
         manifest.write_text(json.dumps({"binary": binary, "guest_port":
                                         args.port if args.port is not None else 8080}))
-    cfg = pack(manifest, ROOT / "guest/nanovm-agent", BUSYBOX, root / "image")
+    oci = (args.oci_layout, args.oci_digest) if args.oci_layout else None
+    cfg = pack(manifest, ROOT / "guest/nanovm-agent", BUSYBOX, root / "image",
+               args.runtime_dir, oci, sha256=args.sha256)
     return cfg
 
 
@@ -103,7 +117,8 @@ def steps(args):
 
 
 class Session:
-    def __init__(self, api, cfg, sample, root, initial):
+    def __init__(self, api, cfg, sample, root, initial, gate=None):
+        self.gate = gate
         self.api, self.cfg, self.sample = api, cfg, sample
         self.root, self.initial = root, initial
         self.port = cfg.get("guest_port")
@@ -125,6 +140,11 @@ class Session:
             raise ValueError("readiness response must be UTF-8") from err
         verify_app(api, vm)
         return text
+
+    def reserve(self, cancel):
+        if self.gate is None:
+            return contextlib.nullcontext()
+        return self.gate.reserve("local", time.monotonic() + 45, cancel)
 
     def capture(self):
         require(self.snapshot is None, "snapshot already exists. Use scale")
@@ -186,6 +206,8 @@ class Session:
             else:
                 output = {"http": 200} if self.port else {"acknowledged": True}
                 output["ready"] = data
+            if self.gate:
+                self.gate.observe("local", worker_peak(vm))
             return dict(fork_id=identity.decode(), fork_api_us=forked-start, ready_us=ready-start,
                         result_us=now()-start, **output)
         finally:
@@ -195,9 +217,18 @@ class Session:
         require(self.snapshot is not None, "run snapshot before scale")
         doctor(self.root, self.cfg["memory_mib"], workers)
         cancel = threading.Event()
+        def launch():
+            with self.reserve(cancel):
+                return self.worker(cancel)
+
+        if self.gate:
+            capacity = self.gate.status("local")
+            if capacity["available_slots"] < workers:
+                raise Busy(dict(capacity, status="BUSY", reason=capacity["reason"] or "insufficient_slots",
+                                retryable=True, retry_after_ms=500))
         with ThreadPoolExecutor(max_workers=workers) as pool:
             try:
-                jobs = [pool.submit(self.worker, cancel) for _ in range(workers)]
+                jobs = [pool.submit(launch) for _ in range(workers)]
                 results = [job.result() for job in jobs]
             except BaseException:
                 cancel.set()
@@ -211,9 +242,11 @@ class Session:
                 return
             if action == "status":
                 emit("status", guests=len(self.api("/vms")["vms"]),
-                     snapshots=len(self.api("/snapshots")["snapshots"]), forks=len(self.ids))
+                     snapshots=len(self.api("/snapshots")["snapshots"]), forks=len(self.ids),
+                     **({"capacity": self.gate.status("local")} if self.gate else {}))
             elif action == "snapshot":
-                self.capture()
+                with self.reserve(threading.Event()):
+                    self.capture()
             elif action == "scale":
                 self.scale(workers)
             else:
@@ -231,13 +264,18 @@ def run(args, root):
     cfg = prepare(args, root)
     memory = cfg["memory_mib"]
     cpus = doctor(root, memory, getattr(args, "workers", 1))
+    gate = None
+    if args.budget_mib is not None:
+        gate = Admission({"local": memory}, getattr(args, "workers", 4), args.budget_mib,
+                         lambda: Host.read(root))
+        require(gate.initial == initial, "host OOM during preparation")
     config = SimpleNamespace(app="local", output=root, fork_clock=True, kernel=ROOT / "guest/kernel",
                              archive=root / "image/guest.cpio.gz", server=ROOT / "nanovm-control-plane",
                              worker=ROOT / "nanovm-vmm-child", jailer=ROOT / "nanovm-jailer")
 
     def control(api, app, memory):
         emit("prepare", memory_mib=memory, cpus=cpus)
-        Session(api, cfg, not (args.binary or args.manifest), root, initial).commands(commands)
+        Session(api, cfg, not (args.binary or args.manifest), root, initial, gate).commands(commands)
 
     try:
         run_private(config, memory, "initramfs", control, initial)
@@ -270,7 +308,11 @@ if __name__ == "__main__":
     signal.signal(signal.SIGHUP, signal.default_int_handler)
     try:
         main()
+    except Busy as exc:
+        emit("capacity", **exc.status)
+        sys.exit(75)
     except KeyboardInterrupt:
         sys.exit("Session interrupted")
     except Exception as exc:
+        emit("error", message=str(exc))
         sys.exit(f"Local session failed: {exc}")

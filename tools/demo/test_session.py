@@ -132,3 +132,24 @@ class LocalTests(unittest.TestCase):
         self.assertEqual([event for event, _ in events], ["prepare", "snapshot", "scale", "status"])
         self.assertEqual(events[2][1]["results"][0]["counter"], 1)
         self.assertEqual(events[3][1], {"guests": 0, "snapshots": 1, "forks": 1})
+
+    def test_profile_options(self):
+        for args, hint in [
+            (["--oci-layout", "image"], "both"),
+            (["--runtime-dir", "libs"], "manifest"),
+            (["--oci-layout", "image", "--oci-digest", "x"], "manifest"),
+            (["--budget-mib", "-1"], "budget"),
+        ]:
+            request = session.parser().parse_args(["run", *args])
+            with self.assertRaisesRegex(RuntimeError, hint):
+                session.prepare(request, Path("/unused"))
+
+    def test_budget_denies_scale_before_dispatch(self):
+        gate = session.Admission({"local": 192}, 2, 256,
+                                 lambda: session.Host(4096, 8192, 4096, 0, 0))
+        s = session.Session(self.fail, {"memory_mib": 192}, False, None, 0, gate)
+        s.snapshot = 1
+        with patch("session.doctor"), self.assertRaises(session.Busy) as exc:
+            s.scale(2)
+        self.assertEqual(exc.exception.status["available_slots"], 1)
+        self.assertEqual(gate.used, 0)

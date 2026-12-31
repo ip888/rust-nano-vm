@@ -61,6 +61,20 @@ class StaticImage(unittest.TestCase):
         with patch.object(image, "BUSYBOX", hashlib.sha256(b"test-only").hexdigest()):
             image.pack(self.manifest, self.app, self.bb, self.output)
 
+    def test_digest_binds_packed_app(self):
+        with patch.object(image, "BUSYBOX", hashlib.sha256(b"test-only").hexdigest()):
+            with self.assertRaisesRegex(ValueError, "SHA-256"):
+                image.pack(self.manifest, self.app, self.bb, self.output, sha256="0"*64)
+            self.assertFalse(self.output.exists())
+            image.pack(self.manifest, self.app, self.bb, self.output,
+                       sha256=hashlib.sha256(elf()).hexdigest())
+
+    def test_binary_permissions(self):
+        for mode in (0o4755, 0o2755, 0o777):
+            self.app.chmod(mode)
+            with self.assertRaisesRegex(ValueError, "world-writable"):
+                self.pack()
+
     def test_formats(self):
         image.static_elf(elf())
         for bad, hint in [(b"MZ", "Windows"), (b"\xcf\xfa\xed\xfe", "Mach-O"),

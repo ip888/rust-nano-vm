@@ -119,3 +119,34 @@ asset in the same release. To rebuild, put the verified source archive
 in `tools/kernel/cache/` and run
 `KERNEL_PROFILE=oci tools/kernel/build-tiny-kernel.sh` with the Linux build
 dependencies listed in the script. The script includes the SHA-256 pin.
+
+## Verify an application in a source candidate
+
+These options require a newly staged build whose `./nanovm local run --help`
+lists them. The published v0.0.4-rc2 session supports the static workflow
+above. For a portable project directory put the manifest, executable and
+declared fixtures together. Use a trusted SHA-256 from your build records.
+
+```sh
+./nanovm local run --manifest /project/app.json --sha256 "$APP_SHA256" --budget-mib 512
+./nanovm local run --manifest /project/app.json --runtime-dir /project/glibc --sha256 "$APP_SHA256"
+./nanovm local run --manifest /project/app.json --oci-layout /project/image --oci-digest "$MANIFEST_DIGEST"
+```
+
+The application hash covers the ELF bytes packed inside the guest. For
+`--binary` supply a trusted static server. The manifest permits a limited
+dynamic profile using the exact pinned Linux amd64 loader and libraries
+in a flat private directory. Add `--runtime-dir` also for dynamic OCI input.
+The OCI digest is the trusted `sha256:…` manifest identifier. Only the
+local single-layer application profile is accepted. No registry pulls,
+host library discovery, arbitrary rootfs or container entrypoint execution.
+The caller must verify the manifest, dependencies and fixture provenance.
+Use private files without set-ID or world-write permissions.
+
+Optional `--budget-mib` reserves guest memory plus at least 64 MiB per
+worker and checks host pressure before boot and scale. A denied batch
+reports a JSON capacity event with available slots and retry guidance
+and exits 75. Reduce workers or wait for headroom. With a budget, status
+also reports the current capacity. A failed input check emits a JSON error
+and exits nonzero before any guest boots. Use `session` with the same
+options to issue multiple bounded scale commands.
