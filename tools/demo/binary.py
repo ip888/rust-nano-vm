@@ -177,6 +177,8 @@ def main():
     parser.add_argument("output", type=Path, help="fresh private directory")
     parser.add_argument("--busybox", type=Path, required=True)
     parser.add_argument("--agent", type=Path, required=True)
+    parser.add_argument("--oci-layout", type=Path, help="trusted local OCI scratch profile")
+    parser.add_argument("--oci-digest", help="required sha256:... image manifest digest")
     parser.add_argument("--runtime-dir", type=Path, help="opt into pinned Debian amd64 dynamic ELF libraries")
     parser.add_argument("--kernel", type=Path)
     parser.add_argument("--bin-dir", type=Path, default=Path("target/debug"))
@@ -185,6 +187,8 @@ def main():
     parser.add_argument("--demo", choices=("go", "rust"), help="verify the bundled example protocol")
     parser.add_argument("--compare", action="store_true", help="pair batches of 1 and N with cold boots")
     args = parser.parse_args()
+    if (args.oci_layout is None) != (args.oci_digest is None):
+        parser.error("supply --oci-layout and --oci-digest together")
     if args.action == "pack" and args.demo:
         parser.error("use run to verify a demo")
     if args.action == "run" and not args.kernel:
@@ -195,9 +199,14 @@ def main():
         parser.error("use an unprivileged Linux account")
     initial = oom_count()
     start = now()
-    cfg = pack(args.manifest, args.agent, args.busybox, args.output, args.runtime_dir)
+    oci = (args.oci_layout, args.oci_digest) if args.oci_layout is not None else None
+    cfg = pack(args.manifest, args.agent, args.busybox, args.output, args.runtime_dir, oci)
+    if oci:
+        print(f"verified local OCI linux/amd64 {args.oci_digest}")
     args.archive = args.output / "guest.cpio.gz"
     print(f"pack_us={now()-start} sha256={digest(args.archive)}", flush=True)
+    if (args.oci_layout is None) != (args.oci_digest is None):
+        parser.error("supply --oci-layout and --oci-digest together")
     if args.action == "pack":
         return
     require(not args.demo or (args.demo == "go") == ("guest_port" in cfg), "wrong demo protocol")
