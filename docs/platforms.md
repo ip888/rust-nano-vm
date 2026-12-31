@@ -82,8 +82,9 @@ in the same batch. Choose either a preset or `--workers`. The existing
 default remains one worker. On the engine host, run the local checks first.
 
 ```sh
-python3 tools/demo/connect.py --local --bundle "$pkg" doctor
-python3 tools/demo/connect.py --local --bundle "$pkg" run --preset rust-pair
+bundle=/absolute/path/printed/by/quick-start
+python3 -ISB connect.py --local --bundle "$bundle" doctor
+python3 -ISB connect.py --local --bundle "$bundle" run --preset rust-pair
 ```
 
 Doctor checks one worker and reports the CPU count. It cannot reserve future
