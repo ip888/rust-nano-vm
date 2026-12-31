@@ -88,9 +88,7 @@ fn write_then_read_file_round_trips_over_vsock() {
     let handle = hv.create_vm(&cfg).expect("create_vm");
     hv.start(handle.id).expect("start");
 
-    // /tmp is the one path guaranteed writable by an unprivileged agent
-    // in the minimal initramfs (it's a tmpfs mount, not the read-only
-    // initramfs cpio).
+    // The agent fixture supplies an empty, writable /tmp in the guest rootfs.
     let path = "/tmp/nanovm-roundtrip.bin".to_owned();
     // Use the full byte alphabet (0x00..=0xFF) so any string-only
     // encoder somewhere on the wire path (UTF-8 lossy replacement,
