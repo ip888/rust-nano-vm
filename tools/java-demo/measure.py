@@ -142,7 +142,11 @@ def main():
     parser.add_argument("--jailer", default="target/release/nanovm-jailer")
     parser.add_argument("--kernel", default="tools/kernel/cache/bzImage-jvm")
     parser.add_argument("--initramfs", default="tools/java-rootfs/cache/initramfs.cpio.gz")
+    parser.add_argument("--pace-forks", action="store_true",
+                        help="API only. Log pressure waits separately from snapshot and fork requests")
     args = parser.parse_args()
+    if args.pace_forks and not args.api_server:
+        parser.error("--pace-forks requires --api-server")
     out = args.output
     out.mkdir(mode=0o700)
     files = [str(Path(p).resolve(strict=True)) for p in
@@ -164,6 +168,8 @@ def main():
         cmd = [sys.executable, "-B", "-u", str(client), str(root / "api"),
                "--server", demo, "--kernel", kernel, "--archive", initramfs,
                "--jailer", jailer, "--worker", worker]
+        if args.pace_forks:
+            cmd.append("--pace-forks")
     info = {"argv": cmd, "sha256": hashes, "start_unix": time.time(),
             "page_bytes": os.sysconf("SC_PAGE_SIZE")}
     path = out / "trial.json"

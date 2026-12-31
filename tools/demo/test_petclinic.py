@@ -6,7 +6,7 @@ from unittest.mock import patch
 from urllib.error import HTTPError
 from urllib.parse import parse_qs
 
-from petclinic import exercise
+from petclinic import exercise, pace
 
 
 class PetclinicTest(unittest.TestCase):
@@ -92,3 +92,18 @@ class PetclinicTest(unittest.TestCase):
                        [failure(), failure(), failure()]):
             with self.assertRaises(HTTPError):
                 self.trial(owner_errors=errors)
+
+    @patch("petclinic.time.sleep")
+    def test_admission_wait_is_bounded(self, sleep):
+        with patch("petclinic.full_pressure", side_effect=[1.0, 0.99]):
+            pace()
+        sleep.assert_called_once_with(1)
+        with patch("petclinic.full_pressure", return_value=2), \
+                patch("petclinic.time.monotonic", side_effect=[0, 60]):
+            with self.assertRaisesRegex(RuntimeError, "pressure"):
+                pace()
+
+    @patch("petclinic.pace")
+    def test_no_wait_by_default(self, wait):
+        self.trial()
+        wait.assert_not_called()
