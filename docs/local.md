@@ -153,19 +153,21 @@ options to issue multiple bounded scale commands.
 
 ### Check a workload before boot
 
-In a source candidate with `--check`, validate the same packaged inputs
-and host checks as a run. For example, try the bundled sample first.
+In a source candidate with `--check`, validate application packaging
+and host capacity. Verify the kernel and fleet binaries separately with
+`sha256sum --check --strict SHA256SUMS`. Try the bundled sample first.
 
 ```sh
 ./nanovm local run --check --workers 2
-./nanovm local run --check --workers 2 --budget-mib 512 --manifest /project/app.json --sha256 "$APP_SHA256"
+./nanovm local run --check --workers 2 --budget-mib 640 --manifest /project/app.json --sha256 "$APP_SHA256"
 ```
 
 Read the JSON `capacity` event on stdout. `READY` means the requested
 width fits at this instant. The check opens no fleet, starts no guest and
 holds no reservation. Omit `--check` to run. Keep `--budget-mib` for
 admission during execution. If omitted during a check, the budget defaults
-to the requested worker count times guest MiB plus 64 MiB per worker.
+to the worker count multiplied by (guest MiB + 64). The check always
+applies admission pressure thresholds, even for an unbudgeted preview.
 A budget refusal exits 75 and reports `minimum_budget_mib`. Reduce width
 or adjust the budget within your host limits. Temporary pressure returns
 a positive retry delay. A failed host or input check exits 1. Interrupting
