@@ -74,3 +74,21 @@ not attest remote hardware. Linux applies a 120-second timeout with a
 15-second termination grace period. After a disconnect or timeout check
 the engine for surviving guests and private session directories before
 retrying. Remote SSH execution still requires an independent two-host trial.
+
+### Select a sample workload
+
+Use `--preset rust-smoke` for one worker or `--preset rust-pair` for two
+in the same batch. Choose either a preset or `--workers`. The existing
+default remains one worker. On the engine host, run the local checks first.
+
+```sh
+python3 tools/demo/connect.py --local --bundle "$pkg" doctor
+python3 tools/demo/connect.py --local --bundle "$pkg" run --preset rust-pair
+```
+
+Doctor checks one worker and reports the CPU count. It cannot reserve future
+capacity. Run checks the requested width on the engine. The JSON events
+include parent and snapshot times, per-fork milestones in microseconds,
+verified counters and inventory before stop. Check the final cleanup flag.
+On transport failure inspect the engine before retrying. Same-host evidence
+alone cannot qualify remote operation. Two-host validation remains pending.

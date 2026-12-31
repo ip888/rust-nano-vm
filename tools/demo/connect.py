@@ -63,6 +63,12 @@ def exchange(argv, cwd, request):
     return [json.loads(line) for line in data.splitlines()]
 
 
+def integer(row, name, minimum=0):
+    value = row.get(name)
+    require(type(value) is int and minimum <= value < 2**63, f"invalid {name}")
+    return value
+
+
 def validate(rows, workers):
     require(all(isinstance(row, dict) and "backend" not in row for row in rows),
             "expected Linux local session output")
@@ -70,19 +76,30 @@ def validate(rows, workers):
     if workers is None:
         require(events == ["doctor"] and rows[0].get("busybox_installed") is True,
                 "check the Linux host and complete ./nanovm local setup there")
+        integer(rows[0], "cpus", 1)
         return
     require(events == ["prepare", "snapshot", "scale", "status", "stop"], "incomplete session")
+    require(type(workers) is int and workers in (1, 2, 4)
+            and integer(rows[0], "cpus", 1) >= workers
+            and integer(rows[0], "memory_mib") == 192, "unexpected sample configuration")
+    integer(rows[1], "parent_ready_us")
+    integer(rows[1], "snapshot_us")
     scale, status, stop = rows[2:]
     jobs = scale.get("results")
-    require(isinstance(jobs, list) and len(jobs) == scale.get("workers") == workers,
+    require(isinstance(jobs, list) and len(jobs) == integer(scale, "workers") == workers,
             "unexpected batch size")
     ids = set()
     for job in jobs:
-        require(isinstance(job, dict) and job.get("counter") == 1 and job.get("fixture") == "WarmSeed",
+        require(isinstance(job, dict) and integer(job, "counter") == 1 and job.get("fixture") == "WarmSeed",
                 "wrong sample result")
         ident = job.get("fork_id")
         require(isinstance(ident, str) and ident and ident not in ids, "missing or repeated fork ID")
+        require(re.fullmatch(r"[A-Za-z0-9_-]{1,128}", ident), "invalid fork ID")
+        require(integer(job, "fork_api_us") <= integer(job, "ready_us") <= integer(job, "result_us"),
+                "inconsistent worker milestones")
         ids.add(ident)
+    for field in ("guests", "snapshots", "forks"):
+        integer(status, field)
     require(status == dict(event="status", guests=0, snapshots=1, forks=workers)
             and stop.get("cleaned") is True, "verify Linux host cleanup")
 
@@ -94,12 +111,15 @@ def main():
     destination.add_argument("--ssh", metavar="USER@HOST", help="authorized Linux host with a known key")
     parser.add_argument("--bundle", required=True, help="absolute verified bundle directory on Linux")
     parser.add_argument("action", choices=("doctor", "run"))
-    parser.add_argument("--workers", type=int, choices=(1, 2, 4))
+    presets = {"rust-smoke": 1, "rust-pair": 2}
+    scale = parser.add_mutually_exclusive_group()
+    scale.add_argument("--workers", type=int, choices=(1, 2, 4))
+    scale.add_argument("--preset", choices=presets, help="one or two WarmSeed workers")
     args = parser.parse_args()
     doctor = args.action == "doctor"
-    if doctor and args.workers:
-        parser.error("--workers applies only to run")
-    workers = None if doctor else args.workers or 1
+    if doctor and (args.workers or args.preset):
+        parser.error("--workers and --preset apply only to run")
+    workers = None if doctor else args.workers or presets.get(args.preset, 1)
     request = b"" if doctor else f"prepare\nsnapshot\nscale --workers {workers}\nstatus\nstop\n".encode()
     argv, cwd = command(args.ssh, args.bundle, doctor)
     rows = exchange(argv, cwd, request)
