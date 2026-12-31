@@ -758,12 +758,12 @@ block; "Low" is hygiene.
   the new flag. Standalone launches must set `--expected-peer-uid`
   explicitly. Retain private socket directories and per-service accounts.
   This check cannot distinguish processes running under the same UID.
-- **G12 — Control-plane error bodies leak the resource kind on
-  cross-org access.** The handler returns 404 with the standard JSON
-  body `{"error":"vm not found"}` / `{"error":"snapshot not found"}`,
-  revealing whether the caller targeted the right route. A generic
-  "not found" body across every resource would close the oracle; worth
-  doing when we rework error shapes.
+- **G12 — Control-plane resource lookup errors.** An unknown VM,
+  an unknown snapshot and a VM or snapshot owned by another organization
+  produce the same HTTP 404 JSON error. The server can log a diagnostic
+  code at debug level. Role checks still return 403. The guarantee covers
+  the resource error envelope only. Guest HTTP responses, unmatched routes,
+  timings and transport errors are separate. See [migration notes](rbac.md#resource-errors).
 - **G13 — Administrative write limits.** Each control-plane process
   shares a token bucket per organization across key issuance and
   revocation. Both operations check the administrator role first.

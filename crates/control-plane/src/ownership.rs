@@ -305,15 +305,19 @@ impl OwnershipMap {
     }
 
     /// Verify `caller` may touch `vm`. Errors with
-    /// [`ApiError::Forbidden`] (`cross_org`) when the recorded owner
-    /// disagrees. `pub(crate)` because `ApiError` is a crate-internal
-    /// enum; route handlers are the only intended callers.
+    /// [`ApiError::NotFound`] when the recorded owner disagrees — G12
+    /// of `docs/threat-model.md`: a 403 would prove the id exists, so
+    /// cross-tenant accesses look the same on the wire as missing ids.
+    /// The detailed `cross_org` reason stays in server logs via
+    /// `error.rs`'s `detail_code` / `detail_message` fields.
+    /// `pub(crate)` because `ApiError` is a crate-internal enum; route
+    /// handlers are the only intended callers.
     pub(crate) fn require_vm_access(&self, vm: VmId, caller: &OrgId) -> Result<(), ApiError> {
         let owner = self.vm_owner(vm);
         if &owner == caller {
             Ok(())
         } else {
-            Err(ApiError::Forbidden {
+            Err(ApiError::NotFound {
                 code: "cross_org",
                 message: format!(
                     "vm {} is owned by a different org; \
@@ -325,7 +329,8 @@ impl OwnershipMap {
     }
 
     /// Verify `caller` may touch `snap`. `pub(crate)` for the same
-    /// reason as [`require_vm_access`](Self::require_vm_access).
+    /// reason as [`require_vm_access`](Self::require_vm_access). Also
+    /// renders as a generic 404 on the wire per G12.
     pub(crate) fn require_snapshot_access(
         &self,
         snap: SnapshotId,
@@ -335,7 +340,7 @@ impl OwnershipMap {
         if &owner == caller {
             Ok(())
         } else {
-            Err(ApiError::Forbidden {
+            Err(ApiError::NotFound {
                 code: "cross_org",
                 message: format!(
                     "snapshot {} is owned by a different org; \
@@ -387,13 +392,15 @@ mod tests {
     }
 
     #[test]
-    fn require_rejects_cross_org_with_forbidden() {
+    fn require_rejects_cross_org_with_not_found() {
+        // G12: a cross-tenant access must render as 404, not 403, so
+        // the response body doesn't prove the id exists.
         let m = map();
         m.record_vm(VmId(1), org("acme"));
         let err = m.require_vm_access(VmId(1), &org("globex")).unwrap_err();
         match err {
-            ApiError::Forbidden { code, .. } => assert_eq!(code, "cross_org"),
-            other => panic!("expected Forbidden, got {other:?}"),
+            ApiError::NotFound { code, .. } => assert_eq!(code, "cross_org"),
+            other => panic!("expected NotFound, got {other:?}"),
         }
     }
 
@@ -402,9 +409,9 @@ mod tests {
         let m = map();
         // Nobody recorded VmId(7). Default org is allowed.
         assert!(m.require_vm_access(VmId(7), &OrgId::default_org()).is_ok());
-        // A non-default org sees a Forbidden.
+        // A non-default org sees a NotFound (G12: same wire as missing).
         let err = m.require_vm_access(VmId(7), &org("acme")).unwrap_err();
-        assert!(matches!(err, ApiError::Forbidden { .. }));
+        assert!(matches!(err, ApiError::NotFound { .. }));
     }
 
     #[test]
