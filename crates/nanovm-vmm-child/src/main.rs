@@ -38,6 +38,16 @@ struct Args {
     /// it cares about the leftover.
     #[arg(long)]
     socket: PathBuf,
+
+    /// Only accept the socket's peer when its effective UID matches
+    /// this value. Omit to disable the check (today's default, kept
+    /// so existing operators don't break on upgrade). Closes G11
+    /// from `docs/threat-model.md`: the Unix socket lives in a
+    /// shared directory and filesystem permissions alone are weak
+    /// defence in depth. Filled in by the fleet with the orchestrator's
+    /// own effective UID.
+    #[arg(long)]
+    expected_peer_uid: Option<u32>,
 }
 
 #[tokio::main(flavor = "current_thread")]
@@ -87,6 +97,16 @@ async fn main() -> anyhow::Result<()> {
             return Ok(());
         }
     };
+
+    // The jailer may have dropped privileges. Check the connecting
+    // process against the fleet's expected UID before reading a frame.
+    if let Some(expected) = args.expected_peer_uid {
+        let peer_uid = stream.peer_cred()?.uid();
+        anyhow::ensure!(
+            peer_uid == expected,
+            "peer UID {peer_uid} does not match expected {expected}"
+        );
+    }
 
     let (reader, writer) = stream.into_split();
 

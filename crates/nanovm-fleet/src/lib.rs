@@ -486,6 +486,10 @@ impl ProcessFleet {
         if let Some(parent) = &self.config.cgroup_parent {
             cmd.arg("--cgroup-parent").arg(parent);
         }
+        // Authenticate the connecting fleet even when the jailer changes
+        // the worker UID. Always pass the check through both launch paths.
+        cmd.arg("--expected-peer-uid")
+            .arg(rustix::process::geteuid().as_raw().to_string());
         // CI occasionally races an in-flight relink of the jailer/worker
         // binary and returns ETXTBSY from execve(). Treat that as transient.
         let mut child = None;
