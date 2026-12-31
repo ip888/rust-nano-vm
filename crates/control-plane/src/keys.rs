@@ -19,14 +19,32 @@
 use std::sync::Arc;
 
 use axum::{
-    extract::{rejection::PathRejection, Extension, Path},
+    extract::{rejection::PathRejection, Extension, Path, State},
     http::StatusCode,
     Json,
 };
 use serde::{Deserialize, Serialize};
 
+use crate::admin_rate_limit::AdminRateLimit;
 use crate::auth::{require_role, ApiTokens, OrgId, Role, RuntimeTokenInfo, TokenId};
 use crate::error::ApiError;
+
+/// Shared helper: enforce the per-org admin-write rate limit, and
+/// translate a bucket-empty refusal into a 429 with `Retry-After`.
+/// Closes G13 from `docs/threat-model.md` — admin-token minting and
+/// revocation cannot be driven at line rate even if an admin bearer
+/// leaks. The `code` is stable so clients can distinguish it from
+/// the separate `fork_quota_exceeded` counter.
+fn enforce_admin_rate_limit(rate_limit: &AdminRateLimit, org: &OrgId) -> Result<(), ApiError> {
+    match rate_limit.try_acquire(Some(org.as_str())) {
+        Ok(()) => Ok(()),
+        Err(retry_after_secs) => Err(ApiError::TooManyRequests {
+            code: "admin_rate_limited",
+            message: "admin write rate limit exceeded; see Retry-After".to_owned(),
+            retry_after_secs,
+        }),
+    }
+}
 
 /// Response body for `POST /v1/keys`. The `token` field is the only
 /// time the plaintext bearer is exposed; the caller MUST persist it
@@ -72,11 +90,17 @@ impl From<RuntimeTokenInfo> for KeyEntry {
 /// to the org until an admin revokes it, so it's classified as an
 /// admin-scope operation alongside billing.
 pub(crate) async fn issue_key(
+    State(state): State<crate::routes::AppState>,
     Extension(tokens): Extension<Arc<ApiTokens>>,
     Extension(org): Extension<OrgId>,
     Extension(role): Extension<Role>,
 ) -> Result<(StatusCode, Json<IssueKeyResponse>), ApiError> {
     require_role(role, Role::Admin)?;
+    // G13: cap the per-org admin-write rate before minting anything.
+    // Enforced after the role check so a non-admin never contributes
+    // to the bucket (and so a 403 is returned ahead of 429 for a
+    // misconfigured caller, which is the clearer debugging signal).
+    enforce_admin_rate_limit(&state.admin_rate_limit, &org)?;
     let issued = tokens.issue(org);
     Ok((
         StatusCode::CREATED,
@@ -109,12 +133,19 @@ pub(crate) async fn list_keys(
 /// avoid leaking other orgs' id space). Env tokens are never revokable
 /// here; the operator manages them out of band.
 pub(crate) async fn revoke_key(
+    State(state): State<crate::routes::AppState>,
     Extension(tokens): Extension<Arc<ApiTokens>>,
     Extension(org): Extension<OrgId>,
     Extension(role): Extension<Role>,
     id: Result<Path<String>, PathRejection>,
 ) -> Result<StatusCode, ApiError> {
     require_role(role, Role::Admin)?;
+    // G13: revocation shares the admin bucket with issuance. In practice
+    // revokes are rarer than mints, so they only contribute a little
+    // churn to the shared bucket — but sharing closes a hole where
+    // an attacker on a leaked admin key issues a key, revokes it, and
+    // repeats to drain the audit log without hitting a rate cap.
+    enforce_admin_rate_limit(&state.admin_rate_limit, &org)?;
     let Path(id) = id?;
     let id = TokenId(id);
     if tokens.revoke(&id, &org) {
