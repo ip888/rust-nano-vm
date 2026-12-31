@@ -54,6 +54,12 @@ jobs:
             "$exe" --probe || rc=$?
             test "$rc" = 1
           fi
+      - name: Compile A2 setup and test without device access
+        run: |
+          args=(--locked -p vm-kvm --features arm64-prepare --example arm64_prepare --lib)
+          cargo clippy "${args[@]}" -- -D warnings
+          cargo test "${args[@]}"
+          cargo build "${args[@]}"
       - name: Native contract tests and guest agent build
         run: |
           cargo test --locked -p snapshot -p vm-kvm --lib

@@ -2,6 +2,9 @@
 //! port I/O, boot_params, PIT and CPUID. No guest allocation or KVM ioctl.
 use std::ops::Range;
 
+#[cfg(feature = "arm64-prepare")]
+pub mod handshake;
+
 const MIB: u64 = 1 << 20;
 const RAM: Range<u64> = 0x4000_0000..0x5000_0000;
 const DTB: u64 = RAM.end - 2 * MIB;

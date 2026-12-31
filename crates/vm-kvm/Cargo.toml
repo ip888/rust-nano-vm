@@ -12,6 +12,7 @@ readme = "../../README.md"
 
 [dependencies]
 clap = { workspace = true, optional = true }
+sha2 = { version = "0.10.9", optional = true }
 vm-core = { workspace = true, features = ["serde"] }
 kvm-ioctls = { version = "0.25.0", optional = true }
 kvm-bindings = { version = "0.14.0", optional = true }
@@ -58,6 +59,7 @@ seccompiler = { workspace = true, optional = true }
 default = []
 # Standalone capability example. Do not pull in the x86 boot and restore path.
 arm64-probe = ["dep:clap", "dep:kvm-ioctls", "dep:kvm-bindings"]
+arm64-prepare = ["arm64-probe", "dep:sha2", "dep:proto"]
 # Enable the real KVM backend. Requires Linux + /dev/kvm at runtime.
 kvm = ["dep:kvm-ioctls", "dep:kvm-bindings", "dep:vm-memory", "dep:linux-loader", "dep:libc", "dep:vmm-sys-util", "dep:virtio-vsock", "dep:virtio-net", "dep:virtio-queue", "dep:proto", "dep:snapshot", "dep:serde", "dep:serde_json", "dep:seccompiler"]
 # Opt in to the userspace smoltcp TCP/IP stack as the virtio-net
@@ -72,3 +74,7 @@ workspace = true
 [[example]]
 name = "arm64_probe"
 required-features = ["arm64-probe"]
+
+[[example]]
+name = "arm64_prepare"
+required-features = ["arm64-prepare"]
