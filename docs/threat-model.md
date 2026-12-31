@@ -750,14 +750,14 @@ block; "Low" is hygiene.
 
 ### Low
 
-- **G11 — `vmm-ipc` UDS has no peer-UID check.**
-  _Status: **RESOLVED** by [PR #365](https://github.com/ip888/rust-nano-vm/pull/365)._
-  `nanovm-vmm-child` now takes `--expected-peer-uid` and calls
-  `tokio::net::UnixStream::peer_cred()` (`SO_PEERCRED`) on the
-  accepted connection before processing any frames; a mismatch
-  rejects the peer and exits the worker non-zero. The fleet passes
-  its own effective UID through the jailer so a sibling local user
-  cannot drive a worker even if they can reach the socket file.
+- **G11 — Worker socket peer identity.** Fleet launches pass the
+  orchestrator's effective UID through the jailer. Before processing
+  any frames, the worker requires the kernel-reported peer UID to
+  match. Missing credentials or a mismatch terminate that worker.
+  Deploy fleet, jailer and worker together. Older components may reject
+  the new flag. Standalone launches must set `--expected-peer-uid`
+  explicitly. Retain private socket directories and per-service accounts.
+  This check cannot distinguish processes running under the same UID.
 - **G12 — Control-plane error bodies leak the resource kind on
   cross-org access.** The handler returns 404 with the standard JSON
   body `{"error":"vm not found"}` / `{"error":"snapshot not found"}`,

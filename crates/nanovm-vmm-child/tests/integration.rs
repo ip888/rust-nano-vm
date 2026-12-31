@@ -358,7 +358,7 @@ async fn spawn_worker_with_expected_uid(
         .arg(expected_uid.to_string())
         .env("RUST_LOG", "warn")
         .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
         .kill_on_drop(true)
         .spawn()
         .expect("spawn vmm-child");
@@ -372,11 +372,9 @@ async fn spawn_worker_with_expected_uid(
 }
 
 #[cfg(unix)]
-fn own_uid() -> u32 {
+fn own_uid(tmp: &tempfile::TempDir) -> u32 {
     use std::os::unix::fs::MetadataExt;
-    std::fs::metadata("/proc/self/stat")
-        .map(|m| m.uid())
-        .unwrap_or(0)
+    std::fs::metadata(tmp.path()).unwrap().uid()
 }
 
 #[tokio::test]
@@ -386,7 +384,7 @@ async fn expected_peer_uid_matches_own_uid_accepts_connection() {
     // was told to expect, the worker accepts the connection and the
     // normal request loop proceeds.
     let tmp = tempfile::tempdir().unwrap();
-    let (mut child, socket) = spawn_worker_with_expected_uid(&tmp, own_uid()).await;
+    let (mut child, socket) = spawn_worker_with_expected_uid(&tmp, own_uid(&tmp)).await;
     let mut stream = connect(&socket).await;
     assert_eq!(roundtrip(&mut stream, Request::Ping).await, Response::Pong);
     let _ = roundtrip(&mut stream, Request::Shutdown).await;
@@ -404,52 +402,31 @@ async fn expected_peer_uid_mismatch_closes_connection() {
     // cannot have and confirm the worker drops the connection and
     // exits non-zero.
     let tmp = tempfile::tempdir().unwrap();
-    let bogus_uid = own_uid().wrapping_add(1);
-    let (mut child, socket) = spawn_worker_with_expected_uid(&tmp, bogus_uid).await;
+    let bogus_uid = own_uid(&tmp).wrapping_add(1);
+    let (child, socket) = spawn_worker_with_expected_uid(&tmp, bogus_uid).await;
     let mut stream = connect(&socket).await;
 
-    // The worker will close the socket after the peer-cred check
-    // fails. A write may succeed into the kernel buffer, but the
-    // read must observe EOF. We don't assert on write ordering; we
-    // assert that we cannot complete a ping round trip and that the
-    // worker exits non-zero.
-    let _ = stream.write_all(b"junk\n").await;
-    drop(stream);
-
-    let status = timeout(Duration::from_secs(5), child.wait())
+    // The kernel can accept a write before the peer exits. Use a
+    // valid frame and require the specific pre-protocol rejection.
+    let _ = write_frame(&mut stream, &Request::Ping).await;
+    let response = timeout(
+        Duration::from_secs(3),
+        read_frame::<_, Response>(&mut stream),
+    )
+    .await
+    .expect("worker did not close the socket");
+    assert!(response.is_err(), "unexpected IPC response");
+    let output = timeout(Duration::from_secs(5), child.wait_with_output())
         .await
         .expect("worker did not exit after rejecting peer")
         .expect("worker wait");
+    assert!(!output.status.success());
+    let error = String::from_utf8_lossy(&output.stderr);
     assert!(
-        !status.success(),
-        "worker should exit non-zero after peer UID mismatch, got {status:?}"
+        error.contains(&format!(
+            "peer UID {} does not match expected {bogus_uid}",
+            own_uid(&tmp)
+        )),
+        "{error}"
     );
-}
-
-/// G11 regression (coordinator review): the peer-UID check compares
-/// against the *connector's* EUID (what the fleet passes as
-/// `--expected-peer-uid`), NOT against the worker's own
-/// `getuid()`. The jailer's `--run-as-uid` (PR 350, G2) can drop the
-/// worker to a UID different from the orchestrator's; this test
-/// proves an equality check against the test-process UID still
-/// accepts a connection, i.e. the worker does not secretly compare
-/// peer against itself.
-///
-/// We can't easily spawn the worker under a non-test UID without
-/// root, so we pass an explicit UID that is NOT `getuid()` would be
-/// rejected — but is the same as the connecting peer. We do this by
-/// passing `--expected-peer-uid = <test uid>` while keeping the
-/// worker binary running as the test uid, then verify ping succeeds.
-/// (This mirrors the happy-path test but spells out the invariant
-/// in a dedicated test name for the audit trail.)
-#[tokio::test]
-#[cfg(unix)]
-async fn expected_peer_uid_is_connectors_uid_not_workers_own() {
-    let tmp = tempfile::tempdir().unwrap();
-    let (mut child, socket) = spawn_worker_with_expected_uid(&tmp, own_uid()).await;
-    let mut stream = connect(&socket).await;
-    assert_eq!(roundtrip(&mut stream, Request::Ping).await, Response::Pong);
-    let _ = roundtrip(&mut stream, Request::Shutdown).await;
-    drop(stream);
-    let _ = timeout(Duration::from_secs(3), child.wait()).await;
 }
