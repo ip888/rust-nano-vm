@@ -41,8 +41,11 @@ The console requires an active systemd user manager with support for
 transient services. Each authenticated worker request has its own
 idempotency key. The page sends the next request only after seeing the
 previous result. Before launch and each fork the controller requires
-1350 MiB available RAM, 4096 MiB free swap, 1750 MiB free on /var/tmp and full memory
-pressure avg10 below 1%. The pinned CLI also runs its own doctor checks.
+1606 MiB available RAM, 4096 MiB free swap, 2006 MiB free on /var/tmp and full
+memory pressure avg10 below 1%. The RAM and disk checks include 256 MiB for
+one 192 MiB guest and worker overhead above the host floors. The authenticated
+page reports the limiting resource. The check cannot reserve capacity across
+processes. The pinned CLI also runs its own doctor checks.
 
 Each per-trial service has a 140-second maximum lifetime and a five-second
 stop timeout. The service includes the engine and workers even when they

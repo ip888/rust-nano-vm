@@ -59,7 +59,9 @@ def duration(row, key):
 
 
 class CapacityError(Exception):
-    pass
+    @property
+    def reason(self):
+        return str(self) if str(self) in ("ram", "swap", "pressure", "disk") else "unknown"
 
 
 def capacity():
@@ -68,8 +70,17 @@ def capacity():
     psi = Path("/proc/pressure/memory").read_text().split("full avg10=")[1].split()[0]
     swap = next(int(line.split()[1]) for line in info if line.startswith("SwapFree:"))
     disk = shutil.disk_usage("/var/tmp").free // 1024**2
-    if available < 1350 * 1024 or swap < 4096 * 1024 or not 0 <= float(psi) < 1.0 or disk < 1750:
-        raise CapacityError()
+    # All presets use the same single 192 MiB worker sequentially.
+    # Protect the host floor after accounting for RAM and worker overhead.
+    reservation = 192 + 64
+    if available < (1350 + reservation) * 1024:
+        raise CapacityError("ram")
+    if swap < 4096 * 1024:
+        raise CapacityError("swap")
+    if not 0 <= float(psi) < 1.0:
+        raise CapacityError("pressure")
+    if disk < 1750 + reservation:
+        raise CapacityError("disk")
     return dict(available_mib=available // 1024, disk_mib=disk, full_avg10=float(psi))
 
 
@@ -215,15 +226,16 @@ class Trial:
                     phase = "complete"
                 except InterruptedError:
                     phase = "cancelled"
-                except CapacityError:
+                except CapacityError as error:
+                    self.update(refusal=error.reason)
                     phase = "capacity"
                 except Exception:
                     phase = "failed"
                 finally:
                     self.update(phase="cleaning")
                     clean = finish(proc, unit)
-        except CapacityError:
-            self.update(phase="capacity", cleaned=True)
+        except CapacityError as error:
+            self.update(phase="capacity", refusal=error.reason, cleaned=True)
             return
         except Exception:
             clean = False
