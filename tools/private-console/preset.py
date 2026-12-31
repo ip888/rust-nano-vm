@@ -58,12 +58,17 @@ def duration(row, key):
     return value
 
 
+class CapacityError(Exception):
+    pass
+
+
 def capacity():
     info = Path("/proc/meminfo").read_text().splitlines()
     available = next(int(line.split()[1]) for line in info if line.startswith("MemAvailable:"))
     psi = Path("/proc/pressure/memory").read_text().split("full avg10=")[1].split()[0]
-    require(available >= 1350 * 1024 and float(psi) < 1.0)
-    require(shutil.disk_usage("/var/tmp").free >= 1750 * 1024**2)
+    if (available < 1350 * 1024 or float(psi) >= 1.0
+            or shutil.disk_usage("/var/tmp").free < 1750 * 1024**2):
+        raise CapacityError()
 
 
 def launch(dest, unit):
@@ -196,11 +201,16 @@ class Trial:
                     phase = "complete"
                 except InterruptedError:
                     phase = "cancelled"
+                except CapacityError:
+                    phase = "capacity"
                 except Exception:
                     phase = "failed"
                 finally:
                     self.update(phase="cleaning")
                     clean = finish(proc, unit)
+        except CapacityError:
+            self.update(phase="capacity", cleaned=True)
+            return
         except Exception:
             clean = False
             phase = "failed"

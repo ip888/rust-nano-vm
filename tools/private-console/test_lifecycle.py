@@ -9,7 +9,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from console import Access, Local, exit_code
-from preset import Trial, finish
+from preset import CapacityError, Trial, finish
 
 
 def child(script):
@@ -18,6 +18,16 @@ def child(script):
 
 
 class Lifecycle(unittest.TestCase):
+    @patch("preset.stage")
+    @patch("preset.capacity", side_effect=CapacityError)
+    @patch("preset.launch")
+    def test_pressure_denies_launch(self, launch, *_):
+        trial = Trial(None)
+        trial.run()
+        self.assertEqual(trial.status()["phase"], "capacity")
+        self.assertEqual(exit_code(trial.status()), 1)
+        launch.assert_not_called()
+
     def test_watchdog_interrupts_stalled_http(self):
         trial = Trial(None)
         with Local(trial) as server, socket.create_connection(server.server_address) as conn:

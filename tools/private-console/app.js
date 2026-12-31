@@ -12,7 +12,8 @@ async function post(path, keepalive = false) {
 }
 function display(data) {
   const {phase, workers, cleaned} = data;
-  show(phase === "blocked" ? "Stopped. Inspect the terminal and verify cleanup." :
+  show(phase === "capacity" ? "Stopped for host capacity. Check pressure, RAM and disk in the terminal." :
+       phase === "blocked" ? "Stopped. Inspect the terminal and verify cleanup." :
        cleaned ? "Trial " + phase + " · cleanup verified" : "Session · " + phase);
   if (data.parent_us !== undefined) {
     byId("results").hidden = false;
