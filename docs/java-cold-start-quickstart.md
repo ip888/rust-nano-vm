@@ -197,3 +197,22 @@ for an honest comparison with CRaC, AWS Lambda SnapStart, Project Leyden, and
 GraalVM Native Image. For many deployments one of those is the better fit;
 this guide assumes you have read that page and decided a kernel-level
 snapshot is what you want.
+
+### Optional pacing for the API acceptance recorder
+
+For the [three-copy API trial](intel-kvm-acceptance-2026-12-29.md)
+on a memory-constrained Intel laptop, set the paths to the verified
+guest and release binaries and use a fresh private output directory.
+
+```sh
+python3 -B tools/java-demo/measure.py "$work/timed-api" \
+  --api-server "$server" --worker "$worker" --jailer "$jailer" \
+  --kernel "$kernel" --initramfs "$archive" --pace-forks
+```
+
+This option waits up to 60 seconds before each fork for Linux full memory
+PSI avg10 to fall below 1 percent. It leaves all abort conditions and
+the Java acknowledgment deadline in place. Report each pre_fork_wait_s
+separately from the snapshot and fork POST elapsed_us values. Include
+the waits in full trial wall time. Do not compare paced and unpaced runs
+as if the admission conditions were identical.

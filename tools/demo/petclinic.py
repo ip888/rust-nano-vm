@@ -1,5 +1,6 @@
 """Private client of tools/java-demo/measure.py --api-server."""
 import argparse
+from functools import partial
 import json
 from pathlib import Path
 import signal
@@ -10,7 +11,29 @@ from urllib.parse import urlencode
 from smoke import oom_count, require, run_private
 
 
-def exercise(api, app, memory):
+def full_pressure():
+    lines = Path("/proc/pressure/memory").read_text().splitlines()
+    full = next(line for line in lines if line.startswith("full "))
+    return float(full.split()[1].split("=")[1])
+
+
+def pace():
+    start = time.monotonic()
+    while full_pressure() >= 1:
+        require(time.monotonic() - start < 60, "host pressure did not settle before fork")
+        time.sleep(1)
+    elapsed = time.monotonic() - start
+    require(elapsed < 60, "host pressure did not settle before fork")
+    print(f"pre_fork_wait_s={elapsed:.6f}", flush=True)
+
+
+def exercise(api, app, memory, *, pace_forks=False):
+    def measured_post(path):
+        start = time.monotonic_ns()
+        result = api(path, "POST", timeout=90)
+        print(f"POST {path} elapsed_us={(time.monotonic_ns() - start) // 1000}", flush=True)
+        return result
+
     golden = api("/vms", "POST", {"template": app, "memory_mib": memory,
                                   "port_forwards": [{"guest_port": p} for p in (8080, 8081)]})["id"]
     api(f"/vms/{golden}/start", "POST")
@@ -112,11 +135,13 @@ def exercise(api, app, memory):
     check(golden, "Madison")
     edit(golden, "NanoSeed")
     check(golden, "NanoSeed")
-    snap = api(f"/vms/{golden}/snapshot", "POST", timeout=90)["id"]
+    snap = measured_post(f"/vms/{golden}/snapshot")["id"]
     ids = set()
     cities = {golden: "NanoSeed"}
     for index in range(1, 4):
-        child = api(f"/snapshots/{snap}/fork", "POST", timeout=90)["vm"]["id"]
+        if pace_forks:
+            pace()
+        child = measured_post(f"/snapshots/{snap}/fork")["vm"]["id"]
         require(child not in cities, "reused VM id")
         identity, ack = [bytes(api(f"/vms/{child}/files?path=/run/nanovm/{name}")["content"]).strip()
                          for name in ("fork_id", "fork_hook_done")]
@@ -139,7 +164,10 @@ if __name__ == "__main__":
     parser.add_argument("output", type=Path)
     for name in ("kernel", "archive", "server", "worker", "jailer"):
         parser.add_argument("--" + name, type=Path, required=True)
+    parser.add_argument("--pace-forks", action="store_true",
+                        help="wait up to 60 s for full memory PSI avg10 below 1 before each fork")
     args = parser.parse_args()
     args.app = "petclinic"
     args.output.absolute().mkdir(mode=0o700)
-    run_private(args, 2048, "initramfs+fork-hook", exercise, oom_count())
+    run_private(args, 2048, "initramfs+fork-hook",
+                partial(exercise, pace_forks=args.pace_forks), oom_count())
