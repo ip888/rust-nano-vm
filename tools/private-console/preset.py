@@ -88,8 +88,9 @@ def finish(proc, unit, timeout=20):
     try:
         # communicate owns EOF and drains output from any step in progress.
         output = proc.communicate(timeout=timeout)[0]
-        return (proc.returncode == 0 and
-                json.loads(output.splitlines()[-1]) == {"event": "stop", "cleaned": True})
+        stop = json.loads(output.splitlines()[-1])
+        return (proc.returncode == 0 and stop == {"event": "stop", "cleaned": True}
+                and stop["cleaned"] is True)
     except Exception:
         try:
             subprocess.run(["/usr/bin/systemctl", "--user", "stop", unit], timeout=10,
@@ -204,7 +205,8 @@ class Trial:
                                             ("fork_api_us", "ready_us", "result_us")}))
                         self.update(workers=rows.copy())
                     inventory = step("status")
-                    require((inventory["guests"], inventory["snapshots"], inventory["forks"]) == (0, 1, 3))
+                    counts = (inventory["guests"], inventory["snapshots"], inventory["forks"])
+                    require(all(type(n) is int for n in counts) and counts == (0, 1, len(JOBS)))
                     phase = "complete"
                 except InterruptedError:
                     phase = "cancelled"

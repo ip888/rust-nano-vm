@@ -76,6 +76,12 @@ class Batch(unittest.TestCase):
             code, report = self.run_suite(session)
             self.assertEqual((code, report["phase"], report["cleaned"]), (1, "failed", True))
 
+    def test_strict_inventory_and_stop_types(self):
+        for session, phase in ((SESSION.replace("guests=0", "guests=False"), "failed"),
+                               (SESSION.replace("cleaned=True", "cleaned=1"), "blocked")):
+            code, report = self.run_suite(session)
+            self.assertEqual((code, report["phase"]), (1, phase))
+
     def test_unconfirmed_stop_fails_even_after_three_results(self):
         code, report = self.run_suite(SESSION.replace("cleaned=True", "cleaned=False"))
         self.assertEqual(len(report["workers"]), 3)
