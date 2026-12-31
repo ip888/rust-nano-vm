@@ -103,7 +103,7 @@ class Admission:
                 self.high[name] = max(self.high[name], mib)
                 self._recount()
 
-    def _view(self, name, ticket=None):
+    def _view(self, name, ticket=None, bypass=None):
         host = self.read()
         if host.oom_kills != self.initial:
             raise RuntimeError("host OOM count changed, stop the runner")
@@ -130,7 +130,7 @@ class Admission:
         # before draining active reservations for a larger feasible waiter.
         # A request that could not fit even when idle cannot block the queue.
         idle = min(self.budget, host.available_mib - 1350, host.disk_free_mib - 1750)
-        bypass = []
+        bypass = [] if bypass is None else bypass
         if min(limits.values()) > 0:
             for key, pending in self.waiters.items():
                 if key is ticket:
@@ -145,9 +145,6 @@ class Admission:
                     break
                 bypass.append(pending)
         slots = max(0, min(limits.values()))
-        if slots and ticket is not None:
-            for pending in bypass:
-                pending.skips += 1
         stale = sum(now >= end for _, end in self.holders.values())
         return dict(status="READY" if slots else "BUSY", retryable=not slots,
                     reason=None if slots else min(limits, key=limits.get),
@@ -161,8 +158,10 @@ class Admission:
             return self._view(name)
 
     @contextmanager
-    def reserve(self, name, deadline, cancel, *, wait=False):
-        if not math.isfinite(deadline):
+    def reserve(self, name, deadline, cancel, *, wait=False, job_deadline=None):
+        if job_deadline is None:
+            job_deadline = deadline
+        if not math.isfinite(deadline) or not math.isfinite(job_deadline) or job_deadline < deadline:
             raise ValueError("finite admission deadline required")
         start = self.clock()
         ticket, last = object(), None
@@ -176,13 +175,20 @@ class Admission:
                         if last is not None:
                             raise Busy(last)
                         raise TimeoutError("admission deadline")
-                    state = self._view(name, ticket)
+                    bypass = []
+                    state = self._view(name, ticket, bypass)
+                    if cancel.is_set():
+                        raise CancelledError()
                     left = deadline - self.clock()
                     if left <= 0:
+                        if last is not None:
+                            raise Busy(last)
                         raise TimeoutError("admission deadline")
                     if state["available_slots"]:
                         self.waiters.pop(ticket, None)
-                        self.holders[ticket] = name, deadline
+                        for pending in bypass:
+                            pending.skips += 1
+                        self.holders[ticket] = name, job_deadline
                         self._recount()
                         self.peak = max(self.peak, self.active)
                         break

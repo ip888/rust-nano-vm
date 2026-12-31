@@ -161,3 +161,21 @@ class Limits(unittest.TestCase):
         self.assertEqual(self.gate.status("small")["waiting"], 0)
         with self.assertRaises(ValueError), self.gate.reserve("small", float("nan"), self.cancel):
             self.fail()
+
+    def test_deadline_during_second_host_sample(self):
+        self.host = replace(self.host, disk_free_mib=1800)
+        def slow():
+            self.t = 11
+            return self.host
+        self.cancel.wait = Mock(side_effect=lambda _: setattr(self.gate, "read", slow))
+        with self.assertRaises(Busy) as error, self.reserve(wait=True):
+            self.fail()
+        self.assertEqual(error.exception.status["reason"], "disk")
+        self.assertFalse(self.gate.waiters)
+
+    def test_holder_uses_execution_deadline(self):
+        with self.gate.reserve("small", 5, self.cancel, job_deadline=30):
+            self.t = 6
+            self.assertEqual(self.gate.status("big")["stale_reservations"], 0)
+            self.t = 30
+            self.assertEqual(self.gate.status("big")["stale_reservations"], 1)

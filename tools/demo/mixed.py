@@ -222,7 +222,7 @@ class Fleet:
         # before its outer execution watchdog. Preserve the original deadline.
         now_s = time.monotonic()
         admit_by = min(now_s + 5, now_s + (deadline - now_s) / 2)
-        with self.gate.reserve(job["template"], admit_by, cancel, wait=True) as delay:
+        with self.gate.reserve(job["template"], admit_by, cancel, wait=True, job_deadline=deadline) as delay:
             row = self._invoke(job, attempt, deadline, cancel)
             row["admission_us"] = delay
             return row
