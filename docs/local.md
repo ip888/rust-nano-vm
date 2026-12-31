@@ -150,3 +150,23 @@ and exits 75. Reduce workers or wait for headroom. With a budget, status
 also reports the current capacity. A failed input check emits a JSON error
 and exits nonzero before any guest boots. Use `session` with the same
 options to issue multiple bounded scale commands.
+
+### Check a workload before boot
+
+In a source candidate with `--check`, validate the same packaged inputs
+and host checks as a run. For example, try the bundled sample first.
+
+```sh
+./nanovm local run --check --workers 2
+./nanovm local run --check --workers 2 --budget-mib 512 --manifest /project/app.json --sha256 "$APP_SHA256"
+```
+
+Read the JSON `capacity` event on stdout. `READY` means the requested
+width fits at this instant. The check opens no fleet, starts no guest and
+holds no reservation. Omit `--check` to run. Keep `--budget-mib` for
+admission during execution. If omitted during a check, the budget defaults
+to the requested worker count times guest MiB plus 64 MiB per worker.
+A budget refusal exits 75 and reports `minimum_budget_mib`. Reduce width
+or adjust the budget within your host limits. Temporary pressure returns
+a positive retry delay. A failed host or input check exits 1. Interrupting
+the controller emits `cancelled` and exits 130.
