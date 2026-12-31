@@ -206,10 +206,11 @@ class Session:
             else:
                 output = {"http": 200} if self.port else {"acknowledged": True}
                 output["ready"] = data
+            result_us = now() - start
             if self.gate:
                 self.gate.observe("local", worker_peak(vm))
             return dict(fork_id=identity.decode(), fork_api_us=forked-start, ready_us=ready-start,
-                        result_us=now()-start, **output)
+                        result_us=result_us, **output)
         finally:
             self.api(f"/vms/{vm}", "DELETE")
 
@@ -253,6 +254,10 @@ class Session:
                 raise ValueError("already prepared. Use snapshot")
 
 
+def admission_width(cpus):
+    return max(width for width in (1, 2, 4) if width <= cpus)
+
+
 def run(args, root):
     if args.action == "doctor":
         emit("doctor", cpus=doctor(root, 192, 1), busybox_installed=BUSYBOX.exists())
@@ -266,7 +271,7 @@ def run(args, root):
     cpus = doctor(root, memory, getattr(args, "workers", 1))
     gate = None
     if args.budget_mib is not None:
-        gate = Admission({"local": memory}, getattr(args, "workers", 4), args.budget_mib,
+        gate = Admission({"local": memory}, getattr(args, "workers", admission_width(cpus)), args.budget_mib,
                          lambda: Host.read(root))
         require(gate.initial == initial, "host OOM during preparation")
     config = SimpleNamespace(app="local", output=root, fork_clock=True, kernel=ROOT / "guest/kernel",

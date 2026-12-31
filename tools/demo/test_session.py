@@ -153,3 +153,6 @@ class LocalTests(unittest.TestCase):
             s.scale(2)
         self.assertEqual(exc.exception.status["available_slots"], 1)
         self.assertEqual(gate.used, 0)
+
+    def test_session_capacity_respects_cpu_affinity(self):
+        self.assertEqual([session.admission_width(n) for n in (1, 2, 3, 4, 8)], [1, 2, 2, 4, 4])

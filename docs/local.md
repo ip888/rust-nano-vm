@@ -138,7 +138,7 @@ The application hash covers the ELF bytes packed inside the guest. For
 dynamic profile using the exact pinned Linux amd64 loader and libraries
 in a flat private directory. Add `--runtime-dir` also for dynamic OCI input.
 The OCI digest is the trusted `sha256:…` manifest identifier. Only the
-local single-layer application profile is accepted. No registry pulls,
+local application profile (1–8 uncompressed layers, up to 40 MiB total) is accepted. No registry pulls,
 host library discovery, arbitrary rootfs or container entrypoint execution.
 The caller must verify the manifest, dependencies and fixture provenance.
 Use private files without set-ID or world-write permissions.
