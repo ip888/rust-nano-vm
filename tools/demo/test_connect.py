@@ -36,9 +36,11 @@ class Client(unittest.TestCase):
         child.kill.assert_not_called()
 
     def test_output(self):
-        connect.validate([dict(event="doctor", busybox_installed=True)], None)
-        child = dict(fork_id="a", counter=1, fixture="WarmSeed")
-        rows = [dict(event="prepare"), dict(event="snapshot"),
+        connect.validate([dict(event="doctor", busybox_installed=True, cpus=2)], None)
+        child = dict(fork_id="a", counter=1, fixture="WarmSeed",
+                     fork_api_us=10, ready_us=20, result_us=30)
+        rows = [dict(event="prepare", cpus=2, memory_mib=192),
+                dict(event="snapshot", parent_ready_us=100, snapshot_us=20),
                 dict(event="scale", workers=2, results=[child, dict(child, fork_id="b")]),
                 dict(event="status", guests=0, snapshots=1, forks=2), dict(event="stop", cleaned=True)]
         connect.validate(rows, 2)
@@ -46,6 +48,13 @@ class Client(unittest.TestCase):
                         [*rows[:-1], dict(event="stop", cleaned=False)]):
             with self.assertRaises(ValueError):
                 connect.validate(invalid, 2)
+        for change in (dict(counter=True), dict(ready_us=31), dict(result_us=1.5),
+                       dict(fork_id="bad id"), dict(fork_api_us=-1)):
+            with self.assertRaises(ValueError):
+                connect.validate([*rows[:2], dict(rows[2], results=[dict(child, **change),
+                                  dict(child, fork_id="b")]), *rows[3:]], 2)
+        with self.assertRaises(ValueError):
+            connect.validate([*rows[:3], dict(rows[3], guests=False), rows[4]], 2)
         rows[2]["results"][1] = child
         with self.assertRaises(ValueError):
             connect.validate(rows, 2)
