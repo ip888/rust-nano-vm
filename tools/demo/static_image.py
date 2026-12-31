@@ -97,7 +97,7 @@ def parse(data):
     return cfg
 
 
-def read_at(folder, filename, limit):
+def read_at(folder, filename, limit, *, executable=False):
     # Walk only one level beneath an already opened directory. Never follow
     # symlinks, block on a FIFO, accept hard links or reopen validated bytes.
     # Check the entry before opening it as well (devices can have open side effects).
@@ -110,6 +110,9 @@ def read_at(folder, filename, limit):
         info = os.fstat(fd)
         check(stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and 0 <= info.st_size <= limit,
               "expected a bounded regular file with one link")
+        if executable:
+            check(not info.st_mode & (stat.S_ISUID | stat.S_ISGID | stat.S_IWOTH),
+                  "refusing a set-ID or world-writable binary")
         data = stream.read(limit + 1)
         check(len(data) == info.st_size, "input changed while reading")
         return data
@@ -132,10 +135,10 @@ def directory(path):
         raise
 
 
-def file_bytes(path, limit):
+def file_bytes(path, limit, *, executable=False):
     folder = directory(path.parent)
     try:
-        return read_at(folder, path.name, limit)
+        return read_at(folder, path.name, limit, executable=executable)
     finally:
         os.close(folder)
 
@@ -145,7 +148,7 @@ def inputs(manifest, agent, busybox, runtime=None, oci=None):
     try:
         cfg = parse(read_at(folder, manifest.name, 64 * 1024))
         if oci is None:
-            app = read_at(folder, cfg["binary"], 32 * MIB)
+            app = read_at(folder, cfg["binary"], 32 * MIB, executable=True)
             data = {f: read_at(folder, f, MIB) for f in cfg["fixtures"]}
         else:
             from local_oci import load
@@ -205,8 +208,10 @@ def archive(stream, cfg, app, data, agent, bb, libraries=None):
     emit("TRAILER!!!", 0)
 
 
-def pack(manifest, agent, busybox, output, runtime=None, oci=None):
+def pack(manifest, agent, busybox, output, runtime=None, oci=None, *, sha256=None):
     values = inputs(manifest, agent, busybox, runtime, oci)
+    if sha256 is not None:
+        check(hashlib.sha256(values[1]).hexdigest() == sha256, "binary SHA-256 mismatch")
     parent = directory(output.parent)
     try:
         os.mkdir(output.name, mode=0o700, dir_fd=parent)
