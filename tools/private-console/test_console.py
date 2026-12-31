@@ -1,0 +1,99 @@
+import http.client
+import json
+from pathlib import Path
+import tempfile
+import threading
+import time
+import unittest
+from unittest.mock import Mock, patch
+
+from console import Access, Local
+from preset import Trial, read
+
+
+class Controls(unittest.TestCase):
+    def setUp(self):
+        self.trial = Mock()
+        self.trial.status.return_value = {"phase": "idle"}
+        self.access = Access(self.trial)
+
+    def claim(self):
+        code = self.access.code
+        status, data = self.access.post("/claim", code, "", "")
+        self.assertEqual(status, 200)
+        self.assertEqual(self.access.post("/claim", code, "", "")[0], 403)
+        return data["session"], data["csrf"]
+
+    def test_only_one_run_and_one_preset(self):
+        creds = self.claim()
+        for path, session, csrf, expected in [
+            ("/run/rust", "other", creds[1], 403), ("/status", creds[0], "", 403),
+            ("/run/go", *creds, 404), ("/run/rust?workers=99", *creds, 404),
+            ("/run/rust", *creds, 400)]:
+            self.assertEqual(self.access.post(path, session, csrf, "")[0], expected)
+        self.trial.start.assert_not_called()
+        for _ in range(2):
+            self.assertEqual(self.access.post("/run/rust", *creds, "1"*32)[0], 200)
+        self.assertEqual(self.access.post("/run/rust", *creds, "2"*32)[0], 409)
+        self.trial.start.assert_called_once()
+        self.assertEqual(self.access.post("/stop", *creds, "")[0], 202)
+        self.trial.cancel.set.assert_called_once()
+        self.assertEqual(self.access.post("/status", *creds, "")[0], 410)
+
+    def test_expiry_and_wrong_session(self):
+        creds = self.claim()
+        other = Access(self.trial)
+        self.assertEqual(other.post("/status", *creds, "")[0], 403)
+        self.access.idle = time.monotonic()-1
+        self.assertEqual(self.access.post("/run/rust", *creds, "1"*32)[0], 410)
+        self.trial.start.assert_not_called()
+
+    def test_expired_or_changed_digest_cannot_launch(self):
+        with tempfile.TemporaryDirectory() as source, patch("preset.subprocess.Popen") as launch:
+            root = Path(source)
+            (root / "SHA256SUMS").write_text("bad")
+            trial = Trial(root)
+            trial.run()
+            self.assertEqual(trial.status()["phase"], "blocked")
+            self.assertFalse(trial.status()["cleaned"])
+            launch.assert_not_called()
+            (root / "link").symlink_to(root / "SHA256SUMS")
+            with self.assertRaises(ValueError):
+                read(root / "link", "bad", 4096)
+
+    def test_cleanup_failure_stays_blocked(self):
+        with patch("preset.stage", side_effect=OSError("no space")):
+            trial = Trial(None)
+            trial.start()
+            trial.close()
+            self.assertEqual(trial.status()["phase"], "blocked")
+            before = trial.thread
+            trial.start()
+            self.assertIs(trial.thread, before)
+
+    def test_origin_host_and_framing(self):
+        with Local(self.trial) as server:
+            server.access = self.access
+            origin = "http://" + server.host
+            auth = "Bearer " + self.access.code
+            for extra, expected in [({"Host": "example.invalid"}, 403), ({"Origin": "null"}, 403),
+                                    ({"Content-Length": "99"}, 403), ({"Transfer-Encoding": "chunked"}, 403),
+                                    ({"Authorization": "Bearer wrong"}, 403), ({}, 200)]:
+                thread = threading.Thread(target=server.handle_request)
+                thread.start()
+                conn = http.client.HTTPConnection(server.host, timeout=3)
+                try:
+                    conn.request("POST", "/claim", headers={"Origin": origin, "Authorization": auth, **extra})
+                    response = conn.getresponse()
+                    self.assertEqual(response.status, expected)
+                    self.assertEqual(response.getheader("Cache-Control"), "no-store")
+                    self.assertIsNone(response.getheader("Access-Control-Allow-Origin"))
+                    self.assertEqual(bool(json.loads(response.read())), expected == 200)
+                finally:
+                    conn.close()
+                    thread.join(3)
+            self.trial.start.assert_not_called()
+
+
+if __name__ == "__main__":
+    unittest.main()
