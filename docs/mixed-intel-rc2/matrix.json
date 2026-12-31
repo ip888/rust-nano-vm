@@ -1,0 +1,3872 @@
+[
+ {
+  "round": 1,
+  "attempts": 8,
+  "cleanup_us": 8366,
+  "elapsed_with_prepare_us": 17430686,
+  "failed": 0,
+  "forks": 0,
+  "jobs": 8,
+  "jobs_per_second": 0.55,
+  "kernel_archive_sha256": {
+   "go": [
+    "db0f52bc87ba4bc49c2aef32be9ce71610022e8879ddf5abf09dee744f0a1750",
+    "0374ad4cc9c8ee64208f84e357f6f40af05b72ad32b3e1bbc747d380a4b0dd63"
+   ],
+   "rust": [
+    "db0f52bc87ba4bc49c2aef32be9ce71610022e8879ddf5abf09dee744f0a1750",
+    "602048932524382801e0c7c8e1baa1231232a263310a21728f14f8c08c42cedd"
+   ]
+  },
+  "mode": "cold",
+  "peak_observed_vms": 1,
+  "prepare_us": 2898019,
+  "quota_refusals": 0,
+  "results": [
+   {
+    "attempts": 1,
+    "id": "job-001",
+    "result": {
+     "delete_us": 23282,
+     "first_result_us": 1810454,
+     "ready_us": 1800503,
+     "start_us": 219508,
+     "total": 125
+    },
+    "template": "go",
+    "value": 1
+   },
+   {
+    "attempts": 1,
+    "id": "job-002",
+    "result": {
+     "delete_us": 23692,
+     "first_result_us": 1768687,
+     "ready_us": 1709527,
+     "start_us": 2053823,
+     "total": 124
+    },
+    "template": "rust",
+    "value": 2
+   },
+   {
+    "attempts": 1,
+    "id": "job-003",
+    "result": {
+     "delete_us": 25273,
+     "first_result_us": 1771072,
+     "ready_us": 1760665,
+     "start_us": 3846771,
+     "total": 375
+    },
+    "template": "go",
+    "value": 3
+   },
+   {
+    "attempts": 1,
+    "id": "job-004",
+    "result": {
+     "delete_us": 31099,
+     "first_result_us": 1720825,
+     "ready_us": 1662143,
+     "start_us": 5643656,
+     "total": 148
+    },
+    "template": "rust",
+    "value": 4
+   },
+   {
+    "attempts": 1,
+    "id": "job-005",
+    "result": {
+     "delete_us": 16634,
+     "first_result_us": 1755075,
+     "ready_us": 1744189,
+     "start_us": 7396407,
+     "total": 625
+    },
+    "template": "go",
+    "value": 5
+   },
+   {
+    "attempts": 1,
+    "id": "job-006",
+    "result": {
+     "delete_us": 22364,
+     "first_result_us": 1771029,
+     "ready_us": 1713001,
+     "start_us": 9168668,
+     "total": 172
+    },
+    "template": "rust",
+    "value": 6
+   },
+   {
+    "attempts": 1,
+    "id": "job-007",
+    "result": {
+     "delete_us": 21931,
+     "first_result_us": 1790354,
+     "ready_us": 1780095,
+     "start_us": 10962582,
+     "total": 875
+    },
+    "template": "go",
+    "value": 7
+   },
+   {
+    "attempts": 1,
+    "id": "job-008",
+    "result": {
+     "delete_us": 21034,
+     "first_result_us": 1727064,
+     "ready_us": 1665724,
+     "start_us": 12775367,
+     "total": 196
+    },
+    "template": "rust",
+    "value": 8
+   }
+  ],
+  "retries": 0,
+  "run_us": 14305619,
+  "setup_us": 218423,
+  "snapshot_setup": {},
+  "succeeded": 8,
+  "templates": [
+   "go",
+   "rust"
+  ],
+  "total_us": 14532408,
+  "workers": 1,
+  "peak_sampled_pss_kib": 186780,
+  "min_available_mib": 3058,
+  "max_psi": 0.8
+ },
+ {
+  "round": 1,
+  "attempts": 8,
+  "cleanup_us": 7,
+  "elapsed_with_prepare_us": 4324996,
+  "failed": 0,
+  "forks": 0,
+  "jobs": 8,
+  "jobs_per_second": 258.782,
+  "kernel_archive_sha256": {},
+  "mode": "native",
+  "peak_observed_vms": 0,
+  "prepare_us": 4293865,
+  "results": [
+   {
+    "attempts": 1,
+    "id": "job-001",
+    "result": {
+     "delete_us": 509,
+     "first_result_us": 4267,
+     "ready_us": 3656,
+     "total": 125
+    },
+    "template": "go",
+    "value": 1
+   },
+   {
+    "attempts": 1,
+    "id": "job-002",
+    "result": {
+     "delete_us": 318,
+     "first_result_us": 1684,
+     "ready_us": 1578,
+     "total": 124
+    },
+    "template": "rust",
+    "value": 2
+   },
+   {
+    "attempts": 1,
+    "id": "job-003",
+    "result": {
+     "delete_us": 483,
+     "first_result_us": 5457,
+     "ready_us": 4697,
+     "total": 375
+    },
+    "template": "go",
+    "value": 3
+   },
+   {
+    "attempts": 1,
+    "id": "job-004",
+    "result": {
+     "delete_us": 128,
+     "first_result_us": 666,
+     "ready_us": 603,
+     "total": 148
+    },
+    "template": "rust",
+    "value": 4
+   },
+   {
+    "attempts": 1,
+    "id": "job-005",
+    "result": {
+     "delete_us": 512,
+     "first_result_us": 4129,
+     "ready_us": 3372,
+     "total": 625
+    },
+    "template": "go",
+    "value": 5
+   },
+   {
+    "attempts": 1,
+    "id": "job-006",
+    "result": {
+     "delete_us": 155,
+     "first_result_us": 803,
+     "ready_us": 738,
+     "total": 172
+    },
+    "template": "rust",
+    "value": 6
+   },
+   {
+    "attempts": 1,
+    "id": "job-007",
+    "result": {
+     "delete_us": 469,
+     "first_result_us": 7856,
+     "ready_us": 7120,
+     "total": 875
+    },
+    "template": "go",
+    "value": 7
+   },
+   {
+    "attempts": 1,
+    "id": "job-008",
+    "result": {
+     "delete_us": 132,
+     "first_result_us": 686,
+     "ready_us": 631,
+     "total": 196
+    },
+    "template": "rust",
+    "value": 8
+   }
+  ],
+  "retries": 0,
+  "run_us": 30900,
+  "setup_us": 7,
+  "succeeded": 8,
+  "templates": [
+   "go",
+   "rust"
+  ],
+  "total_us": 30914,
+  "workers": 1,
+  "peak_sampled_pss_kib": 184114,
+  "min_available_mib": 1421,
+  "max_psi": 1.77
+ },
+ {
+  "round": 1,
+  "attempts": 8,
+  "cleanup_us": 73925,
+  "elapsed_with_prepare_us": 8116670,
+  "failed": 0,
+  "forks": 8,
+  "jobs": 8,
+  "jobs_per_second": 1.42,
+  "kernel_archive_sha256": {
+   "go": [
+    "db0f52bc87ba4bc49c2aef32be9ce71610022e8879ddf5abf09dee744f0a1750",
+    "0374ad4cc9c8ee64208f84e357f6f40af05b72ad32b3e1bbc747d380a4b0dd63"
+   ],
+   "rust": [
+    "db0f52bc87ba4bc49c2aef32be9ce71610022e8879ddf5abf09dee744f0a1750",
+    "602048932524382801e0c7c8e1baa1231232a263310a21728f14f8c08c42cedd"
+   ]
+  },
+  "mode": "warm",
+  "peak_observed_vms": 1,
+  "prepare_us": 2481084,
+  "quota_refusals": 0,
+  "results": [
+   {
+    "attempts": 1,
+    "id": "job-001",
+    "result": {
+     "delete_us": 22319,
+     "first_result_us": 185610,
+     "fork_api_us": 132760,
+     "ready_us": 181245,
+     "start_us": 4549277,
+     "total": 125
+    },
+    "template": "go",
+    "value": 1
+   },
+   {
+    "attempts": 1,
+    "id": "job-002",
+    "result": {
+     "delete_us": 15150,
+     "first_result_us": 108174,
+     "fork_api_us": 39597,
+     "ready_us": 50359,
+     "start_us": 4802339,
+     "total": 124
+    },
+    "template": "rust",
+    "value": 2
+   },
+   {
+    "attempts": 1,
+    "id": "job-003",
+    "result": {
+     "delete_us": 22731,
+     "first_result_us": 72481,
+     "fork_api_us": 39913,
+     "ready_us": 63473,
+     "start_us": 4926248,
+     "total": 375
+    },
+    "template": "go",
+    "value": 3
+   },
+   {
+    "attempts": 1,
+    "id": "job-004",
+    "result": {
+     "delete_us": 11788,
+     "first_result_us": 108372,
+     "fork_api_us": 37437,
+     "ready_us": 48023,
+     "start_us": 5022015,
+     "total": 148
+    },
+    "template": "rust",
+    "value": 4
+   },
+   {
+    "attempts": 1,
+    "id": "job-005",
+    "result": {
+     "delete_us": 20984,
+     "first_result_us": 64045,
+     "fork_api_us": 40918,
+     "ready_us": 53368,
+     "start_us": 5143150,
+     "total": 625
+    },
+    "template": "go",
+    "value": 5
+   },
+   {
+    "attempts": 1,
+    "id": "job-006",
+    "result": {
+     "delete_us": 15805,
+     "first_result_us": 106833,
+     "fork_api_us": 36889,
+     "ready_us": 48647,
+     "start_us": 5228654,
+     "total": 172
+    },
+    "template": "rust",
+    "value": 6
+   },
+   {
+    "attempts": 1,
+    "id": "job-007",
+    "result": {
+     "delete_us": 24823,
+     "first_result_us": 62989,
+     "fork_api_us": 40594,
+     "ready_us": 54564,
+     "start_us": 5352195,
+     "total": 875
+    },
+    "template": "go",
+    "value": 7
+   },
+   {
+    "attempts": 1,
+    "id": "job-008",
+    "result": {
+     "delete_us": 12312,
+     "first_result_us": 108140,
+     "fork_api_us": 38855,
+     "ready_us": 50475,
+     "start_us": 5440832,
+     "total": 196
+    },
+    "template": "rust",
+    "value": 8
+   }
+  ],
+  "retries": 0,
+  "run_us": 1013196,
+  "setup_us": 4548333,
+  "snapshot_setup": {
+   "go": {
+    "parent_ready_us": 1779422,
+    "snapshot_us": 367185
+   },
+   "rust": {
+    "parent_ready_us": 1851929,
+    "snapshot_us": 175128
+   }
+  },
+  "succeeded": 8,
+  "templates": [
+   "go",
+   "rust"
+  ],
+  "total_us": 5635454,
+  "workers": 1,
+  "peak_sampled_pss_kib": 180645,
+  "min_available_mib": 2948,
+  "max_psi": 1.47
+ },
+ {
+  "round": 1,
+  "attempts": 8,
+  "cleanup_us": 9480,
+  "elapsed_with_prepare_us": 9642753,
+  "failed": 0,
+  "forks": 0,
+  "jobs": 8,
+  "jobs_per_second": 1.05,
+  "kernel_archive_sha256": {
+   "go": [
+    "db0f52bc87ba4bc49c2aef32be9ce71610022e8879ddf5abf09dee744f0a1750",
+    "0374ad4cc9c8ee64208f84e357f6f40af05b72ad32b3e1bbc747d380a4b0dd63"
+   ],
+   "rust": [
+    "db0f52bc87ba4bc49c2aef32be9ce71610022e8879ddf5abf09dee744f0a1750",
+    "602048932524382801e0c7c8e1baa1231232a263310a21728f14f8c08c42cedd"
+   ]
+  },
+  "mode": "cold",
+  "peak_observed_vms": 2,
+  "prepare_us": 2023601,
+  "quota_refusals": 0,
+  "results": [
+   {
+    "attempts": 1,
+    "id": "job-001",
+    "result": {
+     "delete_us": 26662,
+     "first_result_us": 1844797,
+     "ready_us": 1834925,
+     "start_us": 216260,
+     "total": 125
+    },
+    "template": "go",
+    "value": 1
+   },
+   {
+    "attempts": 1,
+    "id": "job-002",
+    "result": {
+     "delete_us": 25659,
+     "first_result_us": 1839012,
+     "ready_us": 1781764,
+     "start_us": 218552,
+     "total": 124
+    },
+    "template": "rust",
+    "value": 2
+   },
+   {
+    "attempts": 1,
+    "id": "job-003",
+    "result": {
+     "delete_us": 26405,
+     "first_result_us": 1813097,
+     "ready_us": 1803135,
+     "start_us": 2084607,
+     "total": 375
+    },
+    "template": "go",
+    "value": 3
+   },
+   {
+    "attempts": 1,
+    "id": "job-004",
+    "result": {
+     "delete_us": 12632,
+     "first_result_us": 1797645,
+     "ready_us": 1739383,
+     "start_us": 2110561,
+     "total": 148
+    },
+    "template": "rust",
+    "value": 4
+   },
+   {
+    "attempts": 1,
+    "id": "job-005",
+    "result": {
+     "delete_us": 24215,
+     "first_result_us": 1855401,
+     "ready_us": 1845300,
+     "start_us": 3925049,
+     "total": 625
+    },
+    "template": "go",
+    "value": 5
+   },
+   {
+    "attempts": 1,
+    "id": "job-006",
+    "result": {
+     "delete_us": 23227,
+     "first_result_us": 1795309,
+     "ready_us": 1789248,
+     "start_us": 3937432,
+     "total": 172
+    },
+    "template": "rust",
+    "value": 6
+   },
+   {
+    "attempts": 1,
+    "id": "job-007",
+    "result": {
+     "delete_us": 30732,
+     "first_result_us": 1802989,
+     "ready_us": 1793642,
+     "start_us": 5756424,
+     "total": 875
+    },
+    "template": "go",
+    "value": 7
+   },
+   {
+    "attempts": 1,
+    "id": "job-008",
+    "result": {
+     "delete_us": 18774,
+     "first_result_us": 1755023,
+     "ready_us": 1697246,
+     "start_us": 5805718,
+     "total": 196
+    },
+    "template": "rust",
+    "value": 8
+   }
+  ],
+  "retries": 0,
+  "run_us": 7394751,
+  "setup_us": 214597,
+  "snapshot_setup": {},
+  "succeeded": 8,
+  "templates": [
+   "go",
+   "rust"
+  ],
+  "total_us": 7618828,
+  "workers": 2,
+  "peak_sampled_pss_kib": 186676,
+  "min_available_mib": 3063,
+  "max_psi": 0.95
+ },
+ {
+  "round": 1,
+  "attempts": 8,
+  "cleanup_us": 6,
+  "elapsed_with_prepare_us": 1325358,
+  "failed": 0,
+  "forks": 0,
+  "jobs": 8,
+  "jobs_per_second": 509.133,
+  "kernel_archive_sha256": {},
+  "mode": "native",
+  "peak_observed_vms": 0,
+  "prepare_us": 1309471,
+  "results": [
+   {
+    "attempts": 1,
+    "id": "job-001",
+    "result": {
+     "delete_us": 521,
+     "first_result_us": 4733,
+     "ready_us": 3888,
+     "total": 125
+    },
+    "template": "go",
+    "value": 1
+   },
+   {
+    "attempts": 1,
+    "id": "job-002",
+    "result": {
+     "delete_us": 151,
+     "first_result_us": 812,
+     "ready_us": 742,
+     "total": 124
+    },
+    "template": "rust",
+    "value": 2
+   },
+   {
+    "attempts": 1,
+    "id": "job-003",
+    "result": {
+     "delete_us": 574,
+     "first_result_us": 4777,
+     "ready_us": 3715,
+     "total": 375
+    },
+    "template": "go",
+    "value": 3
+   },
+   {
+    "attempts": 1,
+    "id": "job-004",
+    "result": {
+     "delete_us": 425,
+     "first_result_us": 1352,
+     "ready_us": 1237,
+     "total": 148
+    },
+    "template": "rust",
+    "value": 4
+   },
+   {
+    "attempts": 1,
+    "id": "job-005",
+    "result": {
+     "delete_us": 949,
+     "first_result_us": 5498,
+     "ready_us": 4624,
+     "total": 625
+    },
+    "template": "go",
+    "value": 5
+   },
+   {
+    "attempts": 1,
+    "id": "job-006",
+    "result": {
+     "delete_us": 274,
+     "first_result_us": 1214,
+     "ready_us": 1115,
+     "total": 172
+    },
+    "template": "rust",
+    "value": 6
+   },
+   {
+    "attempts": 1,
+    "id": "job-007",
+    "result": {
+     "delete_us": 520,
+     "first_result_us": 5308,
+     "ready_us": 4390,
+     "total": 875
+    },
+    "template": "go",
+    "value": 7
+   },
+   {
+    "attempts": 1,
+    "id": "job-008",
+    "result": {
+     "delete_us": 180,
+     "first_result_us": 768,
+     "ready_us": 669,
+     "total": 196
+    },
+    "template": "rust",
+    "value": 8
+   }
+  ],
+  "retries": 0,
+  "run_us": 15704,
+  "setup_us": 3,
+  "succeeded": 8,
+  "templates": [
+   "go",
+   "rust"
+  ],
+  "total_us": 15713,
+  "workers": 2,
+  "peak_sampled_pss_kib": 203822,
+  "min_available_mib": 3060,
+  "max_psi": 0.13
+ },
+ {
+  "round": 1,
+  "attempts": 8,
+  "cleanup_us": 120198,
+  "elapsed_with_prepare_us": 7426280,
+  "failed": 0,
+  "forks": 8,
+  "jobs": 8,
+  "jobs_per_second": 1.553,
+  "kernel_archive_sha256": {
+   "go": [
+    "db0f52bc87ba4bc49c2aef32be9ce71610022e8879ddf5abf09dee744f0a1750",
+    "0374ad4cc9c8ee64208f84e357f6f40af05b72ad32b3e1bbc747d380a4b0dd63"
+   ],
+   "rust": [
+    "db0f52bc87ba4bc49c2aef32be9ce71610022e8879ddf5abf09dee744f0a1750",
+    "602048932524382801e0c7c8e1baa1231232a263310a21728f14f8c08c42cedd"
+   ]
+  },
+  "mode": "warm",
+  "peak_observed_vms": 2,
+  "prepare_us": 2275793,
+  "quota_refusals": 0,
+  "results": [
+   {
+    "attempts": 1,
+    "id": "job-001",
+    "result": {
+     "delete_us": 31705,
+     "first_result_us": 74526,
+     "fork_api_us": 40600,
+     "ready_us": 66190,
+     "start_us": 4444908,
+     "total": 125
+    },
+    "template": "go",
+    "value": 1
+   },
+   {
+    "attempts": 1,
+    "id": "job-002",
+    "result": {
+     "delete_us": 27324,
+     "first_result_us": 183891,
+     "fork_api_us": 85016,
+     "ready_us": 123401,
+     "start_us": 4445164,
+     "total": 124
+    },
+    "template": "rust",
+    "value": 2
+   },
+   {
+    "attempts": 1,
+    "id": "job-003",
+    "result": {
+     "delete_us": 16758,
+     "first_result_us": 101077,
+     "fork_api_us": 48192,
+     "ready_us": 85231,
+     "start_us": 4552997,
+     "total": 375
+    },
+    "template": "go",
+    "value": 3
+   },
+   {
+    "attempts": 1,
+    "id": "job-004",
+    "result": {
+     "delete_us": 46171,
+     "first_result_us": 82611,
+     "fork_api_us": 55508,
+     "ready_us": 73172,
+     "start_us": 4657576,
+     "total": 148
+    },
+    "template": "rust",
+    "value": 4
+   },
+   {
+    "attempts": 1,
+    "id": "job-005",
+    "result": {
+     "delete_us": 37007,
+     "first_result_us": 140748,
+     "fork_api_us": 88012,
+     "ready_us": 133994,
+     "start_us": 4673986,
+     "total": 625
+    },
+    "template": "go",
+    "value": 5
+   },
+   {
+    "attempts": 1,
+    "id": "job-006",
+    "result": {
+     "delete_us": 14859,
+     "first_result_us": 134770,
+     "fork_api_us": 40574,
+     "ready_us": 75662,
+     "start_us": 4788219,
+     "total": 172
+    },
+    "template": "rust",
+    "value": 6
+   },
+   {
+    "attempts": 1,
+    "id": "job-007",
+    "result": {
+     "delete_us": 19764,
+     "first_result_us": 73924,
+     "fork_api_us": 41317,
+     "ready_us": 66147,
+     "start_us": 4852920,
+     "total": 875
+    },
+    "template": "go",
+    "value": 7
+   },
+   {
+    "attempts": 1,
+    "id": "job-008",
+    "result": {
+     "delete_us": 15990,
+     "first_result_us": 74961,
+     "fork_api_us": 57312,
+     "ready_us": 69564,
+     "start_us": 4938817,
+     "total": 196
+    },
+    "template": "rust",
+    "value": 8
+   }
+  ],
+  "retries": 0,
+  "run_us": 586613,
+  "setup_us": 4443420,
+  "snapshot_setup": {
+   "go": {
+    "parent_ready_us": 1755053,
+    "snapshot_us": 459185
+   },
+   "rust": {
+    "parent_ready_us": 1675039,
+    "snapshot_us": 235740
+   }
+  },
+  "succeeded": 8,
+  "templates": [
+   "go",
+   "rust"
+  ],
+  "total_us": 5150231,
+  "workers": 2,
+  "peak_sampled_pss_kib": 186922,
+  "min_available_mib": 3062,
+  "max_psi": 0.95
+ },
+ {
+  "round": 1,
+  "attempts": 8,
+  "cleanup_us": 8827,
+  "elapsed_with_prepare_us": 6762026,
+  "failed": 0,
+  "forks": 0,
+  "jobs": 8,
+  "jobs_per_second": 1.697,
+  "kernel_archive_sha256": {
+   "go": [
+    "db0f52bc87ba4bc49c2aef32be9ce71610022e8879ddf5abf09dee744f0a1750",
+    "0374ad4cc9c8ee64208f84e357f6f40af05b72ad32b3e1bbc747d380a4b0dd63"
+   ],
+   "rust": [
+    "db0f52bc87ba4bc49c2aef32be9ce71610022e8879ddf5abf09dee744f0a1750",
+    "602048932524382801e0c7c8e1baa1231232a263310a21728f14f8c08c42cedd"
+   ]
+  },
+  "mode": "cold",
+  "peak_observed_vms": 4,
+  "prepare_us": 2048584,
+  "quota_refusals": 0,
+  "results": [
+   {
+    "attempts": 1,
+    "id": "job-001",
+    "result": {
+     "delete_us": 31032,
+     "first_result_us": 2187377,
+     "ready_us": 2176933,
+     "start_us": 216059,
+     "total": 125
+    },
+    "template": "go",
+    "value": 1
+   },
+   {
+    "attempts": 1,
+    "id": "job-002",
+    "result": {
+     "delete_us": 22916,
+     "first_result_us": 2125548,
+     "ready_us": 2066301,
+     "start_us": 215491,
+     "total": 124
+    },
+    "template": "rust",
+    "value": 2
+   },
+   {
+    "attempts": 1,
+    "id": "job-003",
+    "result": {
+     "delete_us": 23742,
+     "first_result_us": 2183428,
+     "ready_us": 2174164,
+     "start_us": 216421,
+     "total": 375
+    },
+    "template": "go",
+    "value": 3
+   },
+   {
+    "attempts": 1,
+    "id": "job-004",
+    "result": {
+     "delete_us": 22254,
+     "first_result_us": 2152148,
+     "ready_us": 2094426,
+     "start_us": 216701,
+     "total": 148
+    },
+    "template": "rust",
+    "value": 4
+   },
+   {
+    "attempts": 1,
+    "id": "job-005",
+    "result": {
+     "delete_us": 28584,
+     "first_result_us": 2225135,
+     "ready_us": 2213964,
+     "start_us": 2364467,
+     "total": 625
+    },
+    "template": "go",
+    "value": 5
+   },
+   {
+    "attempts": 1,
+    "id": "job-006",
+    "result": {
+     "delete_us": 22830,
+     "first_result_us": 2088870,
+     "ready_us": 2083316,
+     "start_us": 2392627,
+     "total": 172
+    },
+    "template": "rust",
+    "value": 6
+   },
+   {
+    "attempts": 1,
+    "id": "job-007",
+    "result": {
+     "delete_us": 24030,
+     "first_result_us": 2254589,
+     "ready_us": 2244955,
+     "start_us": 2425097,
+     "total": 875
+    },
+    "template": "go",
+    "value": 7
+   },
+   {
+    "attempts": 1,
+    "id": "job-008",
+    "result": {
+     "delete_us": 16057,
+     "first_result_us": 2135717,
+     "ready_us": 2127510,
+     "start_us": 2456605,
+     "total": 196
+    },
+    "template": "rust",
+    "value": 8
+   }
+  ],
+  "retries": 0,
+  "run_us": 4491369,
+  "setup_us": 213094,
+  "snapshot_setup": {},
+  "succeeded": 8,
+  "templates": [
+   "go",
+   "rust"
+  ],
+  "total_us": 4713290,
+  "workers": 4,
+  "peak_sampled_pss_kib": 203336,
+  "min_available_mib": 3029,
+  "max_psi": 0.12
+ },
+ {
+  "round": 1,
+  "attempts": 8,
+  "cleanup_us": 7,
+  "elapsed_with_prepare_us": 1297673,
+  "failed": 0,
+  "forks": 0,
+  "jobs": 8,
+  "jobs_per_second": 496.617,
+  "kernel_archive_sha256": {},
+  "mode": "native",
+  "peak_observed_vms": 0,
+  "prepare_us": 1281383,
+  "results": [
+   {
+    "attempts": 1,
+    "id": "job-001",
+    "result": {
+     "delete_us": 868,
+     "first_result_us": 6272,
+     "ready_us": 4680,
+     "total": 125
+    },
+    "template": "go",
+    "value": 1
+   },
+   {
+    "attempts": 1,
+    "id": "job-002",
+    "result": {
+     "delete_us": 371,
+     "first_result_us": 2392,
+     "ready_us": 2069,
+     "total": 124
+    },
+    "template": "rust",
+    "value": 2
+   },
+   {
+    "attempts": 1,
+    "id": "job-003",
+    "result": {
+     "delete_us": 717,
+     "first_result_us": 6900,
+     "ready_us": 5619,
+     "total": 375
+    },
+    "template": "go",
+    "value": 3
+   },
+   {
+    "attempts": 1,
+    "id": "job-004",
+    "result": {
+     "delete_us": 940,
+     "first_result_us": 1624,
+     "ready_us": 1435,
+     "total": 148
+    },
+    "template": "rust",
+    "value": 4
+   },
+   {
+    "attempts": 1,
+    "id": "job-005",
+    "result": {
+     "delete_us": 2101,
+     "first_result_us": 6368,
+     "ready_us": 5075,
+     "total": 625
+    },
+    "template": "go",
+    "value": 5
+   },
+   {
+    "attempts": 1,
+    "id": "job-006",
+    "result": {
+     "delete_us": 351,
+     "first_result_us": 1404,
+     "ready_us": 1255,
+     "total": 172
+    },
+    "template": "rust",
+    "value": 6
+   },
+   {
+    "attempts": 1,
+    "id": "job-007",
+    "result": {
+     "delete_us": 421,
+     "first_result_us": 7504,
+     "ready_us": 6424,
+     "total": 875
+    },
+    "template": "go",
+    "value": 7
+   },
+   {
+    "attempts": 1,
+    "id": "job-008",
+    "result": {
+     "delete_us": 731,
+     "first_result_us": 1407,
+     "ready_us": 1288,
+     "total": 196
+    },
+    "template": "rust",
+    "value": 8
+   }
+  ],
+  "retries": 0,
+  "run_us": 16099,
+  "setup_us": 3,
+  "succeeded": 8,
+  "templates": [
+   "go",
+   "rust"
+  ],
+  "total_us": 16109,
+  "workers": 4,
+  "peak_sampled_pss_kib": 202632,
+  "min_available_mib": 3101,
+  "max_psi": 0.35
+ },
+ {
+  "round": 1,
+  "attempts": 8,
+  "cleanup_us": 114442,
+  "elapsed_with_prepare_us": 7493457,
+  "failed": 0,
+  "forks": 8,
+  "jobs": 8,
+  "jobs_per_second": 1.534,
+  "kernel_archive_sha256": {
+   "go": [
+    "db0f52bc87ba4bc49c2aef32be9ce71610022e8879ddf5abf09dee744f0a1750",
+    "0374ad4cc9c8ee64208f84e357f6f40af05b72ad32b3e1bbc747d380a4b0dd63"
+   ],
+   "rust": [
+    "db0f52bc87ba4bc49c2aef32be9ce71610022e8879ddf5abf09dee744f0a1750",
+    "602048932524382801e0c7c8e1baa1231232a263310a21728f14f8c08c42cedd"
+   ]
+  },
+  "mode": "warm",
+  "peak_observed_vms": 3,
+  "prepare_us": 2278898,
+  "quota_refusals": 0,
+  "results": [
+   {
+    "attempts": 1,
+    "id": "job-001",
+    "result": {
+     "delete_us": 73679,
+     "first_result_us": 72077,
+     "fork_api_us": 40436,
+     "ready_us": 62987,
+     "start_us": 4574713,
+     "total": 125
+    },
+    "template": "go",
+    "value": 1
+   },
+   {
+    "attempts": 1,
+    "id": "job-002",
+    "result": {
+     "delete_us": 37880,
+     "first_result_us": 318493,
+     "fork_api_us": 188237,
+     "ready_us": 261083,
+     "start_us": 4574922,
+     "total": 124
+    },
+    "template": "rust",
+    "value": 2
+   },
+   {
+    "attempts": 1,
+    "id": "job-003",
+    "result": {
+     "delete_us": 63877,
+     "first_result_us": 184229,
+     "fork_api_us": 120863,
+     "ready_us": 176010,
+     "start_us": 4575278,
+     "total": 375
+    },
+    "template": "go",
+    "value": 3
+   },
+   {
+    "attempts": 1,
+    "id": "job-004",
+    "result": {
+     "delete_us": 53344,
+     "first_result_us": 218231,
+     "fork_api_us": 81328,
+     "ready_us": 161007,
+     "start_us": 4575600,
+     "total": 148
+    },
+    "template": "rust",
+    "value": 4
+   },
+   {
+    "attempts": 1,
+    "id": "job-005",
+    "result": {
+     "delete_us": 63347,
+     "first_result_us": 193514,
+     "fork_api_us": 78717,
+     "ready_us": 183376,
+     "start_us": 4721581,
+     "total": 625
+    },
+    "template": "go",
+    "value": 5
+   },
+   {
+    "attempts": 1,
+    "id": "job-006",
+    "result": {
+     "delete_us": 17375,
+     "first_result_us": 78008,
+     "fork_api_us": 38445,
+     "ready_us": 72392,
+     "start_us": 4824493,
+     "total": 172
+    },
+    "template": "rust",
+    "value": 6
+   },
+   {
+    "attempts": 1,
+    "id": "job-007",
+    "result": {
+     "delete_us": 21473,
+     "first_result_us": 164321,
+     "fork_api_us": 40723,
+     "ready_us": 155142,
+     "start_us": 4880739,
+     "total": 875
+    },
+    "template": "go",
+    "value": 7
+   },
+   {
+    "attempts": 1,
+    "id": "job-008",
+    "result": {
+     "delete_us": 14493,
+     "first_result_us": 152629,
+     "fork_api_us": 58167,
+     "ready_us": 95452,
+     "start_us": 4932279,
+     "total": 196
+    },
+    "template": "rust",
+    "value": 8
+   }
+  ],
+  "retries": 0,
+  "run_us": 528290,
+  "setup_us": 4571526,
+  "snapshot_setup": {
+   "go": {
+    "parent_ready_us": 1831299,
+    "snapshot_us": 376103
+   },
+   "rust": {
+    "parent_ready_us": 1662684,
+    "snapshot_us": 181971
+   }
+  },
+  "succeeded": 8,
+  "templates": [
+   "go",
+   "rust"
+  ],
+  "total_us": 5214258,
+  "workers": 4,
+  "peak_sampled_pss_kib": 186838,
+  "min_available_mib": 3112,
+  "max_psi": 0.28
+ },
+ {
+  "round": 2,
+  "attempts": 8,
+  "cleanup_us": 8621,
+  "elapsed_with_prepare_us": 16463072,
+  "failed": 0,
+  "forks": 0,
+  "jobs": 8,
+  "jobs_per_second": 0.555,
+  "kernel_archive_sha256": {
+   "go": [
+    "db0f52bc87ba4bc49c2aef32be9ce71610022e8879ddf5abf09dee744f0a1750",
+    "0374ad4cc9c8ee64208f84e357f6f40af05b72ad32b3e1bbc747d380a4b0dd63"
+   ],
+   "rust": [
+    "db0f52bc87ba4bc49c2aef32be9ce71610022e8879ddf5abf09dee744f0a1750",
+    "602048932524382801e0c7c8e1baa1231232a263310a21728f14f8c08c42cedd"
+   ]
+  },
+  "mode": "cold",
+  "peak_observed_vms": 1,
+  "prepare_us": 2055273,
+  "quota_refusals": 0,
+  "results": [
+   {
+    "attempts": 1,
+    "id": "job-001",
+    "result": {
+     "delete_us": 22794,
+     "first_result_us": 1765245,
+     "ready_us": 1753896,
+     "start_us": 222751,
+     "total": 125
+    },
+    "template": "go",
+    "value": 1
+   },
+   {
+    "attempts": 1,
+    "id": "job-002",
+    "result": {
+     "delete_us": 19772,
+     "first_result_us": 1772350,
+     "ready_us": 1711573,
+     "start_us": 2011363,
+     "total": 124
+    },
+    "template": "rust",
+    "value": 2
+   },
+   {
+    "attempts": 1,
+    "id": "job-003",
+    "result": {
+     "delete_us": 25282,
+     "first_result_us": 1762135,
+     "ready_us": 1751780,
+     "start_us": 3804307,
+     "total": 375
+    },
+    "template": "go",
+    "value": 3
+   },
+   {
+    "attempts": 1,
+    "id": "job-004",
+    "result": {
+     "delete_us": 17999,
+     "first_result_us": 1709435,
+     "ready_us": 1651771,
+     "start_us": 5592217,
+     "total": 148
+    },
+    "template": "rust",
+    "value": 4
+   },
+   {
+    "attempts": 1,
+    "id": "job-005",
+    "result": {
+     "delete_us": 27485,
+     "first_result_us": 1756575,
+     "ready_us": 1746489,
+     "start_us": 7320607,
+     "total": 625
+    },
+    "template": "go",
+    "value": 5
+   },
+   {
+    "attempts": 1,
+    "id": "job-006",
+    "result": {
+     "delete_us": 18515,
+     "first_result_us": 1700146,
+     "ready_us": 1693719,
+     "start_us": 9105123,
+     "total": 172
+    },
+    "template": "rust",
+    "value": 6
+   },
+   {
+    "attempts": 1,
+    "id": "job-007",
+    "result": {
+     "delete_us": 28942,
+     "first_result_us": 1754599,
+     "ready_us": 1745189,
+     "start_us": 10824277,
+     "total": 875
+    },
+    "template": "go",
+    "value": 7
+   },
+   {
+    "attempts": 1,
+    "id": "job-008",
+    "result": {
+     "delete_us": 20296,
+     "first_result_us": 1770188,
+     "ready_us": 1711513,
+     "start_us": 12608282,
+     "total": 196
+    },
+    "template": "rust",
+    "value": 8
+   }
+  ],
+  "retries": 0,
+  "run_us": 14177358,
+  "setup_us": 221674,
+  "snapshot_setup": {},
+  "succeeded": 8,
+  "templates": [
+   "go",
+   "rust"
+  ],
+  "total_us": 14407653,
+  "workers": 1,
+  "peak_sampled_pss_kib": 188651,
+  "min_available_mib": 3076,
+  "max_psi": 0.0
+ },
+ {
+  "round": 2,
+  "attempts": 8,
+  "cleanup_us": 27,
+  "elapsed_with_prepare_us": 1333645,
+  "failed": 0,
+  "forks": 0,
+  "jobs": 8,
+  "jobs_per_second": 324.926,
+  "kernel_archive_sha256": {},
+  "mode": "native",
+  "peak_observed_vms": 0,
+  "prepare_us": 1308830,
+  "results": [
+   {
+    "attempts": 1,
+    "id": "job-001",
+    "result": {
+     "delete_us": 383,
+     "first_result_us": 4264,
+     "ready_us": 3562,
+     "total": 125
+    },
+    "template": "go",
+    "value": 1
+   },
+   {
+    "attempts": 1,
+    "id": "job-002",
+    "result": {
+     "delete_us": 156,
+     "first_result_us": 705,
+     "ready_us": 603,
+     "total": 124
+    },
+    "template": "rust",
+    "value": 2
+   },
+   {
+    "attempts": 1,
+    "id": "job-003",
+    "result": {
+     "delete_us": 375,
+     "first_result_us": 3844,
+     "ready_us": 3131,
+     "total": 375
+    },
+    "template": "go",
+    "value": 3
+   },
+   {
+    "attempts": 1,
+    "id": "job-004",
+    "result": {
+     "delete_us": 98,
+     "first_result_us": 588,
+     "ready_us": 543,
+     "total": 148
+    },
+    "template": "rust",
+    "value": 4
+   },
+   {
+    "attempts": 1,
+    "id": "job-005",
+    "result": {
+     "delete_us": 455,
+     "first_result_us": 3781,
+     "ready_us": 3082,
+     "total": 625
+    },
+    "template": "go",
+    "value": 5
+   },
+   {
+    "attempts": 1,
+    "id": "job-006",
+    "result": {
+     "delete_us": 164,
+     "first_result_us": 695,
+     "ready_us": 629,
+     "total": 172
+    },
+    "template": "rust",
+    "value": 6
+   },
+   {
+    "attempts": 1,
+    "id": "job-007",
+    "result": {
+     "delete_us": 410,
+     "first_result_us": 5958,
+     "ready_us": 4998,
+     "total": 875
+    },
+    "template": "go",
+    "value": 7
+   },
+   {
+    "attempts": 1,
+    "id": "job-008",
+    "result": {
+     "delete_us": 103,
+     "first_result_us": 655,
+     "ready_us": 588,
+     "total": 196
+    },
+    "template": "rust",
+    "value": 8
+   }
+  ],
+  "retries": 0,
+  "run_us": 24590,
+  "setup_us": 4,
+  "succeeded": 8,
+  "templates": [
+   "go",
+   "rust"
+  ],
+  "total_us": 24621,
+  "workers": 1,
+  "peak_sampled_pss_kib": 197782,
+  "min_available_mib": 3128,
+  "max_psi": 0.0
+ },
+ {
+  "round": 2,
+  "attempts": 8,
+  "cleanup_us": 56220,
+  "elapsed_with_prepare_us": 7285614,
+  "failed": 0,
+  "forks": 8,
+  "jobs": 8,
+  "jobs_per_second": 1.513,
+  "kernel_archive_sha256": {
+   "go": [
+    "db0f52bc87ba4bc49c2aef32be9ce71610022e8879ddf5abf09dee744f0a1750",
+    "0374ad4cc9c8ee64208f84e357f6f40af05b72ad32b3e1bbc747d380a4b0dd63"
+   ],
+   "rust": [
+    "db0f52bc87ba4bc49c2aef32be9ce71610022e8879ddf5abf09dee744f0a1750",
+    "602048932524382801e0c7c8e1baa1231232a263310a21728f14f8c08c42cedd"
+   ]
+  },
+  "mode": "warm",
+  "peak_observed_vms": 1,
+  "prepare_us": 1998552,
+  "quota_refusals": 0,
+  "results": [
+   {
+    "attempts": 1,
+    "id": "job-001",
+    "result": {
+     "delete_us": 18267,
+     "first_result_us": 62157,
+     "fork_api_us": 37929,
+     "ready_us": 52079,
+     "start_us": 4547282,
+     "total": 125
+    },
+    "template": "go",
+    "value": 1
+   },
+   {
+    "attempts": 1,
+    "id": "job-002",
+    "result": {
+     "delete_us": 18769,
+     "first_result_us": 108922,
+     "fork_api_us": 40510,
+     "ready_us": 51257,
+     "start_us": 4628659,
+     "total": 124
+    },
+    "template": "rust",
+    "value": 2
+   },
+   {
+    "attempts": 1,
+    "id": "job-003",
+    "result": {
+     "delete_us": 20991,
+     "first_result_us": 60900,
+     "fork_api_us": 38429,
+     "ready_us": 50846,
+     "start_us": 4757343,
+     "total": 375
+    },
+    "template": "go",
+    "value": 3
+   },
+   {
+    "attempts": 1,
+    "id": "job-004",
+    "result": {
+     "delete_us": 17700,
+     "first_result_us": 54791,
+     "fork_api_us": 38486,
+     "ready_us": 49313,
+     "start_us": 4839730,
+     "total": 148
+    },
+    "template": "rust",
+    "value": 4
+   },
+   {
+    "attempts": 1,
+    "id": "job-005",
+    "result": {
+     "delete_us": 24172,
+     "first_result_us": 61423,
+     "fork_api_us": 38798,
+     "ready_us": 52423,
+     "start_us": 4912823,
+     "total": 625
+    },
+    "template": "go",
+    "value": 5
+   },
+   {
+    "attempts": 1,
+    "id": "job-006",
+    "result": {
+     "delete_us": 17794,
+     "first_result_us": 56198,
+     "fork_api_us": 40179,
+     "ready_us": 50962,
+     "start_us": 4999231,
+     "total": 172
+    },
+    "template": "rust",
+    "value": 6
+   },
+   {
+    "attempts": 1,
+    "id": "job-007",
+    "result": {
+     "delete_us": 19539,
+     "first_result_us": 63007,
+     "fork_api_us": 40514,
+     "ready_us": 53877,
+     "start_us": 5073735,
+     "total": 875
+    },
+    "template": "go",
+    "value": 7
+   },
+   {
+    "attempts": 1,
+    "id": "job-008",
+    "result": {
+     "delete_us": 18592,
+     "first_result_us": 54997,
+     "fork_api_us": 37751,
+     "ready_us": 49560,
+     "start_us": 5156791,
+     "total": 196
+    },
+    "template": "rust",
+    "value": 8
+   }
+  ],
+  "retries": 0,
+  "run_us": 684244,
+  "setup_us": 4546463,
+  "snapshot_setup": {
+   "go": {
+    "parent_ready_us": 1755582,
+    "snapshot_us": 618353
+   },
+   "rust": {
+    "parent_ready_us": 1670307,
+    "snapshot_us": 190078
+   }
+  },
+  "succeeded": 8,
+  "templates": [
+   "go",
+   "rust"
+  ],
+  "total_us": 5286927,
+  "workers": 1,
+  "peak_sampled_pss_kib": 184824,
+  "min_available_mib": 3165,
+  "max_psi": 0.0
+ },
+ {
+  "round": 2,
+  "attempts": 8,
+  "cleanup_us": 11568,
+  "elapsed_with_prepare_us": 9922411,
+  "failed": 0,
+  "forks": 0,
+  "jobs": 8,
+  "jobs_per_second": 1.037,
+  "kernel_archive_sha256": {
+   "go": [
+    "db0f52bc87ba4bc49c2aef32be9ce71610022e8879ddf5abf09dee744f0a1750",
+    "0374ad4cc9c8ee64208f84e357f6f40af05b72ad32b3e1bbc747d380a4b0dd63"
+   ],
+   "rust": [
+    "db0f52bc87ba4bc49c2aef32be9ce71610022e8879ddf5abf09dee744f0a1750",
+    "602048932524382801e0c7c8e1baa1231232a263310a21728f14f8c08c42cedd"
+   ]
+  },
+  "mode": "cold",
+  "peak_observed_vms": 2,
+  "prepare_us": 2205268,
+  "quota_refusals": 0,
+  "results": [
+   {
+    "attempts": 1,
+    "id": "job-001",
+    "result": {
+     "delete_us": 19542,
+     "first_result_us": 1831737,
+     "ready_us": 1821648,
+     "start_us": 213880,
+     "total": 125
+    },
+    "template": "go",
+    "value": 1
+   },
+   {
+    "attempts": 1,
+    "id": "job-002",
+    "result": {
+     "delete_us": 30206,
+     "first_result_us": 1864354,
+     "ready_us": 1802173,
+     "start_us": 214567,
+     "total": 124
+    },
+    "template": "rust",
+    "value": 2
+   },
+   {
+    "attempts": 1,
+    "id": "job-003",
+    "result": {
+     "delete_us": 30656,
+     "first_result_us": 1834767,
+     "ready_us": 1825609,
+     "start_us": 2065720,
+     "total": 375
+    },
+    "template": "go",
+    "value": 3
+   },
+   {
+    "attempts": 1,
+    "id": "job-004",
+    "result": {
+     "delete_us": 20757,
+     "first_result_us": 1792140,
+     "ready_us": 1730824,
+     "start_us": 2110350,
+     "total": 148
+    },
+    "template": "rust",
+    "value": 4
+   },
+   {
+    "attempts": 1,
+    "id": "job-005",
+    "result": {
+     "delete_us": 25001,
+     "first_result_us": 1911561,
+     "ready_us": 1900804,
+     "start_us": 3932086,
+     "total": 625
+    },
+    "template": "go",
+    "value": 5
+   },
+   {
+    "attempts": 1,
+    "id": "job-006",
+    "result": {
+     "delete_us": 17789,
+     "first_result_us": 1840298,
+     "ready_us": 1782666,
+     "start_us": 3952651,
+     "total": 172
+    },
+    "template": "rust",
+    "value": 6
+   },
+   {
+    "attempts": 1,
+    "id": "job-007",
+    "result": {
+     "delete_us": 24606,
+     "first_result_us": 1843210,
+     "ready_us": 1832889,
+     "start_us": 5811435,
+     "total": 875
+    },
+    "template": "go",
+    "value": 7
+   },
+   {
+    "attempts": 1,
+    "id": "job-008",
+    "result": {
+     "delete_us": 25732,
+     "first_result_us": 1794801,
+     "ready_us": 1736386,
+     "start_us": 5869735,
+     "total": 196
+    },
+    "template": "rust",
+    "value": 8
+   }
+  ],
+  "retries": 0,
+  "run_us": 7493095,
+  "setup_us": 212278,
+  "snapshot_setup": {},
+  "succeeded": 8,
+  "templates": [
+   "go",
+   "rust"
+  ],
+  "total_us": 7716941,
+  "workers": 2,
+  "peak_sampled_pss_kib": 201537,
+  "min_available_mib": 3042,
+  "max_psi": 0.05
+ },
+ {
+  "round": 2,
+  "attempts": 8,
+  "cleanup_us": 7,
+  "elapsed_with_prepare_us": 1424866,
+  "failed": 0,
+  "forks": 0,
+  "jobs": 8,
+  "jobs_per_second": 472.45,
+  "kernel_archive_sha256": {},
+  "mode": "native",
+  "peak_observed_vms": 0,
+  "prepare_us": 1407720,
+  "results": [
+   {
+    "attempts": 1,
+    "id": "job-001",
+    "result": {
+     "delete_us": 516,
+     "first_result_us": 6589,
+     "ready_us": 5630,
+     "total": 125
+    },
+    "template": "go",
+    "value": 1
+   },
+   {
+    "attempts": 1,
+    "id": "job-002",
+    "result": {
+     "delete_us": 318,
+     "first_result_us": 1720,
+     "ready_us": 1556,
+     "total": 124
+    },
+    "template": "rust",
+    "value": 2
+   },
+   {
+    "attempts": 1,
+    "id": "job-003",
+    "result": {
+     "delete_us": 788,
+     "first_result_us": 5956,
+     "ready_us": 5147,
+     "total": 375
+    },
+    "template": "go",
+    "value": 3
+   },
+   {
+    "attempts": 1,
+    "id": "job-004",
+    "result": {
+     "delete_us": 165,
+     "first_result_us": 781,
+     "ready_us": 721,
+     "total": 148
+    },
+    "template": "rust",
+    "value": 4
+   },
+   {
+    "attempts": 1,
+    "id": "job-005",
+    "result": {
+     "delete_us": 489,
+     "first_result_us": 4759,
+     "ready_us": 3909,
+     "total": 625
+    },
+    "template": "go",
+    "value": 5
+   },
+   {
+    "attempts": 1,
+    "id": "job-006",
+    "result": {
+     "delete_us": 151,
+     "first_result_us": 833,
+     "ready_us": 697,
+     "total": 172
+    },
+    "template": "rust",
+    "value": 6
+   },
+   {
+    "attempts": 1,
+    "id": "job-007",
+    "result": {
+     "delete_us": 411,
+     "first_result_us": 4703,
+     "ready_us": 3931,
+     "total": 875
+    },
+    "template": "go",
+    "value": 7
+   },
+   {
+    "attempts": 1,
+    "id": "job-008",
+    "result": {
+     "delete_us": 241,
+     "first_result_us": 761,
+     "ready_us": 696,
+     "total": 196
+    },
+    "template": "rust",
+    "value": 8
+   }
+  ],
+  "retries": 0,
+  "run_us": 16922,
+  "setup_us": 4,
+  "succeeded": 8,
+  "templates": [
+   "go",
+   "rust"
+  ],
+  "total_us": 16933,
+  "workers": 2,
+  "peak_sampled_pss_kib": 196811,
+  "min_available_mib": 3106,
+  "max_psi": 0.02
+ },
+ {
+  "round": 2,
+  "attempts": 8,
+  "cleanup_us": 67188,
+  "elapsed_with_prepare_us": 7351715,
+  "failed": 0,
+  "forks": 8,
+  "jobs": 8,
+  "jobs_per_second": 1.511,
+  "kernel_archive_sha256": {
+   "go": [
+    "db0f52bc87ba4bc49c2aef32be9ce71610022e8879ddf5abf09dee744f0a1750",
+    "0374ad4cc9c8ee64208f84e357f6f40af05b72ad32b3e1bbc747d380a4b0dd63"
+   ],
+   "rust": [
+    "db0f52bc87ba4bc49c2aef32be9ce71610022e8879ddf5abf09dee744f0a1750",
+    "602048932524382801e0c7c8e1baa1231232a263310a21728f14f8c08c42cedd"
+   ]
+  },
+  "mode": "warm",
+  "peak_observed_vms": 2,
+  "prepare_us": 2056355,
+  "quota_refusals": 0,
+  "results": [
+   {
+    "attempts": 1,
+    "id": "job-001",
+    "result": {
+     "delete_us": 17417,
+     "first_result_us": 90024,
+     "fork_api_us": 45088,
+     "ready_us": 72507,
+     "start_us": 4675245,
+     "total": 125
+    },
+    "template": "go",
+    "value": 1
+   },
+   {
+    "attempts": 1,
+    "id": "job-002",
+    "result": {
+     "delete_us": 16883,
+     "first_result_us": 177961,
+     "fork_api_us": 92208,
+     "ready_us": 119149,
+     "start_us": 4675631,
+     "total": 124
+    },
+    "template": "rust",
+    "value": 2
+   },
+   {
+    "attempts": 1,
+    "id": "job-003",
+    "result": {
+     "delete_us": 21129,
+     "first_result_us": 64721,
+     "fork_api_us": 41962,
+     "ready_us": 54360,
+     "start_us": 4783814,
+     "total": 375
+    },
+    "template": "go",
+    "value": 3
+   },
+   {
+    "attempts": 1,
+    "id": "job-004",
+    "result": {
+     "delete_us": 32758,
+     "first_result_us": 76573,
+     "fork_api_us": 55145,
+     "ready_us": 69969,
+     "start_us": 4870727,
+     "total": 148
+    },
+    "template": "rust",
+    "value": 4
+   },
+   {
+    "attempts": 1,
+    "id": "job-005",
+    "result": {
+     "delete_us": 38690,
+     "first_result_us": 121929,
+     "fork_api_us": 78810,
+     "ready_us": 114479,
+     "start_us": 4887385,
+     "total": 625
+    },
+    "template": "go",
+    "value": 5
+   },
+   {
+    "attempts": 1,
+    "id": "job-006",
+    "result": {
+     "delete_us": 18056,
+     "first_result_us": 135283,
+     "fork_api_us": 45707,
+     "ready_us": 77872,
+     "start_us": 4981811,
+     "total": 172
+    },
+    "template": "rust",
+    "value": 6
+   },
+   {
+    "attempts": 1,
+    "id": "job-007",
+    "result": {
+     "delete_us": 19715,
+     "first_result_us": 61835,
+     "fork_api_us": 39320,
+     "ready_us": 52708,
+     "start_us": 5048982,
+     "total": 875
+    },
+    "template": "go",
+    "value": 7
+   },
+   {
+    "attempts": 1,
+    "id": "job-008",
+    "result": {
+     "delete_us": 23360,
+     "first_result_us": 72544,
+     "fork_api_us": 54614,
+     "ready_us": 66983,
+     "start_us": 5131772,
+     "total": 196
+    },
+    "template": "rust",
+    "value": 8
+   }
+  ],
+  "retries": 0,
+  "run_us": 554333,
+  "setup_us": 4673692,
+  "snapshot_setup": {
+   "go": {
+    "parent_ready_us": 1778055,
+    "snapshot_us": 628882
+   },
+   "rust": {
+    "parent_ready_us": 1757223,
+    "snapshot_us": 197393
+   }
+  },
+  "succeeded": 8,
+  "templates": [
+   "go",
+   "rust"
+  ],
+  "total_us": 5295213,
+  "workers": 2,
+  "peak_sampled_pss_kib": 184124,
+  "min_available_mib": 3090,
+  "max_psi": 0.01
+ },
+ {
+  "round": 2,
+  "attempts": 8,
+  "cleanup_us": 7836,
+  "elapsed_with_prepare_us": 6680771,
+  "failed": 0,
+  "forks": 0,
+  "jobs": 8,
+  "jobs_per_second": 1.726,
+  "kernel_archive_sha256": {
+   "go": [
+    "db0f52bc87ba4bc49c2aef32be9ce71610022e8879ddf5abf09dee744f0a1750",
+    "0374ad4cc9c8ee64208f84e357f6f40af05b72ad32b3e1bbc747d380a4b0dd63"
+   ],
+   "rust": [
+    "db0f52bc87ba4bc49c2aef32be9ce71610022e8879ddf5abf09dee744f0a1750",
+    "602048932524382801e0c7c8e1baa1231232a263310a21728f14f8c08c42cedd"
+   ]
+  },
+  "mode": "cold",
+  "peak_observed_vms": 4,
+  "prepare_us": 2044894,
+  "quota_refusals": 0,
+  "results": [
+   {
+    "attempts": 1,
+    "id": "job-001",
+    "result": {
+     "delete_us": 26071,
+     "first_result_us": 2137914,
+     "ready_us": 2131179,
+     "start_us": 215873,
+     "total": 125
+    },
+    "template": "go",
+    "value": 1
+   },
+   {
+    "attempts": 1,
+    "id": "job-002",
+    "result": {
+     "delete_us": 18695,
+     "first_result_us": 2131451,
+     "ready_us": 2066315,
+     "start_us": 217204,
+     "total": 124
+    },
+    "template": "rust",
+    "value": 2
+   },
+   {
+    "attempts": 1,
+    "id": "job-003",
+    "result": {
+     "delete_us": 38149,
+     "first_result_us": 2179764,
+     "ready_us": 2170970,
+     "start_us": 216619,
+     "total": 375
+    },
+    "template": "go",
+    "value": 3
+   },
+   {
+    "attempts": 1,
+    "id": "job-004",
+    "result": {
+     "delete_us": 44923,
+     "first_result_us": 2092063,
+     "ready_us": 2076951,
+     "start_us": 217594,
+     "total": 148
+    },
+    "template": "rust",
+    "value": 4
+   },
+   {
+    "attempts": 1,
+    "id": "job-005",
+    "result": {
+     "delete_us": 20020,
+     "first_result_us": 2044759,
+     "ready_us": 2034746,
+     "start_us": 2356009,
+     "total": 625
+    },
+    "template": "go",
+    "value": 5
+   },
+   {
+    "attempts": 1,
+    "id": "job-006",
+    "result": {
+     "delete_us": 20507,
+     "first_result_us": 2007664,
+     "ready_us": 1950179,
+     "start_us": 2374548,
+     "total": 172
+    },
+    "template": "rust",
+    "value": 6
+   },
+   {
+    "attempts": 1,
+    "id": "job-007",
+    "result": {
+     "delete_us": 26699,
+     "first_result_us": 2180149,
+     "ready_us": 2170107,
+     "start_us": 2400737,
+     "total": 875
+    },
+    "template": "go",
+    "value": 7
+   },
+   {
+    "attempts": 1,
+    "id": "job-008",
+    "result": {
+     "delete_us": 19705,
+     "first_result_us": 2144408,
+     "ready_us": 2086428,
+     "start_us": 2440224,
+     "total": 196
+    },
+    "template": "rust",
+    "value": 8
+   }
+  ],
+  "retries": 0,
+  "run_us": 4414484,
+  "setup_us": 213360,
+  "snapshot_setup": {},
+  "succeeded": 8,
+  "templates": [
+   "go",
+   "rust"
+  ],
+  "total_us": 4635680,
+  "workers": 4,
+  "peak_sampled_pss_kib": 203166,
+  "min_available_mib": 2990,
+  "max_psi": 0.0
+ },
+ {
+  "round": 2,
+  "attempts": 8,
+  "cleanup_us": 6,
+  "elapsed_with_prepare_us": 1315684,
+  "failed": 0,
+  "forks": 0,
+  "jobs": 8,
+  "jobs_per_second": 539.775,
+  "kernel_archive_sha256": {},
+  "mode": "native",
+  "peak_observed_vms": 0,
+  "prepare_us": 1300677,
+  "results": [
+   {
+    "attempts": 1,
+    "id": "job-001",
+    "result": {
+     "delete_us": 1277,
+     "first_result_us": 6334,
+     "ready_us": 5170,
+     "total": 125
+    },
+    "template": "go",
+    "value": 1
+   },
+   {
+    "attempts": 1,
+    "id": "job-002",
+    "result": {
+     "delete_us": 267,
+     "first_result_us": 2111,
+     "ready_us": 2006,
+     "total": 124
+    },
+    "template": "rust",
+    "value": 2
+   },
+   {
+    "attempts": 1,
+    "id": "job-003",
+    "result": {
+     "delete_us": 1683,
+     "first_result_us": 6053,
+     "ready_us": 4852,
+     "total": 375
+    },
+    "template": "go",
+    "value": 3
+   },
+   {
+    "attempts": 1,
+    "id": "job-004",
+    "result": {
+     "delete_us": 407,
+     "first_result_us": 2073,
+     "ready_us": 1908,
+     "total": 148
+    },
+    "template": "rust",
+    "value": 4
+   },
+   {
+    "attempts": 1,
+    "id": "job-005",
+    "result": {
+     "delete_us": 894,
+     "first_result_us": 6970,
+     "ready_us": 5595,
+     "total": 625
+    },
+    "template": "go",
+    "value": 5
+   },
+   {
+    "attempts": 1,
+    "id": "job-006",
+    "result": {
+     "delete_us": 249,
+     "first_result_us": 1943,
+     "ready_us": 1757,
+     "total": 172
+    },
+    "template": "rust",
+    "value": 6
+   },
+   {
+    "attempts": 1,
+    "id": "job-007",
+    "result": {
+     "delete_us": 418,
+     "first_result_us": 6406,
+     "ready_us": 5020,
+     "total": 875
+    },
+    "template": "go",
+    "value": 7
+   },
+   {
+    "attempts": 1,
+    "id": "job-008",
+    "result": {
+     "delete_us": 320,
+     "first_result_us": 1319,
+     "ready_us": 1212,
+     "total": 196
+    },
+    "template": "rust",
+    "value": 8
+   }
+  ],
+  "retries": 0,
+  "run_us": 14812,
+  "setup_us": 3,
+  "succeeded": 8,
+  "templates": [
+   "go",
+   "rust"
+  ],
+  "total_us": 14821,
+  "workers": 4,
+  "peak_sampled_pss_kib": 189749,
+  "min_available_mib": 3115,
+  "max_psi": 0.0
+ },
+ {
+  "round": 2,
+  "attempts": 8,
+  "cleanup_us": 77683,
+  "elapsed_with_prepare_us": 7577642,
+  "failed": 0,
+  "forks": 8,
+  "jobs": 8,
+  "jobs_per_second": 1.473,
+  "kernel_archive_sha256": {
+   "go": [
+    "db0f52bc87ba4bc49c2aef32be9ce71610022e8879ddf5abf09dee744f0a1750",
+    "0374ad4cc9c8ee64208f84e357f6f40af05b72ad32b3e1bbc747d380a4b0dd63"
+   ],
+   "rust": [
+    "db0f52bc87ba4bc49c2aef32be9ce71610022e8879ddf5abf09dee744f0a1750",
+    "602048932524382801e0c7c8e1baa1231232a263310a21728f14f8c08c42cedd"
+   ]
+  },
+  "mode": "warm",
+  "peak_observed_vms": 3,
+  "prepare_us": 2144669,
+  "quota_refusals": 0,
+  "results": [
+   {
+    "attempts": 1,
+    "id": "job-001",
+    "result": {
+     "delete_us": 66183,
+     "first_result_us": 84020,
+     "fork_api_us": 40479,
+     "ready_us": 68234,
+     "start_us": 4790883,
+     "total": 125
+    },
+    "template": "go",
+    "value": 1
+   },
+   {
+    "attempts": 1,
+    "id": "job-002",
+    "result": {
+     "delete_us": 57536,
+     "first_result_us": 230287,
+     "fork_api_us": 87277,
+     "ready_us": 167878,
+     "start_us": 4791254,
+     "total": 124
+    },
+    "template": "rust",
+    "value": 2
+   },
+   {
+    "attempts": 1,
+    "id": "job-003",
+    "result": {
+     "delete_us": 71559,
+     "first_result_us": 183221,
+     "fork_api_us": 129598,
+     "ready_us": 175585,
+     "start_us": 4791477,
+     "total": 375
+    },
+    "template": "go",
+    "value": 3
+   },
+   {
+    "attempts": 1,
+    "id": "job-004",
+    "result": {
+     "delete_us": 49733,
+     "first_result_us": 330042,
+     "fork_api_us": 190517,
+     "ready_us": 272151,
+     "start_us": 4792229,
+     "total": 148
+    },
+    "template": "rust",
+    "value": 4
+   },
+   {
+    "attempts": 1,
+    "id": "job-005",
+    "result": {
+     "delete_us": 22772,
+     "first_result_us": 196889,
+     "fork_api_us": 82265,
+     "ready_us": 189711,
+     "start_us": 4942537,
+     "total": 625
+    },
+    "template": "go",
+    "value": 5
+   },
+   {
+    "attempts": 1,
+    "id": "job-006",
+    "result": {
+     "delete_us": 46174,
+     "first_result_us": 151316,
+     "fork_api_us": 45415,
+     "ready_us": 86996,
+     "start_us": 5047419,
+     "total": 172
+    },
+    "template": "rust",
+    "value": 6
+   },
+   {
+    "attempts": 1,
+    "id": "job-007",
+    "result": {
+     "delete_us": 17401,
+     "first_result_us": 112250,
+     "fork_api_us": 48864,
+     "ready_us": 103242,
+     "start_us": 5108410,
+     "total": 875
+    },
+    "template": "go",
+    "value": 7
+   },
+   {
+    "attempts": 1,
+    "id": "job-008",
+    "result": {
+     "delete_us": 17856,
+     "first_result_us": 162424,
+     "fork_api_us": 59697,
+     "ready_us": 101842,
+     "start_us": 5173030,
+     "total": 196
+    },
+    "template": "rust",
+    "value": 8
+   }
+  ],
+  "retries": 0,
+  "run_us": 566291,
+  "setup_us": 4788841,
+  "snapshot_setup": {
+   "go": {
+    "parent_ready_us": 1803051,
+    "snapshot_us": 506745
+   },
+   "rust": {
+    "parent_ready_us": 1721281,
+    "snapshot_us": 158230
+   }
+  },
+  "succeeded": 8,
+  "templates": [
+   "go",
+   "rust"
+  ],
+  "total_us": 5432815,
+  "workers": 4,
+  "peak_sampled_pss_kib": 186553,
+  "min_available_mib": 3108,
+  "max_psi": 0.0
+ },
+ {
+  "round": 3,
+  "attempts": 8,
+  "cleanup_us": 9528,
+  "elapsed_with_prepare_us": 16587917,
+  "failed": 0,
+  "forks": 0,
+  "jobs": 8,
+  "jobs_per_second": 0.55,
+  "kernel_archive_sha256": {
+   "go": [
+    "db0f52bc87ba4bc49c2aef32be9ce71610022e8879ddf5abf09dee744f0a1750",
+    "0374ad4cc9c8ee64208f84e357f6f40af05b72ad32b3e1bbc747d380a4b0dd63"
+   ],
+   "rust": [
+    "db0f52bc87ba4bc49c2aef32be9ce71610022e8879ddf5abf09dee744f0a1750",
+    "602048932524382801e0c7c8e1baa1231232a263310a21728f14f8c08c42cedd"
+   ]
+  },
+  "mode": "cold",
+  "peak_observed_vms": 1,
+  "prepare_us": 2047205,
+  "quota_refusals": 0,
+  "results": [
+   {
+    "attempts": 1,
+    "id": "job-001",
+    "result": {
+     "delete_us": 21691,
+     "first_result_us": 1750008,
+     "ready_us": 1739861,
+     "start_us": 213038,
+     "total": 125
+    },
+    "template": "go",
+    "value": 1
+   },
+   {
+    "attempts": 1,
+    "id": "job-002",
+    "result": {
+     "delete_us": 26562,
+     "first_result_us": 1741995,
+     "ready_us": 1678502,
+     "start_us": 1985323,
+     "total": 124
+    },
+    "template": "rust",
+    "value": 2
+   },
+   {
+    "attempts": 1,
+    "id": "job-003",
+    "result": {
+     "delete_us": 30611,
+     "first_result_us": 1771639,
+     "ready_us": 1761614,
+     "start_us": 3754433,
+     "total": 375
+    },
+    "template": "go",
+    "value": 3
+   },
+   {
+    "attempts": 1,
+    "id": "job-004",
+    "result": {
+     "delete_us": 16330,
+     "first_result_us": 1784883,
+     "ready_us": 1723899,
+     "start_us": 5557241,
+     "total": 148
+    },
+    "template": "rust",
+    "value": 4
+   },
+   {
+    "attempts": 1,
+    "id": "job-005",
+    "result": {
+     "delete_us": 31060,
+     "first_result_us": 1767648,
+     "ready_us": 1757694,
+     "start_us": 7358924,
+     "total": 625
+    },
+    "template": "go",
+    "value": 5
+   },
+   {
+    "attempts": 1,
+    "id": "job-006",
+    "result": {
+     "delete_us": 25398,
+     "first_result_us": 1768439,
+     "ready_us": 1707769,
+     "start_us": 9158104,
+     "total": 172
+    },
+    "template": "rust",
+    "value": 6
+   },
+   {
+    "attempts": 1,
+    "id": "job-007",
+    "result": {
+     "delete_us": 25116,
+     "first_result_us": 1762729,
+     "ready_us": 1754083,
+     "start_us": 10952755,
+     "total": 875
+    },
+    "template": "go",
+    "value": 7
+   },
+   {
+    "attempts": 1,
+    "id": "job-008",
+    "result": {
+     "delete_us": 16573,
+     "first_result_us": 1773062,
+     "ready_us": 1712195,
+     "start_us": 12741110,
+     "total": 196
+    },
+    "template": "rust",
+    "value": 8
+   }
+  ],
+  "retries": 0,
+  "run_us": 14318848,
+  "setup_us": 212194,
+  "snapshot_setup": {},
+  "succeeded": 8,
+  "templates": [
+   "go",
+   "rust"
+  ],
+  "total_us": 14540570,
+  "workers": 1,
+  "peak_sampled_pss_kib": 181542,
+  "min_available_mib": 3105,
+  "max_psi": 0.0
+ },
+ {
+  "round": 3,
+  "attempts": 8,
+  "cleanup_us": 16,
+  "elapsed_with_prepare_us": 1357002,
+  "failed": 0,
+  "forks": 0,
+  "jobs": 8,
+  "jobs_per_second": 359.195,
+  "kernel_archive_sha256": {},
+  "mode": "native",
+  "peak_observed_vms": 0,
+  "prepare_us": 1334569,
+  "results": [
+   {
+    "attempts": 1,
+    "id": "job-001",
+    "result": {
+     "delete_us": 367,
+     "first_result_us": 3981,
+     "ready_us": 3283,
+     "total": 125
+    },
+    "template": "go",
+    "value": 1
+   },
+   {
+    "attempts": 1,
+    "id": "job-002",
+    "result": {
+     "delete_us": 131,
+     "first_result_us": 715,
+     "ready_us": 617,
+     "total": 124
+    },
+    "template": "rust",
+    "value": 2
+   },
+   {
+    "attempts": 1,
+    "id": "job-003",
+    "result": {
+     "delete_us": 366,
+     "first_result_us": 4653,
+     "ready_us": 3952,
+     "total": 375
+    },
+    "template": "go",
+    "value": 3
+   },
+   {
+    "attempts": 1,
+    "id": "job-004",
+    "result": {
+     "delete_us": 115,
+     "first_result_us": 687,
+     "ready_us": 615,
+     "total": 148
+    },
+    "template": "rust",
+    "value": 4
+   },
+   {
+    "attempts": 1,
+    "id": "job-005",
+    "result": {
+     "delete_us": 353,
+     "first_result_us": 3595,
+     "ready_us": 3012,
+     "total": 625
+    },
+    "template": "go",
+    "value": 5
+   },
+   {
+    "attempts": 1,
+    "id": "job-006",
+    "result": {
+     "delete_us": 100,
+     "first_result_us": 608,
+     "ready_us": 547,
+     "total": 172
+    },
+    "template": "rust",
+    "value": 6
+   },
+   {
+    "attempts": 1,
+    "id": "job-007",
+    "result": {
+     "delete_us": 374,
+     "first_result_us": 3698,
+     "ready_us": 3045,
+     "total": 875
+    },
+    "template": "go",
+    "value": 7
+   },
+   {
+    "attempts": 1,
+    "id": "job-008",
+    "result": {
+     "delete_us": 116,
+     "first_result_us": 614,
+     "ready_us": 544,
+     "total": 196
+    },
+    "template": "rust",
+    "value": 8
+   }
+  ],
+  "retries": 0,
+  "run_us": 22253,
+  "setup_us": 3,
+  "succeeded": 8,
+  "templates": [
+   "go",
+   "rust"
+  ],
+  "total_us": 22272,
+  "workers": 1,
+  "peak_sampled_pss_kib": 200517,
+  "min_available_mib": 3090,
+  "max_psi": 0.0
+ },
+ {
+  "round": 3,
+  "attempts": 8,
+  "cleanup_us": 54541,
+  "elapsed_with_prepare_us": 7290307,
+  "failed": 0,
+  "forks": 8,
+  "jobs": 8,
+  "jobs_per_second": 1.539,
+  "kernel_archive_sha256": {
+   "go": [
+    "db0f52bc87ba4bc49c2aef32be9ce71610022e8879ddf5abf09dee744f0a1750",
+    "0374ad4cc9c8ee64208f84e357f6f40af05b72ad32b3e1bbc747d380a4b0dd63"
+   ],
+   "rust": [
+    "db0f52bc87ba4bc49c2aef32be9ce71610022e8879ddf5abf09dee744f0a1750",
+    "602048932524382801e0c7c8e1baa1231232a263310a21728f14f8c08c42cedd"
+   ]
+  },
+  "mode": "warm",
+  "peak_observed_vms": 1,
+  "prepare_us": 2091380,
+  "quota_refusals": 0,
+  "results": [
+   {
+    "attempts": 1,
+    "id": "job-001",
+    "result": {
+     "delete_us": 18574,
+     "first_result_us": 74684,
+     "fork_api_us": 42288,
+     "ready_us": 66921,
+     "start_us": 4339798,
+     "total": 125
+    },
+    "template": "go",
+    "value": 1
+   },
+   {
+    "attempts": 1,
+    "id": "job-002",
+    "result": {
+     "delete_us": 13667,
+     "first_result_us": 105325,
+     "fork_api_us": 37499,
+     "ready_us": 48045,
+     "start_us": 4433819,
+     "total": 124
+    },
+    "template": "rust",
+    "value": 2
+   },
+   {
+    "attempts": 1,
+    "id": "job-003",
+    "result": {
+     "delete_us": 21767,
+     "first_result_us": 69919,
+     "fork_api_us": 37341,
+     "ready_us": 60832,
+     "start_us": 4553306,
+     "total": 375
+    },
+    "template": "go",
+    "value": 3
+   },
+   {
+    "attempts": 1,
+    "id": "job-004",
+    "result": {
+     "delete_us": 13274,
+     "first_result_us": 107183,
+     "fork_api_us": 37450,
+     "ready_us": 47947,
+     "start_us": 4645550,
+     "total": 148
+    },
+    "template": "rust",
+    "value": 4
+   },
+   {
+    "attempts": 1,
+    "id": "job-005",
+    "result": {
+     "delete_us": 23051,
+     "first_result_us": 61438,
+     "fork_api_us": 38740,
+     "ready_us": 53145,
+     "start_us": 4766543,
+     "total": 625
+    },
+    "template": "go",
+    "value": 5
+   },
+   {
+    "attempts": 1,
+    "id": "job-006",
+    "result": {
+     "delete_us": 16810,
+     "first_result_us": 57173,
+     "fork_api_us": 37737,
+     "ready_us": 51200,
+     "start_us": 4851525,
+     "total": 172
+    },
+    "template": "rust",
+    "value": 6
+   },
+   {
+    "attempts": 1,
+    "id": "job-007",
+    "result": {
+     "delete_us": 32038,
+     "first_result_us": 59877,
+     "fork_api_us": 37524,
+     "ready_us": 50796,
+     "start_us": 4926062,
+     "total": 875
+    },
+    "template": "go",
+    "value": 7
+   },
+   {
+    "attempts": 1,
+    "id": "job-008",
+    "result": {
+     "delete_us": 18229,
+     "first_result_us": 107191,
+     "fork_api_us": 37622,
+     "ready_us": 49543,
+     "start_us": 5018473,
+     "total": 196
+    },
+    "template": "rust",
+    "value": 8
+   }
+  ],
+  "retries": 0,
+  "run_us": 805217,
+  "setup_us": 4339032,
+  "snapshot_setup": {
+   "go": {
+    "parent_ready_us": 1747682,
+    "snapshot_us": 402239
+   },
+   "rust": {
+    "parent_ready_us": 1696100,
+    "snapshot_us": 195549
+   }
+  },
+  "succeeded": 8,
+  "templates": [
+   "go",
+   "rust"
+  ],
+  "total_us": 5198790,
+  "workers": 1,
+  "peak_sampled_pss_kib": 186459,
+  "min_available_mib": 3119,
+  "max_psi": 0.0
+ },
+ {
+  "round": 3,
+  "attempts": 8,
+  "cleanup_us": 7404,
+  "elapsed_with_prepare_us": 9885893,
+  "failed": 0,
+  "forks": 0,
+  "jobs": 8,
+  "jobs_per_second": 1.023,
+  "kernel_archive_sha256": {
+   "go": [
+    "db0f52bc87ba4bc49c2aef32be9ce71610022e8879ddf5abf09dee744f0a1750",
+    "0374ad4cc9c8ee64208f84e357f6f40af05b72ad32b3e1bbc747d380a4b0dd63"
+   ],
+   "rust": [
+    "db0f52bc87ba4bc49c2aef32be9ce71610022e8879ddf5abf09dee744f0a1750",
+    "602048932524382801e0c7c8e1baa1231232a263310a21728f14f8c08c42cedd"
+   ]
+  },
+  "mode": "cold",
+  "peak_observed_vms": 2,
+  "prepare_us": 2062342,
+  "quota_refusals": 0,
+  "results": [
+   {
+    "attempts": 1,
+    "id": "job-001",
+    "result": {
+     "delete_us": 22390,
+     "first_result_us": 2071823,
+     "ready_us": 2061756,
+     "start_us": 216703,
+     "total": 125
+    },
+    "template": "go",
+    "value": 1
+   },
+   {
+    "attempts": 1,
+    "id": "job-002",
+    "result": {
+     "delete_us": 19361,
+     "first_result_us": 2048874,
+     "ready_us": 1985851,
+     "start_us": 216047,
+     "total": 124
+    },
+    "template": "rust",
+    "value": 2
+   },
+   {
+    "attempts": 1,
+    "id": "job-003",
+    "result": {
+     "delete_us": 29934,
+     "first_result_us": 1845157,
+     "ready_us": 1834967,
+     "start_us": 2284937,
+     "total": 375
+    },
+    "template": "go",
+    "value": 3
+   },
+   {
+    "attempts": 1,
+    "id": "job-004",
+    "result": {
+     "delete_us": 19850,
+     "first_result_us": 1820054,
+     "ready_us": 1761105,
+     "start_us": 2311491,
+     "total": 148
+    },
+    "template": "rust",
+    "value": 4
+   },
+   {
+    "attempts": 1,
+    "id": "job-005",
+    "result": {
+     "delete_us": 25647,
+     "first_result_us": 1799782,
+     "ready_us": 1789565,
+     "start_us": 4160976,
+     "total": 625
+    },
+    "template": "go",
+    "value": 5
+   },
+   {
+    "attempts": 1,
+    "id": "job-006",
+    "result": {
+     "delete_us": 20817,
+     "first_result_us": 1778615,
+     "ready_us": 1721237,
+     "start_us": 4181689,
+     "total": 172
+    },
+    "template": "rust",
+    "value": 6
+   },
+   {
+    "attempts": 1,
+    "id": "job-007",
+    "result": {
+     "delete_us": 21975,
+     "first_result_us": 1810398,
+     "ready_us": 1800305,
+     "start_us": 5983229,
+     "total": 875
+    },
+    "template": "go",
+    "value": 7
+   },
+   {
+    "attempts": 1,
+    "id": "job-008",
+    "result": {
+     "delete_us": 18248,
+     "first_result_us": 1739413,
+     "ready_us": 1733314,
+     "start_us": 6008199,
+     "total": 196
+    },
+    "template": "rust",
+    "value": 8
+   }
+  ],
+  "retries": 0,
+  "run_us": 7602012,
+  "setup_us": 213981,
+  "snapshot_setup": {},
+  "succeeded": 8,
+  "templates": [
+   "go",
+   "rust"
+  ],
+  "total_us": 7823397,
+  "workers": 2,
+  "peak_sampled_pss_kib": 188221,
+  "min_available_mib": 3083,
+  "max_psi": 0.0
+ },
+ {
+  "round": 3,
+  "attempts": 8,
+  "cleanup_us": 11,
+  "elapsed_with_prepare_us": 1272811,
+  "failed": 0,
+  "forks": 0,
+  "jobs": 8,
+  "jobs_per_second": 486.885,
+  "kernel_archive_sha256": {},
+  "mode": "native",
+  "peak_observed_vms": 0,
+  "prepare_us": 1256127,
+  "results": [
+   {
+    "attempts": 1,
+    "id": "job-001",
+    "result": {
+     "delete_us": 631,
+     "first_result_us": 7157,
+     "ready_us": 6158,
+     "total": 125
+    },
+    "template": "go",
+    "value": 1
+   },
+   {
+    "attempts": 1,
+    "id": "job-002",
+    "result": {
+     "delete_us": 354,
+     "first_result_us": 1460,
+     "ready_us": 1326,
+     "total": 124
+    },
+    "template": "rust",
+    "value": 2
+   },
+   {
+    "attempts": 1,
+    "id": "job-003",
+    "result": {
+     "delete_us": 514,
+     "first_result_us": 5360,
+     "ready_us": 4581,
+     "total": 375
+    },
+    "template": "go",
+    "value": 3
+   },
+   {
+    "attempts": 1,
+    "id": "job-004",
+    "result": {
+     "delete_us": 142,
+     "first_result_us": 1016,
+     "ready_us": 868,
+     "total": 148
+    },
+    "template": "rust",
+    "value": 4
+   },
+   {
+    "attempts": 1,
+    "id": "job-005",
+    "result": {
+     "delete_us": 454,
+     "first_result_us": 4454,
+     "ready_us": 3732,
+     "total": 625
+    },
+    "template": "go",
+    "value": 5
+   },
+   {
+    "attempts": 1,
+    "id": "job-006",
+    "result": {
+     "delete_us": 132,
+     "first_result_us": 624,
+     "ready_us": 569,
+     "total": 172
+    },
+    "template": "rust",
+    "value": 6
+   },
+   {
+    "attempts": 1,
+    "id": "job-007",
+    "result": {
+     "delete_us": 659,
+     "first_result_us": 4224,
+     "ready_us": 3489,
+     "total": 875
+    },
+    "template": "go",
+    "value": 7
+   },
+   {
+    "attempts": 1,
+    "id": "job-008",
+    "result": {
+     "delete_us": 241,
+     "first_result_us": 951,
+     "ready_us": 867,
+     "total": 196
+    },
+    "template": "rust",
+    "value": 8
+   }
+  ],
+  "retries": 0,
+  "run_us": 16415,
+  "setup_us": 5,
+  "succeeded": 8,
+  "templates": [
+   "go",
+   "rust"
+  ],
+  "total_us": 16431,
+  "workers": 2,
+  "peak_sampled_pss_kib": 202082,
+  "min_available_mib": 3107,
+  "max_psi": 0.0
+ },
+ {
+  "round": 3,
+  "attempts": 8,
+  "cleanup_us": 27538,
+  "elapsed_with_prepare_us": 7324532,
+  "failed": 0,
+  "forks": 8,
+  "jobs": 8,
+  "jobs_per_second": 1.555,
+  "kernel_archive_sha256": {
+   "go": [
+    "db0f52bc87ba4bc49c2aef32be9ce71610022e8879ddf5abf09dee744f0a1750",
+    "0374ad4cc9c8ee64208f84e357f6f40af05b72ad32b3e1bbc747d380a4b0dd63"
+   ],
+   "rust": [
+    "db0f52bc87ba4bc49c2aef32be9ce71610022e8879ddf5abf09dee744f0a1750",
+    "602048932524382801e0c7c8e1baa1231232a263310a21728f14f8c08c42cedd"
+   ]
+  },
+  "mode": "warm",
+  "peak_observed_vms": 2,
+  "prepare_us": 2178139,
+  "quota_refusals": 0,
+  "results": [
+   {
+    "attempts": 1,
+    "id": "job-001",
+    "result": {
+     "delete_us": 21776,
+     "first_result_us": 82078,
+     "fork_api_us": 49593,
+     "ready_us": 73503,
+     "start_us": 4471696,
+     "total": 125
+    },
+    "template": "go",
+    "value": 1
+   },
+   {
+    "attempts": 1,
+    "id": "job-002",
+    "result": {
+     "delete_us": 16120,
+     "first_result_us": 174529,
+     "fork_api_us": 87644,
+     "ready_us": 116751,
+     "start_us": 4472915,
+     "total": 124
+    },
+    "template": "rust",
+    "value": 2
+   },
+   {
+    "attempts": 1,
+    "id": "job-003",
+    "result": {
+     "delete_us": 71748,
+     "first_result_us": 71484,
+     "fork_api_us": 38691,
+     "ready_us": 63029,
+     "start_us": 4576530,
+     "total": 375
+    },
+    "template": "go",
+    "value": 3
+   },
+   {
+    "attempts": 1,
+    "id": "job-004",
+    "result": {
+     "delete_us": 14730,
+     "first_result_us": 139594,
+     "fork_api_us": 46965,
+     "ready_us": 82350,
+     "start_us": 4666044,
+     "total": 148
+    },
+    "template": "rust",
+    "value": 4
+   },
+   {
+    "attempts": 1,
+    "id": "job-005",
+    "result": {
+     "delete_us": 31836,
+     "first_result_us": 73133,
+     "fork_api_us": 40637,
+     "ready_us": 66238,
+     "start_us": 4736385,
+     "total": 625
+    },
+    "template": "go",
+    "value": 5
+   },
+   {
+    "attempts": 1,
+    "id": "job-006",
+    "result": {
+     "delete_us": 44055,
+     "first_result_us": 112314,
+     "fork_api_us": 73340,
+     "ready_us": 97685,
+     "start_us": 4821345,
+     "total": 172
+    },
+    "template": "rust",
+    "value": 6
+   },
+   {
+    "attempts": 1,
+    "id": "job-007",
+    "result": {
+     "delete_us": 27288,
+     "first_result_us": 155049,
+     "fork_api_us": 101473,
+     "ready_us": 147291,
+     "start_us": 4853562,
+     "total": 875
+    },
+    "template": "go",
+    "value": 7
+   },
+   {
+    "attempts": 1,
+    "id": "job-008",
+    "result": {
+     "delete_us": 12814,
+     "first_result_us": 126799,
+     "fork_api_us": 42888,
+     "ready_us": 69455,
+     "start_us": 4978786,
+     "total": 196
+    },
+    "template": "rust",
+    "value": 8
+   }
+  ],
+  "retries": 0,
+  "run_us": 648674,
+  "setup_us": 4470021,
+  "snapshot_setup": {
+   "go": {
+    "parent_ready_us": 1798105,
+    "snapshot_us": 336644
+   },
+   "rust": {
+    "parent_ready_us": 1679838,
+    "snapshot_us": 318129
+   }
+  },
+  "succeeded": 8,
+  "templates": [
+   "go",
+   "rust"
+  ],
+  "total_us": 5146233,
+  "workers": 2,
+  "peak_sampled_pss_kib": 185301,
+  "min_available_mib": 3063,
+  "max_psi": 0.0
+ },
+ {
+  "round": 3,
+  "attempts": 8,
+  "cleanup_us": 9104,
+  "elapsed_with_prepare_us": 6823476,
+  "failed": 0,
+  "forks": 0,
+  "jobs": 8,
+  "jobs_per_second": 1.676,
+  "kernel_archive_sha256": {
+   "go": [
+    "db0f52bc87ba4bc49c2aef32be9ce71610022e8879ddf5abf09dee744f0a1750",
+    "0374ad4cc9c8ee64208f84e357f6f40af05b72ad32b3e1bbc747d380a4b0dd63"
+   ],
+   "rust": [
+    "db0f52bc87ba4bc49c2aef32be9ce71610022e8879ddf5abf09dee744f0a1750",
+    "602048932524382801e0c7c8e1baa1231232a263310a21728f14f8c08c42cedd"
+   ]
+  },
+  "mode": "cold",
+  "peak_observed_vms": 4,
+  "prepare_us": 2051214,
+  "quota_refusals": 0,
+  "results": [
+   {
+    "attempts": 1,
+    "id": "job-001",
+    "result": {
+     "delete_us": 32111,
+     "first_result_us": 2142511,
+     "ready_us": 2129306,
+     "start_us": 219550,
+     "total": 125
+    },
+    "template": "go",
+    "value": 1
+   },
+   {
+    "attempts": 1,
+    "id": "job-002",
+    "result": {
+     "delete_us": 18998,
+     "first_result_us": 2096178,
+     "ready_us": 2037669,
+     "start_us": 218762,
+     "total": 124
+    },
+    "template": "rust",
+    "value": 2
+   },
+   {
+    "attempts": 1,
+    "id": "job-003",
+    "result": {
+     "delete_us": 53189,
+     "first_result_us": 2156013,
+     "ready_us": 2151458,
+     "start_us": 220390,
+     "total": 375
+    },
+    "template": "go",
+    "value": 3
+   },
+   {
+    "attempts": 1,
+    "id": "job-004",
+    "result": {
+     "delete_us": 28206,
+     "first_result_us": 2133916,
+     "ready_us": 2076345,
+     "start_us": 219898,
+     "total": 148
+    },
+    "template": "rust",
+    "value": 4
+   },
+   {
+    "attempts": 1,
+    "id": "job-005",
+    "result": {
+     "delete_us": 28452,
+     "first_result_us": 2213515,
+     "ready_us": 2203065,
+     "start_us": 2334827,
+     "total": 625
+    },
+    "template": "go",
+    "value": 5
+   },
+   {
+    "attempts": 1,
+    "id": "job-006",
+    "result": {
+     "delete_us": 20052,
+     "first_result_us": 2332543,
+     "ready_us": 2273255,
+     "start_us": 2383231,
+     "total": 172
+    },
+    "template": "rust",
+    "value": 6
+   },
+   {
+    "attempts": 1,
+    "id": "job-007",
+    "result": {
+     "delete_us": 22839,
+     "first_result_us": 2323684,
+     "ready_us": 2314452,
+     "start_us": 2415908,
+     "total": 875
+    },
+    "template": "go",
+    "value": 7
+   },
+   {
+    "attempts": 1,
+    "id": "job-008",
+    "result": {
+     "delete_us": 15497,
+     "first_result_us": 2226643,
+     "ready_us": 2167970,
+     "start_us": 2469628,
+     "total": 196
+    },
+    "template": "rust",
+    "value": 8
+   }
+  ],
+  "retries": 0,
+  "run_us": 4546818,
+  "setup_us": 216171,
+  "snapshot_setup": {},
+  "succeeded": 8,
+  "templates": [
+   "go",
+   "rust"
+  ],
+  "total_us": 4772093,
+  "workers": 4,
+  "peak_sampled_pss_kib": 202947,
+  "min_available_mib": 3021,
+  "max_psi": 0.0
+ },
+ {
+  "round": 3,
+  "attempts": 8,
+  "cleanup_us": 6,
+  "elapsed_with_prepare_us": 1304062,
+  "failed": 0,
+  "forks": 0,
+  "jobs": 8,
+  "jobs_per_second": 521.207,
+  "kernel_archive_sha256": {},
+  "mode": "native",
+  "peak_observed_vms": 0,
+  "prepare_us": 1288499,
+  "results": [
+   {
+    "attempts": 1,
+    "id": "job-001",
+    "result": {
+     "delete_us": 784,
+     "first_result_us": 6863,
+     "ready_us": 5118,
+     "total": 125
+    },
+    "template": "go",
+    "value": 1
+   },
+   {
+    "attempts": 1,
+    "id": "job-002",
+    "result": {
+     "delete_us": 345,
+     "first_result_us": 6377,
+     "ready_us": 6146,
+     "total": 124
+    },
+    "template": "rust",
+    "value": 2
+   },
+   {
+    "attempts": 1,
+    "id": "job-003",
+    "result": {
+     "delete_us": 1387,
+     "first_result_us": 8878,
+     "ready_us": 7501,
+     "total": 375
+    },
+    "template": "go",
+    "value": 3
+   },
+   {
+    "attempts": 1,
+    "id": "job-004",
+    "result": {
+     "delete_us": 703,
+     "first_result_us": 3344,
+     "ready_us": 3075,
+     "total": 148
+    },
+    "template": "rust",
+    "value": 4
+   },
+   {
+    "attempts": 1,
+    "id": "job-005",
+    "result": {
+     "delete_us": 467,
+     "first_result_us": 5383,
+     "ready_us": 4662,
+     "total": 625
+    },
+    "template": "go",
+    "value": 5
+   },
+   {
+    "attempts": 1,
+    "id": "job-006",
+    "result": {
+     "delete_us": 261,
+     "first_result_us": 1152,
+     "ready_us": 1067,
+     "total": 172
+    },
+    "template": "rust",
+    "value": 6
+   },
+   {
+    "attempts": 1,
+    "id": "job-007",
+    "result": {
+     "delete_us": 436,
+     "first_result_us": 6040,
+     "ready_us": 5409,
+     "total": 875
+    },
+    "template": "go",
+    "value": 7
+   },
+   {
+    "attempts": 1,
+    "id": "job-008",
+    "result": {
+     "delete_us": 261,
+     "first_result_us": 934,
+     "ready_us": 784,
+     "total": 196
+    },
+    "template": "rust",
+    "value": 8
+   }
+  ],
+  "retries": 0,
+  "run_us": 15338,
+  "setup_us": 5,
+  "succeeded": 8,
+  "templates": [
+   "go",
+   "rust"
+  ],
+  "total_us": 15349,
+  "workers": 4,
+  "peak_sampled_pss_kib": 194363,
+  "min_available_mib": 3110,
+  "max_psi": 0.0
+ },
+ {
+  "round": 3,
+  "attempts": 8,
+  "cleanup_us": 72312,
+  "elapsed_with_prepare_us": 7000552,
+  "failed": 0,
+  "forks": 8,
+  "jobs": 8,
+  "jobs_per_second": 1.611,
+  "kernel_archive_sha256": {
+   "go": [
+    "db0f52bc87ba4bc49c2aef32be9ce71610022e8879ddf5abf09dee744f0a1750",
+    "0374ad4cc9c8ee64208f84e357f6f40af05b72ad32b3e1bbc747d380a4b0dd63"
+   ],
+   "rust": [
+    "db0f52bc87ba4bc49c2aef32be9ce71610022e8879ddf5abf09dee744f0a1750",
+    "602048932524382801e0c7c8e1baa1231232a263310a21728f14f8c08c42cedd"
+   ]
+  },
+  "mode": "warm",
+  "peak_observed_vms": 3,
+  "prepare_us": 2034560,
+  "quota_refusals": 0,
+  "results": [
+   {
+    "attempts": 1,
+    "id": "job-001",
+    "result": {
+     "delete_us": 74178,
+     "first_result_us": 74325,
+     "fork_api_us": 41285,
+     "ready_us": 66135,
+     "start_us": 4324237,
+     "total": 125
+    },
+    "template": "go",
+    "value": 1
+   },
+   {
+    "attempts": 1,
+    "id": "job-002",
+    "result": {
+     "delete_us": 51440,
+     "first_result_us": 222391,
+     "fork_api_us": 85855,
+     "ready_us": 163033,
+     "start_us": 4325377,
+     "total": 124
+    },
+    "template": "rust",
+    "value": 2
+   },
+   {
+    "attempts": 1,
+    "id": "job-003",
+    "result": {
+     "delete_us": 75148,
+     "first_result_us": 178541,
+     "fork_api_us": 125743,
+     "ready_us": 170801,
+     "start_us": 4324718,
+     "total": 375
+    },
+    "template": "go",
+    "value": 3
+   },
+   {
+    "attempts": 1,
+    "id": "job-004",
+    "result": {
+     "delete_us": 48439,
+     "first_result_us": 324279,
+     "fork_api_us": 188954,
+     "ready_us": 266915,
+     "start_us": 4324979,
+     "total": 148
+    },
+    "template": "rust",
+    "value": 4
+   },
+   {
+    "attempts": 1,
+    "id": "job-005",
+    "result": {
+     "delete_us": 17233,
+     "first_result_us": 193086,
+     "fork_api_us": 79799,
+     "ready_us": 186347,
+     "start_us": 4474021,
+     "total": 625
+    },
+    "template": "go",
+    "value": 5
+   },
+   {
+    "attempts": 1,
+    "id": "job-006",
+    "result": {
+     "delete_us": 55847,
+     "first_result_us": 127993,
+     "fork_api_us": 38995,
+     "ready_us": 70696,
+     "start_us": 4580062,
+     "total": 172
+    },
+    "template": "rust",
+    "value": 6
+   },
+   {
+    "attempts": 1,
+    "id": "job-007",
+    "result": {
+     "delete_us": 29076,
+     "first_result_us": 114053,
+     "fork_api_us": 39459,
+     "ready_us": 102233,
+     "start_us": 4633742,
+     "total": 875
+    },
+    "template": "go",
+    "value": 7
+   },
+   {
+    "attempts": 1,
+    "id": "job-008",
+    "result": {
+     "delete_us": 19312,
+     "first_result_us": 174180,
+     "fork_api_us": 55077,
+     "ready_us": 115155,
+     "start_us": 4698750,
+     "total": 196
+    },
+    "template": "rust",
+    "value": 8
+   }
+  ],
+  "retries": 0,
+  "run_us": 571321,
+  "setup_us": 4322114,
+  "snapshot_setup": {
+   "go": {
+    "parent_ready_us": 1755310,
+    "snapshot_us": 383557
+   },
+   "rust": {
+    "parent_ready_us": 1660226,
+    "snapshot_us": 218038
+   }
+  },
+  "succeeded": 8,
+  "templates": [
+   "go",
+   "rust"
+  ],
+  "total_us": 4965747,
+  "workers": 4,
+  "peak_sampled_pss_kib": 184658,
+  "min_available_mib": 3174,
+  "max_psi": 0.0
+ }
+]

@@ -1,0 +1,625 @@
+{
+  "attempts": 50,
+  "cleanup_us": 7,
+  "elapsed_with_prepare_us": 1474772,
+  "failed": 0,
+  "forks": 0,
+  "jobs": 50,
+  "jobs_per_second": 672.794,
+  "kernel_archive_sha256": {},
+  "mode": "native",
+  "peak_observed_vms": 0,
+  "prepare_us": 1400275,
+  "results": [
+    {
+      "attempts": 1,
+      "id": "job-001",
+      "result": {
+        "delete_us": 1421,
+        "first_result_us": 6251,
+        "ready_us": 5064,
+        "total": 125
+      },
+      "template": "go",
+      "value": 1
+    },
+    {
+      "attempts": 1,
+      "id": "job-002",
+      "result": {
+        "delete_us": 307,
+        "first_result_us": 2001,
+        "ready_us": 1863,
+        "total": 124
+      },
+      "template": "rust",
+      "value": 2
+    },
+    {
+      "attempts": 1,
+      "id": "job-003",
+      "result": {
+        "delete_us": 708,
+        "first_result_us": 6636,
+        "ready_us": 5611,
+        "total": 375
+      },
+      "template": "go",
+      "value": 3
+    },
+    {
+      "attempts": 1,
+      "id": "job-004",
+      "result": {
+        "delete_us": 412,
+        "first_result_us": 1714,
+        "ready_us": 1458,
+        "total": 148
+      },
+      "template": "rust",
+      "value": 4
+    },
+    {
+      "attempts": 1,
+      "id": "job-005",
+      "result": {
+        "delete_us": 548,
+        "first_result_us": 6966,
+        "ready_us": 5460,
+        "total": 625
+      },
+      "template": "go",
+      "value": 5
+    },
+    {
+      "attempts": 1,
+      "id": "job-006",
+      "result": {
+        "delete_us": 330,
+        "first_result_us": 1234,
+        "ready_us": 1100,
+        "total": 172
+      },
+      "template": "rust",
+      "value": 6
+    },
+    {
+      "attempts": 1,
+      "id": "job-007",
+      "result": {
+        "delete_us": 996,
+        "first_result_us": 6719,
+        "ready_us": 5483,
+        "total": 875
+      },
+      "template": "go",
+      "value": 7
+    },
+    {
+      "attempts": 1,
+      "id": "job-008",
+      "result": {
+        "delete_us": 1155,
+        "first_result_us": 2852,
+        "ready_us": 2307,
+        "total": 196
+      },
+      "template": "rust",
+      "value": 8
+    },
+    {
+      "attempts": 1,
+      "id": "job-009",
+      "result": {
+        "delete_us": 2141,
+        "first_result_us": 7307,
+        "ready_us": 5609,
+        "total": 1125
+      },
+      "template": "go",
+      "value": 9
+    },
+    {
+      "attempts": 1,
+      "id": "job-010",
+      "result": {
+        "delete_us": 435,
+        "first_result_us": 1952,
+        "ready_us": 1724,
+        "total": 220
+      },
+      "template": "rust",
+      "value": 10
+    },
+    {
+      "attempts": 1,
+      "id": "job-011",
+      "result": {
+        "delete_us": 1733,
+        "first_result_us": 7876,
+        "ready_us": 6340,
+        "total": 1375
+      },
+      "template": "go",
+      "value": 11
+    },
+    {
+      "attempts": 1,
+      "id": "job-012",
+      "result": {
+        "delete_us": 351,
+        "first_result_us": 2504,
+        "ready_us": 2385,
+        "total": 244
+      },
+      "template": "rust",
+      "value": 12
+    },
+    {
+      "attempts": 1,
+      "id": "job-013",
+      "result": {
+        "delete_us": 793,
+        "first_result_us": 6723,
+        "ready_us": 5746,
+        "total": 1625
+      },
+      "template": "go",
+      "value": 13
+    },
+    {
+      "attempts": 1,
+      "id": "job-014",
+      "result": {
+        "delete_us": 439,
+        "first_result_us": 2396,
+        "ready_us": 2216,
+        "total": 268
+      },
+      "template": "rust",
+      "value": 14
+    },
+    {
+      "attempts": 1,
+      "id": "job-015",
+      "result": {
+        "delete_us": 931,
+        "first_result_us": 6217,
+        "ready_us": 4983,
+        "total": 1875
+      },
+      "template": "go",
+      "value": 15
+    },
+    {
+      "attempts": 1,
+      "id": "job-016",
+      "result": {
+        "delete_us": 361,
+        "first_result_us": 1134,
+        "ready_us": 1001,
+        "total": 292
+      },
+      "template": "rust",
+      "value": 16
+    },
+    {
+      "attempts": 1,
+      "id": "job-017",
+      "result": {
+        "delete_us": 1052,
+        "first_result_us": 7102,
+        "ready_us": 5798,
+        "total": 2125
+      },
+      "template": "go",
+      "value": 17
+    },
+    {
+      "attempts": 1,
+      "id": "job-018",
+      "result": {
+        "delete_us": 267,
+        "first_result_us": 1328,
+        "ready_us": 1017,
+        "total": 316
+      },
+      "template": "rust",
+      "value": 18
+    },
+    {
+      "attempts": 1,
+      "id": "job-019",
+      "result": {
+        "delete_us": 1022,
+        "first_result_us": 6999,
+        "ready_us": 5652,
+        "total": 2375
+      },
+      "template": "go",
+      "value": 19
+    },
+    {
+      "attempts": 1,
+      "id": "job-020",
+      "result": {
+        "delete_us": 399,
+        "first_result_us": 1694,
+        "ready_us": 1479,
+        "total": 340
+      },
+      "template": "rust",
+      "value": 20
+    },
+    {
+      "attempts": 1,
+      "id": "job-021",
+      "result": {
+        "delete_us": 1050,
+        "first_result_us": 6442,
+        "ready_us": 5321,
+        "total": 2625
+      },
+      "template": "go",
+      "value": 21
+    },
+    {
+      "attempts": 1,
+      "id": "job-022",
+      "result": {
+        "delete_us": 561,
+        "first_result_us": 2448,
+        "ready_us": 2085,
+        "total": 364
+      },
+      "template": "rust",
+      "value": 22
+    },
+    {
+      "attempts": 1,
+      "id": "job-023",
+      "result": {
+        "delete_us": 762,
+        "first_result_us": 6561,
+        "ready_us": 4985,
+        "total": 2875
+      },
+      "template": "go",
+      "value": 23
+    },
+    {
+      "attempts": 1,
+      "id": "job-024",
+      "result": {
+        "delete_us": 233,
+        "first_result_us": 1244,
+        "ready_us": 1155,
+        "total": 388
+      },
+      "template": "rust",
+      "value": 24
+    },
+    {
+      "attempts": 1,
+      "id": "job-025",
+      "result": {
+        "delete_us": 1452,
+        "first_result_us": 6297,
+        "ready_us": 5294,
+        "total": 2750
+      },
+      "template": "go",
+      "value": 25
+    },
+    {
+      "attempts": 1,
+      "id": "job-026",
+      "result": {
+        "delete_us": 209,
+        "first_result_us": 1528,
+        "ready_us": 1320,
+        "total": 412
+      },
+      "template": "rust",
+      "value": 26
+    },
+    {
+      "attempts": 1,
+      "id": "job-027",
+      "result": {
+        "delete_us": 1007,
+        "first_result_us": 6820,
+        "ready_us": 5511,
+        "total": 2970
+      },
+      "template": "go",
+      "value": 27
+    },
+    {
+      "attempts": 1,
+      "id": "job-028",
+      "result": {
+        "delete_us": 323,
+        "first_result_us": 1292,
+        "ready_us": 1186,
+        "total": 436
+      },
+      "template": "rust",
+      "value": 28
+    },
+    {
+      "attempts": 1,
+      "id": "job-029",
+      "result": {
+        "delete_us": 1571,
+        "first_result_us": 10010,
+        "ready_us": 8885,
+        "total": 3190
+      },
+      "template": "go",
+      "value": 29
+    },
+    {
+      "attempts": 1,
+      "id": "job-030",
+      "result": {
+        "delete_us": 283,
+        "first_result_us": 1301,
+        "ready_us": 1191,
+        "total": 460
+      },
+      "template": "rust",
+      "value": 30
+    },
+    {
+      "attempts": 1,
+      "id": "job-031",
+      "result": {
+        "delete_us": 2506,
+        "first_result_us": 6665,
+        "ready_us": 5500,
+        "total": 3410
+      },
+      "template": "go",
+      "value": 31
+    },
+    {
+      "attempts": 1,
+      "id": "job-032",
+      "result": {
+        "delete_us": 300,
+        "first_result_us": 1714,
+        "ready_us": 1601,
+        "total": 484
+      },
+      "template": "rust",
+      "value": 32
+    },
+    {
+      "attempts": 1,
+      "id": "job-033",
+      "result": {
+        "delete_us": 1523,
+        "first_result_us": 6715,
+        "ready_us": 4186,
+        "total": 3630
+      },
+      "template": "go",
+      "value": 33
+    },
+    {
+      "attempts": 1,
+      "id": "job-034",
+      "result": {
+        "delete_us": 550,
+        "first_result_us": 1438,
+        "ready_us": 1361,
+        "total": 508
+      },
+      "template": "rust",
+      "value": 34
+    },
+    {
+      "attempts": 1,
+      "id": "job-035",
+      "result": {
+        "delete_us": 859,
+        "first_result_us": 7003,
+        "ready_us": 5385,
+        "total": 3850
+      },
+      "template": "go",
+      "value": 35
+    },
+    {
+      "attempts": 1,
+      "id": "job-036",
+      "result": {
+        "delete_us": 466,
+        "first_result_us": 3320,
+        "ready_us": 3175,
+        "total": 532
+      },
+      "template": "rust",
+      "value": 36
+    },
+    {
+      "attempts": 1,
+      "id": "job-037",
+      "result": {
+        "delete_us": 772,
+        "first_result_us": 7071,
+        "ready_us": 5594,
+        "total": 4070
+      },
+      "template": "go",
+      "value": 37
+    },
+    {
+      "attempts": 1,
+      "id": "job-038",
+      "result": {
+        "delete_us": 531,
+        "first_result_us": 1598,
+        "ready_us": 1468,
+        "total": 556
+      },
+      "template": "rust",
+      "value": 38
+    },
+    {
+      "attempts": 1,
+      "id": "job-039",
+      "result": {
+        "delete_us": 615,
+        "first_result_us": 5996,
+        "ready_us": 4870,
+        "total": 4290
+      },
+      "template": "go",
+      "value": 39
+    },
+    {
+      "attempts": 1,
+      "id": "job-040",
+      "result": {
+        "delete_us": 1049,
+        "first_result_us": 1304,
+        "ready_us": 1231,
+        "total": 580
+      },
+      "template": "rust",
+      "value": 40
+    },
+    {
+      "attempts": 1,
+      "id": "job-041",
+      "result": {
+        "delete_us": 2604,
+        "first_result_us": 7409,
+        "ready_us": 6156,
+        "total": 4510
+      },
+      "template": "go",
+      "value": 41
+    },
+    {
+      "attempts": 1,
+      "id": "job-042",
+      "result": {
+        "delete_us": 251,
+        "first_result_us": 1151,
+        "ready_us": 1070,
+        "total": 604
+      },
+      "template": "rust",
+      "value": 42
+    },
+    {
+      "attempts": 1,
+      "id": "job-043",
+      "result": {
+        "delete_us": 1782,
+        "first_result_us": 8583,
+        "ready_us": 7097,
+        "total": 4730
+      },
+      "template": "go",
+      "value": 43
+    },
+    {
+      "attempts": 1,
+      "id": "job-044",
+      "result": {
+        "delete_us": 262,
+        "first_result_us": 1026,
+        "ready_us": 937,
+        "total": 628
+      },
+      "template": "rust",
+      "value": 44
+    },
+    {
+      "attempts": 1,
+      "id": "job-045",
+      "result": {
+        "delete_us": 857,
+        "first_result_us": 5017,
+        "ready_us": 4173,
+        "total": 4950
+      },
+      "template": "go",
+      "value": 45
+    },
+    {
+      "attempts": 1,
+      "id": "job-046",
+      "result": {
+        "delete_us": 394,
+        "first_result_us": 2196,
+        "ready_us": 1911,
+        "total": 652
+      },
+      "template": "rust",
+      "value": 46
+    },
+    {
+      "attempts": 1,
+      "id": "job-047",
+      "result": {
+        "delete_us": 579,
+        "first_result_us": 7220,
+        "ready_us": 6273,
+        "total": 5170
+      },
+      "template": "go",
+      "value": 47
+    },
+    {
+      "attempts": 1,
+      "id": "job-048",
+      "result": {
+        "delete_us": 723,
+        "first_result_us": 1041,
+        "ready_us": 955,
+        "total": 676
+      },
+      "template": "rust",
+      "value": 48
+    },
+    {
+      "attempts": 1,
+      "id": "job-049",
+      "result": {
+        "delete_us": 413,
+        "first_result_us": 5069,
+        "ready_us": 4449,
+        "total": 5390
+      },
+      "template": "go",
+      "value": 49
+    },
+    {
+      "attempts": 1,
+      "id": "job-050",
+      "result": {
+        "delete_us": 404,
+        "first_result_us": 1035,
+        "ready_us": 904,
+        "total": 700
+      },
+      "template": "rust",
+      "value": 50
+    }
+  ],
+  "retries": 0,
+  "run_us": 74307,
+  "setup_us": 3,
+  "succeeded": 50,
+  "templates": [
+    "go",
+    "rust"
+  ],
+  "total_us": 74317,
+  "workers": 4
+}
