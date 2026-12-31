@@ -60,23 +60,25 @@ fn vmm_child_binary() -> PathBuf {
 }
 
 /// Build a shell stub that ignores every jailer-specific arg
-/// except `--vmm-child-binary` + `--socket` and execs the worker
+/// except the binary, socket and required peer UID, then exec the worker
 /// directly. This lets the test exercise the orchestration loop
 /// on any Linux host without needing cgroup v2 delegation.
 fn make_stub_jailer(dir: &Path) -> PathBuf {
     let script = dir.join("stub-jailer.sh");
     let body = r#"#!/bin/sh
-# Parse out --vmm-child-binary and --socket; ignore everything else.
+EXPECTED=""
 WORKER=""
 SOCKET=""
 while [ $# -gt 0 ]; do
     case "$1" in
         --vmm-child-binary) WORKER="$2"; shift 2 ;;
         --socket) SOCKET="$2"; shift 2 ;;
+        --expected-peer-uid) EXPECTED="$2"; shift 2 ;;
         *) shift ;;
     esac
 done
-exec "$WORKER" --socket "$SOCKET"
+[ -n "$EXPECTED" ] || exit 2
+exec "$WORKER" --socket "$SOCKET" --expected-peer-uid "$EXPECTED"
 "#;
     fs::write(&script, body).expect("write stub");
     let mut perm = fs::metadata(&script).unwrap().permissions();
