@@ -87,3 +87,6 @@ inventory during jobs. The samples do not establish CPU overlap.
   launch. `delete_us` is separate. Per-attempt times omit earlier failed attempts.
   The Rust ready file is inherited. A matching acknowledgment is required
   before accepting work. The host verifies all returned values before success.
+
+See the [Intel rc2 replay](mixed-intel-rc2/README.md) for 1, 2 and 4 worker
+measurements, raw timings and reproducible checks for both batch sizes.
