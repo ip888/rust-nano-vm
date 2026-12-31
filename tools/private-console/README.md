@@ -53,3 +53,30 @@ private work directories and sockets in /var/tmp, and inspect
 `fuser /dev/kvm`. Remove only your own marker after reconciling those
 resources. A blocked run or wrong result exits unsuccessfully even if
 the CLI performed cleanup. The console keeps no result history on disk.
+
+## Private CI smoke test
+
+On the same trusted, unprivileged workstation with the verified bundle
+and systemd user manager, run one of these commands from the checkout.
+Each invocation is a new trial. The CLI opens no browser listener.
+
+```sh
+python3 -B tools/private-console/console.py "$pkg" --ci junit >warmseed.xml
+# For per-fork timings and instance labels, choose JSON instead.
+python3 -B tools/private-console/console.py "$pkg" --ci json >warmseed.json
+```
+
+Publish the JUnit XML as a private CI artifact. Gate on process exit zero.
+The three cases check independent counters, the exact fixture and distinct
+fork identities. Case names combine the pinned manifest prefix with the
+slot number, so a CI runner can track each case over time. Worker labels
+are opaque and specific to one trial. The lifecycle case fails on capacity
+refusal, cancellation, invalid output or unconfirmed cleanup. Cases without
+a verified result are skipped. A startup refusal can exit before any report.
+
+The CLI shares the browser's exclusive lease, pending marker, limits and
+digest checks. It runs each slot once in order and stops on failure.
+Browser retries with the same request key return the session status.
+A different key for an admitted slot is refused. There is no persistent
+deduplication between CI processes. Never run untrusted CI contributions
+on a workstation with access to the private engine.

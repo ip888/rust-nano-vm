@@ -23,7 +23,7 @@ function display(data) {
     body.replaceChildren();
     for (const w of workers) {
       const tr = body.insertRow();
-      const fields = [w.instance, ms(w.fork_api_us), ms(w.ready_us), ms(w.result_us), w.counter];
+      const fields = [w.job, w.instance, ms(w.fork_api_us), ms(w.ready_us), ms(w.result_us), w.counter];
       fields.forEach((value, index) => {
         const cell = tr.insertCell();
         cell.dataset.label = document.querySelectorAll("th")[index].textContent;

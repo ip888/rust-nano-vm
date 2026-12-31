@@ -12,7 +12,8 @@ import sys
 import time
 import threading
 
-from preset import Trial, marker
+from preset import JOBS, Trial, marker
+from xml.etree import ElementTree as ET
 
 HERE = Path(__file__).resolve().parent
 STATIC = {"/": ("index.html", "text/html"), "/style.css": ("style.css", "text/css"),
@@ -157,27 +158,65 @@ def exit_code(result):
                  (result["cleaned"] and result["phase"] in ("complete", "cancelled"))) else 1
 
 
+def junit(report):
+    """Emit only bounded, locally constructed labels, counts and times."""
+    complete = report["phase"] == "complete" and report["cleaned"]
+    suite = ET.Element("testsuite", name="nanovm.warmseed", tests=str(len(JOBS) + 1),
+                       failures=str(int(not complete)), skipped=str(len(JOBS) - len(report["workers"])),
+                       time=f'{report.get("elapsed_us", 0) / 1e6:.6f}')
+    for index, job in enumerate(JOBS):
+        case = ET.SubElement(suite, "testcase", name=job, classname="private.counter")
+        if index >= len(report["workers"]):
+            ET.SubElement(case, "skipped", message="no verified result")
+        else:
+            case.set("time", f'{report["workers"][index]["result_us"] / 1e6:.6f}')
+    lifecycle = ET.SubElement(suite, "testcase", name="lifecycle", classname="private.counter")
+    if not complete:
+        ET.SubElement(lifecycle, "failure", message=report["phase"])
+    return ET.tostring(suite, encoding="unicode")
+
+
+def batch_run(trial, fmt):
+    # Synchronous and bounded. No HTTP server, user input or concurrent guest launch.
+    for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        signal.signal(sig, lambda *_: trial.cancel.set())
+    trial.run(batch=True)
+    report = trial.status()
+    if trial.cancel.is_set() and report["phase"] == "complete":
+        report["phase"] = "cancelled"
+    print(junit(report) if fmt == "junit" else json.dumps(report))
+    return 0 if report["phase"] == "complete" and report["cleaned"] else 1
+
+
 def main():
-    cli = argparse.ArgumentParser(description=__doc__)
+    cli = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    cli.add_argument("--ci", choices=("json", "junit"), help="run a single bounded suite without HTTP")
     cli.add_argument("bundle", type=Path, help="verified unpacked rc2 directory after local setup")
     args = cli.parse_args()
-    if os.geteuid() == 0 or not sys.stdout.isatty():
+    if os.geteuid() == 0 or (not args.ci and not sys.stdout.isatty()):
         cli.error("use a private terminal as an unprivileged operator")
     os.umask(0o077)
     trial = Trial(args.bundle)
-    with socket.socket(socket.AF_UNIX) as lease, Local(trial) as server:
+    with socket.socket(socket.AF_UNIX) as lease:
         lease.bind(b"\0nanovm-private-rust-console-v1")
         if os.path.lexists(marker()):
             cli.error(f"unconfirmed stop at {marker()}. Inspect the unit and verify cleanup per README.")
 
-        def stop(*_):
-            server.access.deadline = 0
-            trial.cancel.set()
-        for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
-            signal.signal(sig, stop)
-        print(f"Open http://{server.host}/ in a private browser window.")
-        print("One-use operator code", server.access.code, flush=True)
-        server.serve_trial()
+        if args.ci:
+            return batch_run(trial, args.ci)
+        with Local(trial) as server:
+            return serve(server, trial)
+
+
+def serve(server, trial):
+    def stop(*_):
+        server.access.deadline = 0
+        trial.cancel.set()
+    for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        signal.signal(sig, stop)
+    print(f"Open http://{server.host}/ in a private browser window.")
+    print("One-use operator code", server.access.code, flush=True)
+    server.serve_trial()
     result = trial.status()
     print(json.dumps(result))
     if result["phase"] == "blocked":
