@@ -14,6 +14,9 @@
 
 #![warn(missing_docs)]
 
+/// Device-free AArch64 boot planning. No ARM guest execution is enabled.
+pub mod aarch64;
+
 #[cfg(feature = "kvm")]
 mod cgroups;
 #[cfg(feature = "kvm")]
