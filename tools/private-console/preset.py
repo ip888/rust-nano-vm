@@ -6,6 +6,7 @@ from pathlib import Path
 import secrets
 import select
 import stat
+import shutil
 import subprocess
 import tempfile
 import threading
@@ -57,11 +58,57 @@ def duration(row, key):
     return value
 
 
+def capacity():
+    info = Path("/proc/meminfo").read_text().splitlines()
+    available = next(int(line.split()[1]) for line in info if line.startswith("MemAvailable:"))
+    psi = Path("/proc/pressure/memory").read_text().split("full avg10=")[1].split()[0]
+    require(available >= 1350 * 1024 and float(psi) < 1.0)
+    require(shutil.disk_usage("/var/tmp").free >= 1750 * 1024**2)
+
+
+def launch(dest, unit):
+    # The engine starts a separate session. Bound the whole service cgroup,
+    # even if this supervisor dies or the CLI exits without reaping its tree.
+    return subprocess.Popen(
+        ["/usr/bin/systemd-run", "--user", "--quiet", "--wait", "--collect", "--pipe",
+         "--service-type=exec", "--unit=" + unit, "--working-directory=" + str(dest),
+         "-p", "RuntimeMaxSec=140", "-p", "TimeoutStopSec=5", "-p", "KillMode=control-group",
+         "/usr/bin/env", "-i", "PATH=/usr/bin:/bin", "HOME=" + str(dest),
+         "/usr/bin/python3", "-IB", "local/session.py", "session"],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+        start_new_session=True, bufsize=0)
+
+
+def finish(proc, unit, timeout=20):
+    try:
+        # communicate owns EOF and drains output from any step in progress.
+        output = proc.communicate(timeout=timeout)[0]
+        return (proc.returncode == 0 and
+                json.loads(output.splitlines()[-1]) == {"event": "stop", "cleaned": True})
+    except Exception:
+        try:
+            subprocess.run(["/usr/bin/systemctl", "--user", "stop", unit], timeout=10,
+                           stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+            proc.wait()
+        return False
+    finally:
+        proc.stdin.close()
+        proc.stdout.close()
+
+
+def marker():
+    return Path("/var/tmp") / f"nanovm-private-{os.getuid()}.pending"
+
+
 class Trial:
     def __init__(self, source):
         self.source = source
         self.cancel = threading.Event()
         self.lock = threading.Lock()
+        self.permit = threading.Event()
         self.report = {"phase": "idle", "workers": [], "cleaned": False}
         self.thread = None
 
@@ -96,20 +143,26 @@ class Trial:
                 if self.cancel.is_set():
                     self.update(phase="cancelled", cleaned=True)
                     return
-                proc = subprocess.Popen(
-                    ["/usr/bin/python3", "-IB", "local/session.py", "session"],
-                    cwd=dest, env={"PATH": "/usr/bin:/bin", "HOME": tmp},
-                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                    start_new_session=True, bufsize=0)
+                capacity()
+                unit = "nanovm-preset-" + secrets.token_hex(16) + ".service"
+                # Refuse a new trial after an unconfirmed stop, even on restart.
+                with marker().open("x") as pending:
+                    pending.write(unit + "\n")
+                proc = launch(dest, unit)
                 try:
                     def step(command):
                         if self.cancel.is_set():
                             raise InterruptedError()
                         proc.stdin.write((command + "\n").encode())
-                        while not select.select([proc.stdout], [], [], 0.1)[0]:
+                        line = bytearray()
+                        while not line.endswith(b"\n"):
                             if self.cancel.is_set() or time.monotonic() - start > 120:
                                 raise InterruptedError()
-                        row = json.loads(proc.stdout.readline(4096))
+                            if select.select([proc.stdout], [], [], 0.1)[0]:
+                                byte = proc.stdout.read(1)
+                                require(byte and len(line) < 4096)
+                                line.extend(byte)
+                        row = json.loads(line)
                         require(row["event"] == command)
                         return row
 
@@ -120,7 +173,15 @@ class Trial:
                     self.update(phase="restoring", parent_us=duration(snap, "parent_ready_us"),
                                 snapshot_us=duration(snap, "snapshot_us"))
                     ids, rows = set(), []
-                    for _ in range(3):
+                    for index in range(3):
+                        if index:
+                            self.update(phase="waiting")
+                            while not self.permit.wait(0.1):
+                                if self.cancel.is_set() or time.monotonic() - start > 120:
+                                    raise InterruptedError()
+                            self.permit.clear()
+                        capacity()
+                        self.update(phase="restoring")
                         worker, = step("scale")["results"]
                         identity = worker["fork_id"]
                         require(identity and identity not in ids and worker["counter"] == 1
@@ -135,24 +196,18 @@ class Trial:
                     phase = "complete"
                 except InterruptedError:
                     phase = "cancelled"
+                except Exception:
+                    phase = "failed"
                 finally:
                     self.update(phase="cleaning")
-                    # EOF is the CLI's normal cancellation path, even during a step.
-                    proc.stdin.close()
-                    try:
-                        output = proc.communicate(timeout=20)[0]
-                        clean = (proc.returncode == 0 and
-                                 json.loads(output.splitlines()[-1]) == {"event": "stop", "cleaned": True})
-                    except subprocess.TimeoutExpired:
-                        proc.terminate()
-                        try:
-                            proc.wait(timeout=20)
-                        except subprocess.TimeoutExpired:
-                            proc.kill()
-                            proc.wait()
-                    finally:
-                        proc.stdout.close()
+                    clean = finish(proc, unit)
         except Exception:
+            clean = False
             phase = "failed"
+        if clean:
+            try:
+                marker().unlink()
+            except OSError:
+                clean = False
         self.update(phase=phase if clean else "blocked", cleaned=clean,
                     elapsed_us=int((time.monotonic() - start) * 1e6))

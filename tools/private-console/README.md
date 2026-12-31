@@ -35,3 +35,21 @@ a developer trial without a multi-tenant security assessment.
 
 Run `python3 -B -m unittest discover -s tools/private-console` to check
 authentication, origin, expiry, quotas and refusal cases without KVM.
+
+The console requires an active systemd user manager with support for
+transient services. Each authenticated worker request has its own
+idempotency key. The page sends the next request only after seeing the
+previous result. Before launch and each fork the controller requires
+1350 MiB available RAM, 1750 MiB free on /var/tmp and full memory
+pressure avg10 below 1%. The pinned CLI also runs its own doctor checks.
+
+Each per-trial service has a 140-second maximum lifetime and a five-second
+stop timeout. The service includes the engine and workers even when they
+start new sessions. An unconfirmed shutdown leaves a marker at
+`/var/tmp/nanovm-private-<uid>.pending`. Stop and inspect the named
+user unit with `systemctl --user status` and `systemctl --user stop`.
+Verify the marker owner and unit identity first. Check for leftover
+private work directories and sockets in /var/tmp, and inspect
+`fuser /dev/kvm`. Remove only your own marker after reconciling those
+resources. A blocked run or wrong result exits unsuccessfully even if
+the CLI performed cleanup. The console keeps no result history on disk.

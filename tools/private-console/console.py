@@ -10,8 +10,9 @@ import signal
 import socket
 import sys
 import time
+import threading
 
-from preset import Trial
+from preset import Trial, marker
 
 HERE = Path(__file__).resolve().parent
 STATIC = {"/": ("index.html", "text/html"), "/style.css": ("style.css", "text/css"),
@@ -25,7 +26,8 @@ class Access:
     def __init__(self, trial):
         self.trial = trial
         self.code = secrets.token_hex(32)
-        self.session = self.csrf = self.request = None
+        self.session = self.csrf = None
+        self.requests = {}
         self.deadline = time.monotonic() + 120
         self.idle = self.deadline
 
@@ -42,14 +44,25 @@ class Access:
             return 200, dict(session=self.session, csrf=self.csrf)
         if not self.session or not secrets.compare_digest(token, self.session) or not secrets.compare_digest(csrf, self.csrf):
             return 403, {}
-        if path == "/run/rust":
+        if path in ("/run/rust", "/run/rust/2", "/run/rust/3"):
             if not re.fullmatch("[0-9a-f]{32}", request):
                 return 400, {}
-            if self.request and self.request != request:
+            if path in self.requests:
+                if self.requests[path] != request:
+                    return 409, {}
+                return 200, self.trial.status()
+            if request in self.requests.values():
                 return 409, {}
-            if not self.request:
-                self.request = request
+            if path == "/run/rust":
                 self.trial.start()
+            else:
+                state = self.trial.status()
+                expected = int(path[-1]) - 1
+                if (len(self.requests) != expected or state["phase"] != "waiting"
+                        or len(state["workers"]) != expected):
+                    return 409, {}
+                self.trial.permit.set()
+            self.requests[path] = request
         elif path == "/stop":
             self.trial.cancel.set()
             self.session = self.csrf = None
@@ -104,14 +117,44 @@ class Local(HTTPServer):
         self.host = "127.0.0.1:%d" % self.server_port
         self.access = Access(trial)
         self.timeout = 0.25
+        self.active = None
+
+    def watch(self, done):
+        while not done.wait(0.1):
+            if self.access.expired():
+                self.access.trial.cancel.set()
+                conn = self.active
+                if conn:
+                    try:
+                        conn.shutdown(socket.SHUT_RDWR)
+                    except OSError:
+                        pass
+
+    def serve_trial(self):
+        done = threading.Event()
+        watcher = threading.Thread(target=self.watch, args=(done,))
+        watcher.start()
+        try:
+            while not self.access.expired():
+                self.handle_request()
+        finally:
+            done.set()
+            watcher.join()
+            self.access.trial.close()
 
     def get_request(self):
         conn, addr = super().get_request()
+        self.active = conn
         conn.settimeout(2)
         return conn, addr
 
     def handle_error(self, request, client_address):
         self.access.deadline = 0  # Fail closed on disconnect or parse failure.
+
+
+def exit_code(result):
+    return 0 if (result["phase"] == "idle" or
+                 (result["cleaned"] and result["phase"] in ("complete", "cancelled"))) else 1
 
 
 def main():
@@ -124,6 +167,9 @@ def main():
     trial = Trial(args.bundle)
     with socket.socket(socket.AF_UNIX) as lease, Local(trial) as server:
         lease.bind(b"\0nanovm-private-rust-console-v1")
+        if os.path.lexists(marker()):
+            cli.error(f"unconfirmed stop at {marker()}. Inspect the unit and verify cleanup per README.")
+
         def stop(*_):
             server.access.deadline = 0
             trial.cancel.set()
@@ -131,14 +177,12 @@ def main():
             signal.signal(sig, stop)
         print(f"Open http://{server.host}/ in a private browser window.")
         print("One-use operator code", server.access.code, flush=True)
-        try:
-            while not server.access.expired():
-                server.handle_request()
-        finally:
-            trial.close()
+        server.serve_trial()
     result = trial.status()
     print(json.dumps(result))
-    return 0 if result["cleaned"] or result["phase"] == "idle" else 1
+    if result["phase"] == "blocked":
+        print("Check bundle, host capacity and the unit marker per README.", file=sys.stderr)
+    return exit_code(result)
 
 
 if __name__ == "__main__":
