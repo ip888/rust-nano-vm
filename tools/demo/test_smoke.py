@@ -5,7 +5,25 @@ import subprocess
 import sys
 import unittest
 
-from smoke import shutdown
+from pathlib import Path
+
+from smoke import ipc_directory, shutdown
+
+
+class SocketDirectoryTests(unittest.TestCase):
+    def test_normal_output_layout_is_unchanged(self):
+        with ipc_directory(Path("/var/tmp/test")) as ipc:
+            self.assertEqual(ipc, Path("/var/tmp/test/ipc"))
+
+    @unittest.skipUnless(sys.platform == "linux", "Linux socket limit")
+    def test_long_or_multibyte_paths_are_private_and_cleaned_on_failure(self):
+        for name in ("d" * 98, "é" * 48):
+            with self.assertRaisesRegex(RuntimeError, "abort"):
+                with ipc_directory(Path("/var/tmp") / name) as ipc:
+                    self.assertLess(len(os.fsencode(ipc / "vm-18446744073709551615.sock")), 108)
+                    self.assertEqual(ipc.stat().st_mode & 0o777, 0o700)
+                    raise RuntimeError("abort")
+            self.assertFalse(ipc.exists())
 
 
 class ShutdownTests(unittest.TestCase):
