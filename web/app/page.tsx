@@ -116,7 +116,7 @@ export default function Home() {
             external services and refresh identity before accepting work.
             See the <a href={file + "docs/workload-boundaries.md"}>compatibility matrix</a>.</p>
           <h3>What the source checkout adds</h3>
-          <p>Test a <a href={file + "tools/demo/dynamic.md"}>pinned Linux dynamic executable</a> or
+          <p>Test a <a href={file + "tools/demo/dynamic.md"}>Linux dynamic executable with pinned runtime libraries</a> or
             a <a href={file + "tools/demo/local-oci.md"}>verified local OCI layout</a> with
             the experimental tools. Try the <a href={file + "tools/private-console/README.md"}>private console</a> for
             the included Rust sample. These tools require a checkout. The v0.0.4-rc2
@@ -146,7 +146,7 @@ export default function Home() {
             and shared the host kernel.</p>
           <p>For a separate source build, see the
             <a href={file + "docs/capture-2026-12-31/README.md"}> paired Intel snapshot trials</a>.
-            They measure guest memory writes and capture time for small Go and Rust examples.</p>
+            They compare snapshot capture time and host write volume for small Go and Rust examples.</p>
           <h3>Testing an agent workflow</h3>
           <p>Six synthetic invoices took seven forks, including one correction.
             A deterministic parser stood in for the model. The host verified the
