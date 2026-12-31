@@ -3,7 +3,8 @@
 One i5-5250U (2 cores, 4 threads), 7,835 MiB RAM, 15,673 MiB swap,
 Linux 7.2.11-arch1-1, Btrfs, 4 KiB pages. Single 192 MiB KVM guest at a time.
 Each warm trial boots a parent, captures it, deletes it, runs three independent
-forks to verified results (125, 250, 375) and removes guests and snapshot.
+forks to verified results (Go 125, 250, 375 and Rust 112, 124, 136)
+and removes guests and snapshot.
 [Individual trials](trials.csv) include boot, API, ready, first result and
 delete times in µs. Job times are cumulative from each job's start through
 the named milestone. Elapsed includes preparation, supervision, sampling and
