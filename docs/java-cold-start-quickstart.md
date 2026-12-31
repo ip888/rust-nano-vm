@@ -133,7 +133,19 @@ cargo run --locked --release --features kvm -p bench --bin nanovm-jvm-bench -- \
 
 The JVM benchmark waits for the original guest to reach `NANOVM_PETCLINIC_READY` before capture. It measures 20 restores after three discarded warmups. Each warm sample times `hv.restore()`, including kernel reseeding and the Java acknowledgment. Warm forks do not wait for a new READY marker or probe HTTP. Use step 1 for those HTTP measurements.
 
-Only cold snapshots wait for a fresh READY marker in the restored guest. Cold capture can race watcher startup and is outside this warm acceptance run. The JVM benchmark does not accept `--fork-mode`.
+Only cold snapshots wait for a fresh READY marker in the restored guest.
+The [Spring starter](../clients/java-fork-hook-spring-boot-starter/README.md)
+in this checkout handles an ID published before the watcher starts. It
+acknowledges recovery only after all listeners succeed. A standalone
+`watcher.start()` treats an existing ID as its baseline. Use
+`startIncludingCurrent()` after registering listeners to process an
+already present ID. Make recovery idempotent because restarting a JVM
+can deliver the same ID again.
+
+Cold startup can still exceed the host timeout. Keep the acknowledgment
+gate enabled and verify the guest contains the intended starter build.
+This warm run provides no cold acceptance result. The JVM benchmark does
+not accept `--fork-mode`.
 
 ## 5. Fork on demand
 
