@@ -3,7 +3,10 @@ const byId = id => document.getElementById(id);
 let token = "", csrf = "", timer;
 const keys = Array.from({length:3}, () => Array.from(crypto.getRandomValues(new Uint8Array(16)), x => x.toString(16).padStart(2, "0")).join(""));
 const ms = us => (us / 1000).toFixed(1);
-const show = text => { byId("status").textContent = text; };
+const show = text => {
+  const status = byId("status");
+  if (status.textContent !== text) status.textContent = text;
+};
 async function post(path, keepalive = false) {
   const r = await fetch(path, {method:"POST", credentials:"omit", keepalive,
     headers:{"Authorization":"Bearer " + token, "X-CSRF":csrf, "Idempotency-Key":keys[path.endsWith("/2") ? 1 : path.endsWith("/3") ? 2 : 0]}});
@@ -58,6 +61,7 @@ byId("claim").onclick = async () => {
     csrf = auth.csrf;
     byId("login").hidden = true;
     byId("controls").hidden = false;
+    byId("preset").focus();
     poll();
   } catch (e) { show(e.message); byId("claim").disabled = false; }
 };
