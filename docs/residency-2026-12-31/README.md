@@ -1,7 +1,7 @@
 # Intel KVM memory and fork trials, 31 December 2026
 
 For this small Java service, compressing the linked JDK reduced the
-**peak during parent setup and capture**. It cost time on cold boot and
+**whole-trial sampled peak**. It cost time on cold boot and
 gave no consistent improvement in fork speed or steady memory. Keep the
 ordinary image as the default. Measure with your own classes and heap.
 
@@ -149,7 +149,9 @@ process after verification.
   or matching ack for Java. Fork, ready and first share the fork start.
   Native `since_start_us` includes process creation. All times are wall
   intervals except JVM telemetry such as cumulative JIT milliseconds.
-- Tree PSS/RSS includes the harness, control plane and descendants. Sample
+  The hook column uses the worker log restore span,
+  `phase=fork_hook_done t_us`, separate from the client report.
+- The peak column covers the entire trial. Tree PSS/RSS includes the harness, control plane and descendants. Sample
   every 50 ms plus boundaries, so a brief peak can be missed. Steady is
   the maximum sampled in the hold period. Per-worker PSS, high-water RSS,
   minor/major faults and private dirty pages are snapshots after work and
