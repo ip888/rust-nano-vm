@@ -32,6 +32,11 @@ describe("Developer preview", () => {
     expect(html).toContain("/blob/d36e9192ae53418a59533cdcea0b3a76f9201ccc/docs/mixed-workloads.md");
     expect(html).toContain("/blob/fe6b1a7d38904e1fd4a95d948354be752022991b/docs/invoice-stages.md");
     expect(html).toContain("/docs/workload-roadmap.md");
+    expect(html).toContain("/tools/demo/dynamic.md");
+    expect(html).toContain("/tools/demo/local-oci.md");
+    expect(html).toContain("/tools/private-console/README.md");
+    expect(html).toContain("/docs/capture-2026-12-31/README.md");
+    expect(html).toContain("no verified bundled remote client");
   });
 
   const linux = renderToStaticMarkup(<Selection platform="linux" />);

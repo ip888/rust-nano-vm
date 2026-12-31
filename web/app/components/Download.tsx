@@ -54,6 +54,10 @@ export default function Download() {
       <p>Real NanoVM runs Linux x86-64 guests with KVM. Docker, WSL or a Linux VM
         alone cannot guarantee access to KVM. The Portable Lifecycle Demo simulates the
         steps in memory. It cannot run applications or measure acceleration.</p>
+      <p>On Windows or macOS, choose the demo for a local walkthrough.
+        To run real guests from those computers, use an existing authorized
+        connection to a separate Linux x86-64 KVM host and run the Linux
+        instructions there. There is no verified bundled remote client.</p>
       <label className={styles.chooser}>
         Choose your operating system and processor
         <select value={platform} onChange={e => choose(e.target.value as Platform)}>
@@ -104,6 +108,9 @@ export function DeveloperResources() {
         <a href={repo + "/tree/" + version}>Runtime source</a>
         <a href={base + ".spdx.json"}>Linux x86-64 KVM SBOM</a>
       </nav>
+      <p>Check the archive digest before extraction. An SBOM lists software
+        components. A matching checksum alone cannot authenticate the publisher.
+        See the <a href={repo + "/blob/main/docs/signed-releases.md"}>verification guide</a>.</p>
       <h3>Portable demo v{demoVersion} prerelease</h3>
       <nav aria-label="Simulation developer resources">
         <a href={repo + "/releases/tag/" + demoTag}>Demo asset catalog</a>

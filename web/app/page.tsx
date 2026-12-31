@@ -115,9 +115,14 @@ export default function Home() {
             a compatible guest and an application that can safely resume. Reconnect
             external services and refresh identity before accepting work.
             See the <a href={file + "docs/workload-boundaries.md"}>compatibility matrix</a>.</p>
-          <p><a href={file + "docs/workload-roadmap.md"}>Workload roadmap</a> · Local OCI packaging is experimental.
-            Dynamic executables, general OCI images, ARM64 KVM,
-            a web console and AI orchestration are planned research.</p>
+          <h3>What the source checkout adds</h3>
+          <p>Test a <a href={file + "tools/demo/dynamic.md"}>pinned Linux dynamic executable</a> or
+            a <a href={file + "tools/demo/local-oci.md"}>verified local OCI layout</a> with
+            the experimental tools. Try the <a href={file + "tools/private-console/README.md"}>private console</a> for
+            the included Rust sample. These tools require a checkout. The v0.0.4-rc2
+            download alone supports the static application workflow above.</p>
+          <p>General container images, native ARM64 KVM and live AI orchestration
+            remain outside this preview. See the <a href={file + "docs/workload-roadmap.md"}>workload roadmap</a>.</p>
         </section>
 
         <section id="results" aria-labelledby="mixed">
@@ -139,6 +144,9 @@ export default function Home() {
             Both totals exclude builds, packaging and local input preparation.
             In separate Go and Rust trials, native processes finished fastest
             and shared the host kernel.</p>
+          <p>For a separate source build, see the
+            <a href={file + "docs/capture-2026-12-31/README.md"}> paired Intel snapshot trials</a>.
+            They measure guest memory writes and capture time for small Go and Rust examples.</p>
           <h3>Testing an agent workflow</h3>
           <p>Six synthetic invoices took seven forks, including one correction.
             A deterministic parser stood in for the model. The host verified the
