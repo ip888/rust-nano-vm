@@ -65,6 +65,13 @@ class LayoutTest(unittest.TestCase):
             oci.overlay(files, layer([("data/new", b"new"), (path, b"")]))
             self.assertEqual(files, {"data/new": b"new", "app": b"keep"})
 
+    def test_reject_unsupported_index_metadata(self):
+        digest = layout(self.root)
+        index = self.root / "index.json"
+        index.write_text(json.dumps(dict(json.loads(index.read_text()), annotations={})))
+        with self.assertRaisesRegex(ValueError, "index"):
+            oci.load(self.root, digest, self.cfg)
+
     def test_unsafe_layer(self):
         for entry in [("../app", b""), ("/app", b""), ("data//a", b""), ("data/.", b""),
                       ("data/.wh.bad", b"bad"), ("app", (tarfile.SYMTYPE, "x")),

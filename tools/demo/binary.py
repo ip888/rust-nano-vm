@@ -205,8 +205,6 @@ def main():
         print(f"verified local OCI linux/amd64 {args.oci_digest}")
     args.archive = args.output / "guest.cpio.gz"
     print(f"pack_us={now()-start} sha256={digest(args.archive)}", flush=True)
-    if (args.oci_layout is None) != (args.oci_digest is None):
-        parser.error("supply --oci-layout and --oci-digest together")
     if args.action == "pack":
         return
     require(not args.demo or (args.demo == "go") == ("guest_port" in cfg), "wrong demo protocol")

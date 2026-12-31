@@ -95,7 +95,8 @@ def load(root, digest, cfg):
           "expected OCI image layout")
     index = document(file_bytes(root / "index.json", 65536))
     entries = index.get("manifests")
-    check(index.get("schemaVersion") == 2 and index.get("mediaType", INDEX) == INDEX
+    check(set(index) <= {"mediaType", "schemaVersion", "manifests"}
+          and index.get("schemaVersion") == 2 and index.get("mediaType", INDEX) == INDEX
           and type(entries) is list and all(type(x) is dict for x in entries), "bad OCI index")
     matches = [x for x in entries if x.get("digest") == digest]
     check(len(matches) == 1 and matches[0].get("platform") == PLATFORM, "select one linux/amd64 manifest")
