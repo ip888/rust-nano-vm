@@ -71,7 +71,11 @@ def isolated(image, migration):
         yield db
     finally:
         docker("stop", "--time=2", cid)
-        require(not docker("ps", "-aq", "--filter", "id="+cid), "disposable DB still present")
+        # Auto-removal can finish after docker stop returns.
+        deadline = time.monotonic() + 10
+        while docker("ps", "-aq", "--filter", "id="+cid):
+            require(time.monotonic() < deadline, "disposable DB still present")
+            time.sleep(0.2)
 
 
 def sha(data):
