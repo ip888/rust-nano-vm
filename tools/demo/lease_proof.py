@@ -55,6 +55,7 @@ def isolated(image, migration):
     require(docker("image", "inspect", "--format", "{{.Id}}", "postgres:17") == image,
             "local postgres:17 image mismatch")
     label = "app.nanovm.document-proof=" + uuid4().hex
+    launched = False
     try:
         cid = docker("run", "--label", label, "--pull=never", "--rm", "-d", "--network=none", "--read-only",
                      "--cap-drop=ALL", "--security-opt=no-new-privileges", "--user=postgres",
@@ -63,6 +64,7 @@ def isolated(image, migration):
                      "--memory=256m", "--memory-swap=256m", "--pids-limit=48",
                      "--entrypoint=sleep", image, "900")
         require(re.fullmatch("[0-9a-f]{64}", cid), "invalid Docker receipt")
+        launched = True
         db = Database(cid)
         db.execute("initdb", "--no-locale", "-D", "/tmp/pg", "--auth-local=peer", "--auth-host=reject")
         db.server("start")
@@ -73,16 +75,30 @@ def isolated(image, migration):
     finally:
         # Reconcile only this invocation's random label, even when the
         # docker run client was interrupted before returning its ID.
-        def owned():
-            return docker("ps", "-aq", "--no-trunc", "--filter", "label="+label).splitlines()
+        cleanup(label, launched)
 
-        for receipt in owned():
+
+def cleanup(label, launched):
+    deadline = time.monotonic() + 12
+    while True:
+        rows = docker("ps", "-a", "--no-trunc", "--filter", "label="+label,
+                      "--format", "{{.ID}} {{.State}}", timeout=5).splitlines()
+        # If launch failed, watch the full window for a late daemon response.
+        if not rows and (launched or time.monotonic() >= deadline):
+            return
+        require(time.monotonic() < deadline, "disposable DB still present")
+        for row in rows:
+            receipt, state = row.split()
             require(re.fullmatch("[0-9a-f]{64}", receipt), "invalid Docker receipt")
-            docker("stop", "--time=2", receipt)
-        deadline = time.monotonic() + 10
-        while owned():
-            require(time.monotonic() < deadline, "disposable DB still present")
-            time.sleep(0.2)
+            try:
+                if state in ("created", "exited", "dead"):
+                    docker("container", "rm", receipt, timeout=5)
+                elif state != "removing":
+                    docker("stop", "--time=2", receipt, timeout=5)
+            except subprocess.CalledProcessError:
+                # --rm may race the explicit operation. Confirm via fresh listing.
+                pass
+        time.sleep(0.25)
 
 
 def sha(data):
