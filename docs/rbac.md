@@ -36,9 +36,25 @@ when `caller >= min`.
 | `POST /v1/sandbox/invoke`         | `Developer`   | `403 { error.code = "role_required" }` |
 | every other authenticated route   | `Viewer`      | (any authenticated caller passes)    |
 
-The `role_required` error code is machine-readable — SDKs and dashboards
-key off it to differentiate role denials from ownership-mismatch 403s
-(which use `forbidden_cross_org`).
+## Resource errors
+
+The source API keeps `403 role_required` for insufficient privileges.
+A resource lookup outside the caller's organization returns the same
+HTTP 404 response as a missing resource.
+
+```json
+{"error":{"code":"not_found","message":"resource not found"}}
+```
+
+**Client migration.** Older servers may return `403 cross_org` or
+resource-specific errors such as `unknown_vm`, `unknown_snapshot`,
+`snapshot_not_in_store`, `unknown_key`, `template_not_found`,
+`vm_port_not_forwarded`, `vm_port_not_running`, `vm_port_stopped` and
+`no_billing_customer`. Update clients to handle both the older codes
+and `404 not_found` during upgrades. Check the selected organization,
+authorized inventory and resource ID before taking further action.
+Do not infer ownership, create replacements or retry mutations automatically.
+This change leaves guest application HTTP responses untouched.
 
 ## Env-var format
 
@@ -95,8 +111,7 @@ privilege-escalate.
 
 - **Resource ownership** (which VMs/snapshots a token may touch) lives
   in `OwnershipMap` at the handler layer. A `Developer` in org A still
-  can't touch a VM in org B — that's a `forbidden_cross_org` 403, not a
-  role denial.
+  receives `404 not_found` for a VM in org B.
 - **Rate limiting** — that's `ForkQuota`, per-token token-bucket.
 - **SSO group mapping** — the role field is populated from
   `NANOVM_API_TOKENS` today. SSO integration (Clerk / WorkOS) will
