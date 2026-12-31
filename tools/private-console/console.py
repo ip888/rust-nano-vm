@@ -83,7 +83,11 @@ class Access:
             room = capacity()
             slots = int(state["phase"] == "idle" and not self.requests and not marker().exists())
             health = dict(slots=slots, **room)
-        except (CapacityError, OSError, ValueError, IndexError, StopIteration):
+        except CapacityError as error:
+            health = dict(slots=0)
+            if str(error) in ("ram", "swap", "pressure", "disk"):
+                health["reason"] = str(error)
+        except (OSError, ValueError, IndexError, StopIteration):
             health = dict(slots=0)
         return 200, dict(state, capacity=health)
 

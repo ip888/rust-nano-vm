@@ -114,3 +114,28 @@ class Controls(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class Capacity(unittest.TestCase):
+    def test_slot_includes_worker_and_reports_reason(self):
+        trial = Mock()
+        trial.status.return_value = dict(phase="idle")
+        access = Access(trial)
+        _, auth = access.post("/claim", access.code, "", "")
+        for ram, disk, swap, psi, reason in [
+            (1606, 2006, 4096, 0.99, None),
+            (1605, 2006, 4096, 0, "ram"),
+            (1606, 2005, 4096, 0, "disk"),
+            (1606, 2006, 4095, 0, "swap"),
+            (1606, 2006, 4096, 1, "pressure"),
+        ]:
+            info = f"MemAvailable: {ram * 1024} kB\nSwapFree: {swap * 1024} kB"
+            with patch("preset.Path.read_text", side_effect=[info, f"full avg10={psi}"]), \
+                    patch("preset.shutil.disk_usage", return_value=Mock(free=disk * 2**20)), \
+                    patch("console.marker") as marker:
+                marker.return_value.exists.return_value = False
+                status, row = access.post("/status", auth["session"], auth["csrf"], "")
+                self.assertEqual(status, 200)
+                self.assertEqual(row["capacity"].get("reason"), reason)
+                self.assertEqual(row["capacity"]["slots"], int(reason is None))
+        trial.start.assert_not_called()
