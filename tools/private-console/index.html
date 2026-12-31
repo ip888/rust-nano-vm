@@ -9,11 +9,19 @@
 <header><b>◩ NanoVM</b><span>LOCAL ONLY · LINUX x86-64</span></header>
 <section>
 <p class="tag">RUST WORKER · REAL KVM</p>
-<h1>One snapshot. Three workers.</h1>
+<h1>One snapshot. Up to three workers.</h1>
 <p>Start one 192 MiB guest. Each restored worker reads the same fixture and increments its own counter once.</p>
 <div id="login"><label for="code">One-use code from your terminal</label>
 <div class="actions"><input type="password" autocomplete="off" id="code" maxlength="64" spellcheck="false"><button id="claim">Connect</button></div></div>
-<div class="actions" id="controls" hidden><button id="run">Run trial</button><button id="stop">Stop and close</button></div>
+<div id="controls" hidden>
+<label for="preset">Sequential WarmSeed jobs</label>
+<select id="preset">
+<option value="smoke">Smoke test · 1 job</option>
+<option value="pair">Isolation pair · 2 jobs</option>
+<option value="rust" selected>Full trial · 3 jobs</option>
+</select>
+<p id="capacity"></p>
+<div class="actions"><button id="run" disabled>Run trial</button><button id="stop">Stop and close</button></div></div>
 <p id="status" role="status">Waiting for a local operator</p>
 </section>
 <section id="results" hidden>

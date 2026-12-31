@@ -12,7 +12,9 @@ import sys
 import time
 import threading
 
-from preset import JOBS, Trial, marker
+from preset import CapacityError, JOBS, Trial, capacity, marker
+
+PRESETS = {"/run/rust": 3, "/run/smoke": 1, "/run/pair": 2}
 from xml.etree import ElementTree as ET
 
 HERE = Path(__file__).resolve().parent
@@ -29,6 +31,7 @@ class Access:
         self.code = secrets.token_hex(32)
         self.session = self.csrf = None
         self.requests = {}
+        self.limit = 0
         self.deadline = time.monotonic() + 120
         self.idle = self.deadline
 
@@ -45,7 +48,7 @@ class Access:
             return 200, dict(session=self.session, csrf=self.csrf)
         if not self.session or not secrets.compare_digest(token, self.session) or not secrets.compare_digest(csrf, self.csrf):
             return 403, {}
-        if path in ("/run/rust", "/run/rust/2", "/run/rust/3"):
+        if path in PRESETS or path in ("/run/rust/2", "/run/rust/3"):
             if not re.fullmatch("[0-9a-f]{32}", request):
                 return 400, {}
             if path in self.requests:
@@ -54,12 +57,15 @@ class Access:
                 return 200, self.trial.status()
             if request in self.requests.values():
                 return 409, {}
-            if path == "/run/rust":
-                self.trial.start()
+            if path in PRESETS:
+                if self.requests:
+                    return 409, {}
+                self.limit = PRESETS[path]
+                self.trial.start(self.limit)
             else:
                 state = self.trial.status()
                 expected = int(path[-1]) - 1
-                if (len(self.requests) != expected or state["phase"] != "waiting"
+                if (expected >= self.limit or len(self.requests) != expected or state["phase"] != "waiting"
                         or len(state["workers"]) != expected):
                     return 409, {}
                 self.trial.permit.set()
@@ -72,7 +78,14 @@ class Access:
         elif path != "/status":
             return 404, {}
         self.idle = time.monotonic() + 30
-        return 200, self.trial.status()
+        state = self.trial.status()
+        try:
+            room = capacity()
+            slots = int(state["phase"] == "idle" and not self.requests and not marker().exists())
+            health = dict(slots=slots, **room)
+        except (CapacityError, OSError, ValueError, IndexError, StopIteration):
+            health = dict(slots=0)
+        return 200, dict(state, capacity=health)
 
 
 class Handler(BaseHTTPRequestHandler):

@@ -40,6 +40,23 @@ class Controls(unittest.TestCase):
         self.trial.cancel.set.assert_called_once()
         self.assertEqual(self.access.post("/status", *creds, "")[0], 410)
 
+    def test_first_request_freezes_workload(self):
+        creds = self.claim()
+        self.assertEqual(self.access.post("/run/smoke", *creds, "1"*32)[0], 200)
+        self.assertEqual(self.access.post("/run/smoke", *creds, "1"*32)[0], 200)
+        self.trial.status.return_value = dict(phase="waiting", workers=[{}])
+        for path in ("/run/rust/2", "/run/pair", "/run/rust"):
+            self.assertEqual(self.access.post(path, *creds, "2"*32)[0], 409)
+        self.trial.start.assert_called_once_with(1)
+        self.trial.permit.set.assert_not_called()
+
+    def test_authenticated_capacity(self):
+        with patch("console.capacity", side_effect=OSError):
+            self.assertEqual(self.access.post("/status", "", "", "")[0], 403)
+            code, state = self.access.post("/status", *self.claim(), "")
+            self.assertEqual(code, 200)
+            self.assertEqual(state["capacity"], {"slots": 0})
+
     def test_expiry_and_wrong_session(self):
         creds = self.claim()
         other = Access(self.trial)
