@@ -110,6 +110,9 @@ pub struct Manifest {
     /// Manifest schema, checked together with the architecture.
     pub format_version: u32,
     /// Guest ISA. Absent on legacy and metadata-only manifests.
+    /// Newly signed manifests include both tags in the canonical bytes.
+    /// Upgrade verifiers before enabling tagged writers. Old readers that
+    /// discard the tags cannot verify new signatures, even on x86-64.
     #[serde(
         default,
         deserialize_with = "present",

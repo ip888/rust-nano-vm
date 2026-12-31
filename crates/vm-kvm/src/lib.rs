@@ -267,33 +267,39 @@ fn validate_platform(manifest: &Manifest) -> VmResult<()> {
 }
 
 #[cfg(feature = "kvm")]
-fn validate_adoptable_snapshot(dir: &Path, manifest: &Manifest) -> VmResult<()> {
+fn open_snapshot_memory(dir: &Path, manifest: &Manifest) -> VmResult<File> {
     validate_platform(manifest)?;
     let mut backing = File::open(manifest.backing_file_path(dir))
-        .map_err(|e| VmError::Backend(format!("vm-kvm: adopt: open memory backing: {e}")))?;
+        .map_err(|e| VmError::Backend(format!("vm-kvm: open memory backing: {e}")))?;
     let mut bytes = [0_u8; BACKING_HDR_LEN];
     backing
         .read_exact(&mut bytes)
-        .map_err(|e| VmError::Backend(format!("vm-kvm: adopt: read memory header: {e}")))?;
+        .map_err(|e| VmError::Backend(format!("vm-kvm: read memory header: {e}")))?;
     let header = BackingFileHeader::from_bytes(&bytes)
-        .map_err(|e| VmError::Backend(format!("vm-kvm: adopt: invalid memory header: {e}")))?;
+        .map_err(|e| VmError::Backend(format!("vm-kvm: invalid memory header: {e}")))?;
     if header.memory_bytes != manifest.memory_bytes || header.page_size != manifest.page_size {
         return Err(VmError::Backend(
-            "vm-kvm: adopt: memory header disagrees with manifest".to_owned(),
+            "vm-kvm: memory header disagrees with manifest".to_owned(),
         ));
     }
     let required_len = MEMORY_DATA_OFFSET
         .checked_add(manifest.memory_bytes)
-        .ok_or_else(|| VmError::Backend("vm-kvm: adopt: backing length overflow".to_owned()))?;
+        .ok_or_else(|| VmError::Backend("vm-kvm: backing length overflow".to_owned()))?;
     let actual_len = backing
         .metadata()
-        .map_err(|e| VmError::Backend(format!("vm-kvm: adopt: memory metadata: {e}")))?
+        .map_err(|e| VmError::Backend(format!("vm-kvm: memory metadata: {e}")))?
         .len();
     if actual_len < required_len {
         return Err(VmError::Backend(format!(
-            "vm-kvm: adopt: memory backing is truncated (have {actual_len}, need {required_len})"
+            "vm-kvm: memory backing is truncated (have {actual_len}, need {required_len})"
         )));
     }
+    Ok(backing)
+}
+
+#[cfg(feature = "kvm")]
+fn validate_adoptable_snapshot(dir: &Path, manifest: &Manifest) -> VmResult<()> {
+    open_snapshot_memory(dir, manifest)?;
     vmstate::VcpuState::read_from_dir(dir)?;
     vmstate::MachineState::read_from_dir(dir)?;
     Ok(())
@@ -2124,7 +2130,7 @@ impl KvmHypervisor {
         // guest touches them, and writes go to private anonymous copies.
         // N restores of the same snapshot share the read pages via the
         // page cache — "snapshot once, fork many".
-        let guest_mem = cow_guest_memory(&manifest.backing_file_path(dir), manifest.memory_bytes)?;
+        let guest_mem = cow_guest_memory(dir, manifest)?;
         let vm_fd = Arc::new(
             self.kvm
                 .create_vm()
@@ -3893,28 +3899,10 @@ fn dump_memory(guest_mem: &GuestMemoryMmap, mem_bytes: u64, path: &Path) -> VmRe
 /// unmodified pages via the kernel's page cache and only diverge for
 /// pages they actually dirty — the unit-economics win.
 #[cfg(feature = "kvm")]
-fn cow_guest_memory(path: &Path, mem_bytes: u64) -> VmResult<GuestMemoryMmap> {
-    let file = File::open(path)
-        .map_err(|e| VmError::Backend(format!("vm-kvm: open memory image: {e}")))?;
-    // Quick header sanity check (validates magic, page-count consistency)
-    // so we fail loudly on a foreign or corrupt file before mmap'ing.
-    {
-        let mut hdr = [0u8; snapshot::BACKING_HDR_LEN];
-        let mut h = &file;
-        h.read_exact(&mut hdr)
-            .map_err(|e| VmError::Backend(format!("vm-kvm: read memory header: {e}")))?;
-        let header = snapshot::BackingFileHeader::from_bytes(&hdr)
-            .map_err(|e| VmError::Backend(format!("vm-kvm: parse memory header: {e}")))?;
-        header
-            .validate()
-            .map_err(|e| VmError::Backend(format!("vm-kvm: invalid memory header: {e}")))?;
-        if header.memory_bytes != mem_bytes {
-            return Err(VmError::Backend(format!(
-                "vm-kvm: snapshot memory size {} does not match manifest {mem_bytes}",
-                header.memory_bytes,
-            )));
-        }
-    }
+fn cow_guest_memory(dir: &Path, manifest: &Manifest) -> VmResult<GuestMemoryMmap> {
+    // Map the same descriptor whose header and length were validated.
+    let file = open_snapshot_memory(dir, manifest)?;
+    let mem_bytes = manifest.memory_bytes;
     let mem_len = usize::try_from(mem_bytes)
         .map_err(|_| VmError::Backend("vm-kvm: snapshot memory size overflows usize".into()))?;
     let file_offset = FileOffset::new(file, snapshot::MEMORY_DATA_OFFSET);
@@ -4356,6 +4344,29 @@ mod tests {
             std::fs::metadata(&target).expect("target metadata").ino()
         );
         std::fs::remove_dir_all(root).expect("remove test directory");
+    }
+
+    #[test]
+    #[cfg(all(feature = "kvm", unix))]
+    fn restore_rechecks_page_size_and_length_before_mapping() {
+        let dir = std::env::temp_dir().join(format!(
+            "nvm-geometry-{}-{}",
+            std::process::id(),
+            VmId::next()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let m = Manifest::new(1, 65536, 4096, 1);
+        let file = m.backing_file_path(&dir);
+        for (size, pages, expected) in [(65536, 1, "disagrees"), (4096, 16, "truncated")] {
+            std::fs::write(
+                &file,
+                BackingFileHeader::new(size, pages).unwrap().to_bytes(),
+            )
+            .unwrap();
+            let err = cow_guest_memory(&dir, &m).unwrap_err();
+            assert!(err.to_string().contains(expected), "{err}");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
