@@ -140,18 +140,22 @@ def file_bytes(path, limit):
         os.close(folder)
 
 
-def inputs(manifest, agent, busybox, runtime=None):
+def inputs(manifest, agent, busybox, runtime=None, oci=None):
     folder = directory(manifest.parent)
     try:
         cfg = parse(read_at(folder, manifest.name, 64 * 1024))
-        app = read_at(folder, cfg["binary"], 32 * MIB)
+        if oci is None:
+            app = read_at(folder, cfg["binary"], 32 * MIB)
+            data = {f: read_at(folder, f, MIB) for f in cfg["fixtures"]}
+        else:
+            from local_oci import load
+            app, data = load(*oci, cfg)
         libraries = {}
         if runtime is None:
             static_elf(app)
         else:
             from dynamic_elf import resolve
             libraries = resolve(app, runtime)
-        data = {f: read_at(folder, f, MIB) for f in cfg["fixtures"]}
     finally:
         os.close(folder)
     agent = file_bytes(agent, 16 * MIB)
@@ -201,8 +205,8 @@ def archive(stream, cfg, app, data, agent, bb, libraries=None):
     emit("TRAILER!!!", 0)
 
 
-def pack(manifest, agent, busybox, output, runtime=None):
-    values = inputs(manifest, agent, busybox, runtime)
+def pack(manifest, agent, busybox, output, runtime=None, oci=None):
+    values = inputs(manifest, agent, busybox, runtime, oci)
     parent = directory(output.parent)
     try:
         os.mkdir(output.name, mode=0o700, dir_fd=parent)
