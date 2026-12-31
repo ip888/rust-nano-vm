@@ -29,9 +29,9 @@ def wait_for(predicate, reason):
         time.sleep(0.05)
 
 
-def exercise(api, app, memory, root):
+def exercise(api, app, memory, root, ipc):
     def sockets():
-        return {p.name for p in (root / "ipc").glob("vm-*.sock")}
+        return {p.name for p in ipc.glob("vm-*.sock")}
 
     seed, first = launch(api, app, memory)
     write(api, seed, b"snapshot")
@@ -91,7 +91,7 @@ def main():
     root.mkdir(mode=0o700)
     headroom(root, memory * 2)
     run_private(args, memory, "initramfs",
-                lambda api, app, size: exercise(api, app, size, root), initial)
+                lambda api, app, size, ipc: exercise(api, app, size, root, ipc), initial, pass_ipc=True)
 
 
 if __name__ == "__main__":

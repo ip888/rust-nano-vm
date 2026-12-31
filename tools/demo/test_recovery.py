@@ -15,7 +15,7 @@ class RecoveryTest(TestCase):
     def simulate(self, leaked=False, wrong_worker=False):
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
-            ipc = root / "ipc"
+            ipc = root / "separate-ipc"
             ipc.mkdir()
             (root / "server.log").write_bytes(b"span=restore phase=end total_us=12\n" * 2)
             def publish(_delay):
@@ -58,7 +58,7 @@ class RecoveryTest(TestCase):
                     patch("recovery.time.sleep", side_effect=publish), \
                     patch("recovery.sync_clock"), \
                     patch("recovery.probe", return_value={"requests_served": 2}):
-                exercise(api, "python", 384, root)
+                exercise(api, "python", 384, root, ipc)
 
     def test_detects_cross_guest_write_and_pool_miss(self):
         self.simulate()

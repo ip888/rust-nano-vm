@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Authenticated, local-only KVM acceptance for the catalogue templates."""
 import argparse
+from contextlib import contextmanager
+from functools import partial
 import hashlib
 import json
 import os
@@ -10,6 +12,7 @@ import shutil
 import signal
 import socket
 import subprocess
+import tempfile
 import time
 from urllib.error import HTTPError, URLError
 from urllib.request import build_opener, HTTPRedirectHandler, ProxyHandler, Request
@@ -184,9 +187,28 @@ def main():
     run_private(args, memory, "initramfs", exercise, initial_oom)
 
 
-def run_private(args, memory, kind, exercise, initial_oom, *, external=None, templates=None):
+@contextmanager
+def ipc_directory(root):
+    # Linux sockaddr_un.sun_path includes a trailing NUL. Reserve a full
+    # decimal u64 VM ID, and count filesystem bytes, not characters.
+    path = root / "ipc"
+    if len(os.fsencode(path / "vm-18446744073709551615.sock")) < 108:
+        yield path
+    else:
+        with tempfile.TemporaryDirectory(prefix="nvm-ipc-", dir="/var/tmp") as short:
+            yield Path(short)
+
+
+def run_private(args, memory, kind, exercise, initial_oom, *, external=None, templates=None, pass_ipc=False):
     """Use the caller's private, newly created run directory."""
     root = args.output.absolute()
+    with ipc_directory(root) as ipc:
+        if pass_ipc:
+            exercise = partial(exercise, ipc=ipc)
+        _run_private(args, memory, kind, exercise, initial_oom, external, templates, root, ipc)
+
+
+def _run_private(args, memory, kind, exercise, initial_oom, external, templates, root, ipc):
     registry = root / "templates.json"
     cmdline = "console=ttyS0,115200 panic=1 rdinit=/init"
     if getattr(args, "fork_clock", False):
@@ -207,7 +229,7 @@ def run_private(args, memory, kind, exercise, initial_oom, *, external=None, tem
                NANOVM_BACKEND="fleet", NANOVM_API_TOKENS="local:" + token + "@admin",
                NANOVM_FLEET_JAILER_BINARY=str(args.jailer.resolve(strict=True)),
                NANOVM_FLEET_VMM_CHILD_BINARY=str(args.worker.resolve(strict=True)),
-               NANOVM_FLEET_SOCKET_DIR=str(root / "ipc"),
+               NANOVM_FLEET_SOCKET_DIR=str(ipc),
                NANOVM_FLEET_SNAPSHOT_ROOT=str(root / "snapshots"),
                NANOVM_TEMPLATES_PATH=str(registry), NANOVM_TEMPLATE_IMAGE_VERIFY="1",
                NANOVM_TIMING="1", NANOVM_SERIAL_STDERR="1")
@@ -254,8 +276,8 @@ def run_private(args, memory, kind, exercise, initial_oom, *, external=None, tem
                     require(not api("/" + kind)[kind], "cleanup failed for " + kind)
         finally:
             shutdown(server)
-    for name in ("ipc", "snapshots"):
-        require(not list((root / name).glob("*")), f"remaining {name}")
+    for folder in (ipc, root / "snapshots"):
+        require(not list(folder.glob("*")), f"remaining files in {folder}")
     require(oom_count() == initial_oom, "host OOM during trial")
     print(f"PASS {args.app} with cleanup in {time.monotonic()-start:.3f}s")
 
