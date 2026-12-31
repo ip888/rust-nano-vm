@@ -364,9 +364,28 @@ fn load_initrd(
     guest_mem: &GuestMemoryMmap,
     path: &std::path::Path,
 ) -> VmResult<(GuestAddress, usize)> {
-    let bytes = std::fs::read(path)
+    let file = std::fs::File::open(path)
         .map_err(|e| VmError::Backend(format!("read initrd {}: {e}", path.display())))?;
-    let size = bytes.len();
+    let meta = file
+        .metadata()
+        .map_err(|e| VmError::Backend(format!("stat initrd {}: {e}", path.display())))?;
+    if !meta.is_file() {
+        return Err(VmError::Backend(
+            "vm-kvm: expected a regular initrd file".into(),
+        ));
+    }
+    copy_initrd(guest_mem, file, meta.len())
+}
+
+// The vCPU has not started. Abort boot on a short or growing image so a
+// partially copied ramdisk can never be handed to the guest.
+fn copy_initrd(
+    guest_mem: &GuestMemoryMmap,
+    mut source: impl std::io::Read,
+    length: u64,
+) -> VmResult<(GuestAddress, usize)> {
+    let size =
+        usize::try_from(length).map_err(|_| VmError::Backend("initrd size overflow".into()))?;
     if size == 0 {
         return Err(VmError::Backend("vm-kvm: initrd is empty".into()));
     }
@@ -382,9 +401,24 @@ fn load_initrd(
              in a {mem_end:#x}-byte guest",
         )));
     }
-    guest_mem
-        .write_slice(&bytes, GuestAddress(load_addr))
-        .map_err(|e| VmError::Backend(format!("write initrd into guest memory: {e}")))?;
+    // Do not retain a second, image-sized allocation during boot.
+    let mut buffer = vec![0u8; size.min(256 * 1024)];
+    let mut offset = 0;
+    while offset < size {
+        let count = buffer.len().min(size - offset);
+        source
+            .read_exact(&mut buffer[..count])
+            .map_err(|e| VmError::Backend(format!("read initrd at {offset}: {e}")))?;
+        guest_mem
+            .write_slice(&buffer[..count], GuestAddress(load_addr + offset as u64))
+            .map_err(|e| VmError::Backend(format!("write initrd into guest memory: {e}")))?;
+        offset += count;
+    }
+    match source.read_exact(&mut buffer[..1]) {
+        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {}
+        Err(e) => return Err(VmError::Backend(format!("check initrd length: {e}"))),
+        Ok(()) => return Err(VmError::Backend("initrd grew during boot".into())),
+    }
     Ok((GuestAddress(load_addr), size))
 }
 
@@ -687,6 +721,37 @@ fn kvm_segment_from_gdt(entry: u64, table_index: u8) -> kvm_segment {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn initrd_stream_has_bounded_reads_and_preserves_page_layout() {
+        struct Limited<'a>(&'a [u8]);
+        impl std::io::Read for Limited<'_> {
+            fn read(&mut self, dst: &mut [u8]) -> std::io::Result<usize> {
+                assert!(dst.len() <= 256 * 1024);
+                let n = dst.len().min(8191);
+                self.0.read(&mut dst[..n])
+            }
+        }
+        let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 8 << 20)]).unwrap();
+        let bytes: Vec<_> = (0..=255u8).cycle().take(512 * 1024 + 31).collect();
+        let (addr, size) = copy_initrd(&mem, Limited(&bytes), bytes.len() as u64).unwrap();
+        assert_eq!(
+            addr.raw_value(),
+            ((8 << 20) - bytes.len() as u64) & !(PAGE_SIZE - 1)
+        );
+        let mut got = vec![0; size + 1];
+        mem.read_slice(&mut got, addr).unwrap();
+        assert_eq!(got.pop(), Some(0));
+        assert_eq!(got, bytes);
+    }
+
+    #[test]
+    fn initrd_stream_rejects_inconsistent_or_impossible_lengths() {
+        let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 8 << 20)]).unwrap();
+        for len in [0, 1, 3, 8 << 20, u64::MAX] {
+            assert!(copy_initrd(&mem, &[1, 2][..], len).is_err());
+        }
+    }
+
     #[test]
     fn tsc_frequency_is_added_once_and_yields_to_the_caller() {
         let mut plan = KvmBootPlan::from_config(&VmConfig::default()).expect("plan");
