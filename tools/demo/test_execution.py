@@ -105,3 +105,78 @@ class Execution(unittest.TestCase):
             self.backend.cleanup()
         with self.assertRaises(RuntimeError):
             self.backend.submit(JOB, DATA)
+
+    def test_pre_dispatch_quota_and_ambiguous_failure(self):
+        from documents import InvoiceDriver, fixtures
+        from execution import Refused
+        from urllib.error import HTTPError
+        import io
+        payload = next(fixtures(1)).document().encode()
+        job = replace(JOB, input_sha256=hashlib.sha256(payload).hexdigest())
+        api = Mock()
+        def error(code):
+            return HTTPError("local", 429, "", {"Retry-After": "2"},
+                             io.BytesIO(b'{"error":{"code":"' + code + b'"}}'))
+        api.side_effect = [error(b"fork_quota_exceeded"), error(b"unexpected")]
+        b = self.backend
+        b.driver = InvoiceDriver(api, b.gate)
+        with self.assertRaises(Refused) as exc:
+            b.submit(job, payload)
+        self.assertEqual(exc.exception.status["retry_after_ms"], 2000)
+        self.assertEqual(b.gate.used, 0)
+        with self.assertRaises(TimeoutError):
+            b.submit(job, payload, deadline=time.monotonic()-1)
+        self.assertEqual(api.call_count, 1)
+        other = self.open()
+        other.driver = InvoiceDriver(api, other.gate)
+        with self.assertRaisesRegex(RuntimeError, "unexpected rate"):
+            other.submit(job, payload)
+        self.assertEqual(other.status()["state"], "failed")
+
+    def test_runtime_manifest(self):
+        from documents import verify_runtime, RUNTIME
+        from tempfile import TemporaryDirectory
+        from pathlib import Path
+        with TemporaryDirectory() as d:
+            root = Path(d)
+            names = sorted(RUNTIME)
+            for name in names:
+                (root / name).write_bytes(DATA)
+            manifest = root / "SHA256SUMS"
+            lines = [JOB.input_sha256 + "  " + n + "\n" for n in names]
+            for invalid in (lines[:-1], lines + lines[:1]):
+                manifest.write_text("".join(invalid))
+                with self.assertRaises(RuntimeError):
+                    verify_runtime(root)
+            manifest.write_text("".join(lines))
+            verify_runtime(root)
+            (root / names[0]).write_bytes(b"other")
+            with self.assertRaises(RuntimeError):
+                verify_runtime(root)
+
+    def test_large_sessions_without_vms(self):
+        class Echo:
+            def prepare(self):
+                self.counter = 0
+
+            def run(self, job, data, deadline, cancel):
+                self.counter += 1
+                return replace(GOOD, worker_id=str(self.counter), output=data)
+
+            def cleanup(self):
+                pass
+
+        for count in (100, 200, 1000, 5000):
+            driver = Echo()
+            b = Backend(driver, self.backend.gate, "sample", count)
+            b.prepare()
+            for index in range(count):
+                data = str(index).encode()
+                job = replace(JOB, job_id=str(index), input_sha256=hashlib.sha256(data).hexdigest())
+                self.assertEqual(b.submit(job, data).output, data)
+                self.assertEqual(b.submit(job, data), b.result(job.key))
+            self.assertEqual(driver.counter, count)
+            self.assertEqual(b.status()["capacity"]["available_slots"], 0)
+            with self.assertRaises(RuntimeError):
+                b.submit(JOB, DATA)
+            b.cleanup()

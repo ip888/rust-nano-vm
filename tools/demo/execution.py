@@ -52,6 +52,10 @@ class Result:
             raise ValueError("invalid worker result")
 
 
+class Refused(Busy):
+    """A verified pre-dispatch refusal. Never raise after creating a guest."""
+
+
 class Driver(Protocol):
     """Accept only isolated, side-effect-free work. Always tear down before returning."""
     def prepare(self) -> None: ...
@@ -118,11 +122,12 @@ class Backend:
         with self.lock:
             return self.results[key]
 
-    def submit(self, job: Request, data: bytes) -> Result:
+    def submit(self, job: Request, data: bytes, *, deadline: float | None = None) -> Result:
         if (type(job) is not Request or type(data) is not bytes or not 0 < len(data) <= 65536
                 or hashlib.sha256(data).hexdigest() != job.input_sha256):
             raise ValueError("invalid request or input integrity check failed")
-        deadline = time.monotonic() + job.timeout_ms / 1000
+        latest = time.monotonic() + job.timeout_ms / 1000
+        deadline = latest if deadline is None else min(latest, deadline)
         key = job.key
         event = threading.Event()
         with self.lock:
@@ -155,7 +160,7 @@ class Backend:
         except BaseException as exc:
             with self.lock:
                 self.active.pop(key, None)
-                if isinstance(exc, Busy) and not started:
+                if isinstance(exc, Refused) or (isinstance(exc, Busy) and not started):
                     del self.requests[key]  # No dispatch, safe to defer to the caller.
                 else:
                     self.failures[key] = ("cancelled" if isinstance(exc, CancelledError)
