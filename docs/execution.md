@@ -91,3 +91,9 @@ two quota refusals, two admission deferrals, zero failures, 12.277 s full
 elapsed. Counts 100, 200, 1000 and 5000 exercised a serial in-memory
 contract test with duplicates and exhaustion only. No large-queue KVM
 or production throughput claim.
+
+## Durable caller handoff
+
+Use the [host lease adapter and disposable PostgreSQL proof](document-leases.md)
+to test caller-managed idempotency, expiry, terminal fencing and restart.
+The runner still owns only local execution and cleanup.
