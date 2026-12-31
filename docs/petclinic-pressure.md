@@ -77,8 +77,8 @@ phase intervals across capture before considering changes to the write path.
 ## Keep [#452](https://github.com/ip888/rust-nano-vm/pull/452) in draft
 
 Rework before considering a merge. The draft adds sync_data after the
-copy loop, so it cannot bound memory during that loop. Historical alternating
-pairs used A at `a6261b7f8e3d9cd72ccf7ddb748218a8904f3109` and B with
+copy loop, so it cannot bound memory during that loop. [Historical alternating pairs](../tools/java-demo/first-fork.md)
+used A at `a6261b7f8e3d9cd72ccf7ddb748218a8904f3109` and B with
 `232ea44c8797c628d276f7fad3be4f457a3edbbe` applied to A, worker tree
 `0cdbd5eff0d02e3489031baf571d93f666341db5`. Exclude the initial safety
 abort A1 and the separate later control. Each of these six completed all
