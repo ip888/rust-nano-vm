@@ -38,3 +38,21 @@ contract, including GICv3, PSCI over HVC, timer interrupts, PL011 and virtio
 MMIO. Guest init loads matching MMIO and vsock modules before starting the
 agent on port 1024. It includes a trusted read-only /sample. Native tests
 must still prove boot, agent connectivity and a useful guest result.
+
+## Optional ARM64 userspace smoke test on Linux x86-64
+
+Run unprivileged with bsdtar and qemu-aarch64-static available in /usr/bin
+or /bin. Use the private workspace reported by verify.sh and the directory
+containing its pinned linux.deb. For an uncached build both are in the
+same workspace. No network, root access or host binfmt registration is
+required for this step.
+
+```bash
+python3 -EsB tools/arm64/userspace.py "$workspace/board" "$cache"
+```
+
+The test rechecks the board and package digests, kernel config, BusyBox
+applets, init syntax and sample bytes. It sends a ping to the packaged
+ARM64 agent over standard input. All ARM64 programs run under QEMU user
+emulation with the host kernel. Boot, module loading, vsock and hardware
+virtualization still require independent guest tests.
