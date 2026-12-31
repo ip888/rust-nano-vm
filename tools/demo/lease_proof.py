@@ -54,14 +54,15 @@ def isolated(image, migration):
     require(hashlib.sha256(source).hexdigest() == MIGRATION, "expected pinned Document Pipeline V2")
     require(docker("image", "inspect", "--format", "{{.Id}}", "postgres:17") == image,
             "local postgres:17 image mismatch")
-    cid = docker("run", "--pull=never", "--rm", "-d", "--network=none", "--read-only",
-                 "--cap-drop=ALL", "--security-opt=no-new-privileges", "--user=postgres",
-                 "--tmpfs=/var/lib/postgresql/data:rw,noexec,nosuid,nodev,size=4m",
-                 "--tmpfs=/tmp:rw,noexec,nosuid,nodev,mode=1777,size=160m",
-                 "--memory=256m", "--memory-swap=256m", "--pids-limit=48",
-                 "--entrypoint=sleep", image, "900")
-    require(re.fullmatch("[0-9a-f]{64}", cid), "invalid Docker receipt")
+    label = "app.nanovm.document-proof=" + uuid4().hex
     try:
+        cid = docker("run", "--label", label, "--pull=never", "--rm", "-d", "--network=none", "--read-only",
+                     "--cap-drop=ALL", "--security-opt=no-new-privileges", "--user=postgres",
+                     "--tmpfs=/var/lib/postgresql/data:rw,noexec,nosuid,nodev,size=4m",
+                     "--tmpfs=/tmp:rw,noexec,nosuid,nodev,mode=1777,size=160m",
+                     "--memory=256m", "--memory-swap=256m", "--pids-limit=48",
+                     "--entrypoint=sleep", image, "900")
+        require(re.fullmatch("[0-9a-f]{64}", cid), "invalid Docker receipt")
         db = Database(cid)
         db.execute("initdb", "--no-locale", "-D", "/tmp/pg", "--auth-local=peer", "--auth-host=reject")
         db.server("start")
@@ -70,10 +71,16 @@ def isolated(image, migration):
         db.sql(Path(__file__).with_suffix(".sql").read_text())
         yield db
     finally:
-        docker("stop", "--time=2", cid)
-        # Auto-removal can finish after docker stop returns.
+        # Reconcile only this invocation's random label, even when the
+        # docker run client was interrupted before returning its ID.
+        def owned():
+            return docker("ps", "-aq", "--no-trunc", "--filter", "label="+label).splitlines()
+
+        for receipt in owned():
+            require(re.fullmatch("[0-9a-f]{64}", receipt), "invalid Docker receipt")
+            docker("stop", "--time=2", receipt)
         deadline = time.monotonic() + 10
-        while docker("ps", "-aq", "--filter", "id="+cid):
+        while owned():
             require(time.monotonic() < deadline, "disposable DB still present")
             time.sleep(0.2)
 
@@ -139,7 +146,8 @@ def recovery(db):
     store.accept(job, key)
     require(not store.started(fresh, "late") and not store.cancel(fresh), "cancel not terminal")
     require(db.sql("select count(*) from pipeline_job;") == "0", "requeued duplicate")
-    require(db.sql("select count(*) from intake where outcome='cancelled';") == "1", "lost cancellation")
+    receipt = db.sql("select id,token,attempt,worker,outcome,digest from intake;")
+    require(receipt == f"{job.job_id}|{key}|2||cancelled|", "wrong cancellation receipt")
     return dict(restart=True, expired_fence=old.fence, recovered_fence=fresh.fence,
                 stale_rejected=True, cancelled=1, repeated_intake=2)
 

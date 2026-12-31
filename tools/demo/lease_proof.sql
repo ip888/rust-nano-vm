@@ -46,7 +46,8 @@ begin
     elsif op is distinct from 'cancelled' or d is not null then
         return false;
     end if;
-    update intake set outcome=op, digest=d, attempt=f where id=i;
+    update intake set outcome=op, digest=d, attempt=f,
+        worker=case when attempt=f then worker end where id=i;
     delete from pipeline_job where id=i;
     return true;
 end;
