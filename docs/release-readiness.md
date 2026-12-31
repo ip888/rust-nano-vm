@@ -29,7 +29,9 @@ A local candidate must stay private until separately approved.
    jobs against that revision. Record the exact kernel, configuration,
    matching source, compiler and guest dependency hashes. Keep the
    guest BusyBox setup separate from the shipped archive.
-2. Build with the repository [release workflow](../.github/workflows/release.yml).
+2. Reproduce the [release build steps](../.github/workflows/release.yml)
+   locally for private testing. A matching tag push publishes assets.
+   Reserve that action for an explicitly approved release.
    Check the embedded Rust dependency metadata and generate a fresh Syft
    SPDX inventory from the staged contents. Review the kernel, Python
    helpers, sample and external runtime libraries separately.
