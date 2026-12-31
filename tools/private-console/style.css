@@ -24,3 +24,6 @@ th:first-child,td:first-child{text-align:left}
   td:first-child{grid-column:1/3;color:#66e6bb}
   td{overflow-wrap:anywhere}
 }
+select{max-width:100%;padding:12px;color:#e7fff8;background:#12242d;border:1px solid #91a8b4;border-radius:8px;font:inherit}
+:focus-visible{outline:3px solid #66e6bb;outline-offset:3px}
+#capacity{font-variant-numeric:tabular-nums}

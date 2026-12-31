@@ -66,9 +66,11 @@ def capacity():
     info = Path("/proc/meminfo").read_text().splitlines()
     available = next(int(line.split()[1]) for line in info if line.startswith("MemAvailable:"))
     psi = Path("/proc/pressure/memory").read_text().split("full avg10=")[1].split()[0]
-    if (available < 1350 * 1024 or float(psi) >= 1.0
-            or shutil.disk_usage("/var/tmp").free < 1750 * 1024**2):
+    swap = next(int(line.split()[1]) for line in info if line.startswith("SwapFree:"))
+    disk = shutil.disk_usage("/var/tmp").free // 1024**2
+    if available < 1350 * 1024 or swap < 4096 * 1024 or not 0 <= float(psi) < 1.0 or disk < 1750:
         raise CapacityError()
+    return dict(available_mib=available // 1024, disk_mib=disk, full_avg10=float(psi))
 
 
 def launch(dest, unit):
@@ -116,6 +118,7 @@ JOBS = tuple(f"rust-{MANIFEST[:12]}-{n}" for n in range(1, 4))
 class Trial:
     def __init__(self, source):
         self.source = source
+        self.jobs = JOBS
         self.cancel = threading.Event()
         self.lock = threading.Lock()
         self.permit = threading.Event()
@@ -130,10 +133,12 @@ class Trial:
         with self.lock:
             return dict(self.report)
 
-    def start(self):
+    def start(self, count=3):
         # Requests are serialized by HTTPServer. Never grant a second admission.
         if self.thread is None and not self.cancel.is_set():
-            self.update(phase="verifying")
+            require(type(count) is int and count in (1, 2, 3))
+            self.jobs = JOBS[:count]
+            self.update(phase="verifying", selected=count)
             self.thread = threading.Thread(target=self.run)
             self.thread.start()
 
@@ -183,7 +188,7 @@ class Trial:
                     self.update(phase="restoring", parent_us=duration(snap, "parent_ready_us"),
                                 snapshot_us=duration(snap, "snapshot_us"))
                     ids, rows = set(), []
-                    for index, job in enumerate(JOBS):
+                    for index, job in enumerate(self.jobs):
                         if index and not batch:
                             self.update(phase="waiting")
                             while not self.permit.wait(0.1):
@@ -206,7 +211,7 @@ class Trial:
                         self.update(workers=rows.copy())
                     inventory = step("status")
                     counts = (inventory["guests"], inventory["snapshots"], inventory["forks"])
-                    require(all(type(n) is int for n in counts) and counts == (0, 1, len(JOBS)))
+                    require(all(type(n) is int for n in counts) and counts == (0, 1, len(self.jobs)))
                     phase = "complete"
                 except InterruptedError:
                     phase = "cancelled"

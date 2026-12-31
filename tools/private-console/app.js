@@ -15,6 +15,13 @@ function display(data) {
   show(phase === "capacity" ? "Stopped for host capacity. Check pressure, RAM and disk in the terminal." :
        phase === "blocked" ? "Stopped. Inspect the terminal and verify cleanup." :
        cleaned ? "Trial " + phase + " · cleanup verified" : "Session · " + phase);
+  if (data.capacity) {
+    const c = data.capacity;
+    byId("capacity").textContent = c.available_mib === undefined
+      ? "Host capacity unavailable. Check RAM, swap, disk and pressure."
+      : (c.slots ? "Ready for one trial · " : "No free slots · ") + c.available_mib + " MiB available · Memory pressure " + c.full_avg10 + "%";
+    byId("run").disabled = byId("preset").disabled || !c.slots;
+  }
   if (data.parent_us !== undefined) {
     byId("results").hidden = false;
     byId("times").textContent = "Parent ready " + ms(data.parent_us) + " ms · Snapshot " +
@@ -56,7 +63,8 @@ byId("claim").onclick = async () => {
 };
 byId("run").onclick = async () => {
   byId("run").disabled = true;
-  try { const data = await post("/run/rust"); if (csrf) display(data); } catch (e) { show(e.message); }
+  byId("preset").disabled = true;
+  try { const data = await post("/run/" + byId("preset").value); if (csrf) display(data); } catch (e) { show(e.message); }
 };
 async function stop() {
   if (!csrf) return;

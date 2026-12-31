@@ -12,14 +12,15 @@ shell text, extra worker counts or external credentials from a browser.
    the source checkout with Linux KVM and /usr/bin/python3 version 3.11+.
 3. Run `python3 -B tools/private-console/console.py "$pkg"`. Open the
    printed 127.0.0.1 URL in a private window. Enter the one-use code, then
-   choose **Run trial**. Keep the terminal private. Never forward the port.
-4. Check that three distinct workers each return counter 1. Press **Stop
+   select one smoke job, an isolation pair or the full three-job trial.
+   Check available capacity and choose **Run trial**. Keep the terminal private. Never forward the port.
+4. Check that the selected workers each return counter 1. Press **Stop
    and close** or Ctrl+C. Wait for the terminal to report cleaned=true.
    If blocked or interrupted, verify that the owned processes, sockets,
    guest directories and KVM handles are gone before restarting.
 
 The process admits one browser session and one trial, with a single
-snapshot and three sequential workers. Concurrent launches in the same
+snapshot and one to three sequential workers. Concurrent launches in the same
 network namespace contend for a single Linux abstract socket. A session
 expires 120 seconds after launch or after 30 seconds without contact once
 claimed. Stop revokes access. The current bounded CLI operation can finish
@@ -40,7 +41,7 @@ The console requires an active systemd user manager with support for
 transient services. Each authenticated worker request has its own
 idempotency key. The page sends the next request only after seeing the
 previous result. Before launch and each fork the controller requires
-1350 MiB available RAM, 1750 MiB free on /var/tmp and full memory
+1350 MiB available RAM, 4096 MiB free swap, 1750 MiB free on /var/tmp and full memory
 pressure avg10 below 1%. The pinned CLI also runs its own doctor checks.
 
 Each per-trial service has a 140-second maximum lifetime and a five-second
