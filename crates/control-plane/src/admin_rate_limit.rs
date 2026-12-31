@@ -21,7 +21,7 @@
 //!   `ceil(RPS)` with a floor of `5`, so interactive bursts (a few
 //!   back-to-back key rotations during an incident) are not blocked.
 //!
-//! `NANOVM_ADMIN_RPS=0` disables the limit entirely. Operators in
+//! `NANOVM_ADMIN_RPS=0` or `NANOVM_ADMIN_BURST=0` disables the limit entirely. Operators in
 //! front of a shared rate-limiter (Envoy / ingress) can set it there
 //! instead.
 

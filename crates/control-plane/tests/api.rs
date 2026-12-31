@@ -128,6 +128,10 @@ async fn openapi_json_returns_document() {
     assert!(body["paths"]["/v1/vms"].is_object());
     assert!(body["paths"]["/v1/snapshots/{id}/restore"].is_object());
     assert!(body["paths"]["/openapi.json"].is_object());
+    for (path, method) in [("/v1/keys", "post"), ("/v1/keys/{id}", "delete")] {
+        let limit = &body["paths"][path][method]["responses"]["429"];
+        assert_eq!(limit["headers"]["Retry-After"]["schema"]["minimum"], 1);
+    }
     assert!(body["components"]["schemas"]["VmHandleDto"].is_object());
 }
 
@@ -3563,8 +3567,15 @@ async fn admin_rate_limit_caps_burst_of_key_issuance() {
     assert_eq!(s, StatusCode::CREATED);
     let (s, _) = send_with(app.clone(), Method::POST, "/v1/keys", None, Some("acme-bs")).await;
     assert_eq!(s, StatusCode::CREATED);
-    let (s, body) = send_with(app, Method::POST, "/v1/keys", None, Some("acme-bs")).await;
+    let (s, body, headers) =
+        send_with_headers(app, Method::POST, "/v1/keys", None, Some("acme-bs")).await;
     assert_eq!(s, StatusCode::TOO_MANY_REQUESTS);
+    let delay = headers["retry-after"]
+        .to_str()
+        .unwrap()
+        .parse::<u64>()
+        .unwrap();
+    assert!((1..=100).contains(&delay));
     assert_eq!(body["error"]["code"], "admin_rate_limited");
 }
 
