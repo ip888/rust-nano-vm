@@ -21,33 +21,19 @@ mis-scoped egress path is enough to:
 - reach link-local services (`fe80::/10`) that expose host sockets
   without any further authentication.
 
-The guest kernel is assumed to be fully compromised — the policy is
-enforced **on the host**, never inside the guest.
+Assume the guest kernel is compromised. Any security boundary must
+therefore be enforced by the host.
 
 ## Current state (2026-12)
 
-Production uses the userspace `virtio-net` backend on `smoltcp`
-(`crates/virtio-net/src/smoltcp_backend.rs`). This backend runs a
-single in-process TCP/IP stack on the host side of the virtio-net
-link; it has **no route to the real host network**. In practical
-terms, a guest today can reach:
+The [smoltcp backend](../crates/virtio-net/src/smoltcp_backend.rs) uses
+an in-process TCP/IP stack on the host side of the virtio link. It has
+no general forwarding route to the host network. Host-initiated guest
+connections and a configured echo listener can still exchange data.
 
-- the host-side smoltcp instance's echo listener on `169.254.0.1`
-  (default port `8080`), and
-- any TCP client socket the host explicitly opens *from the host
-  side* via `SmoltcpBackend::open_client_socket`.
-
-A guest *cannot* reach arbitrary host IPs, cloud metadata, other
-tenants, or the internet through the shipping backend, because no
-NAT, TAP, bridge or forwarding path exists today. The TAP backend
-(`crates/virtio-net/src/tap.rs`) is the planned real-egress path,
-documented in `crates/virtio-net/README.md` as sub-PR #D — not yet
-wired into `vm-kvm`.
-
-This document and the matching `GuestNetworkPolicy` type lock the
-default-deny invariant into the API surface *before* real egress
-exists, so the planned TAP/NAT path cannot ship without consulting
-the policy.
+KVM also supports attaching an existing TAP. Reachability then depends
+on the actual host configuration. Check which backend is selected before
+drawing conclusions from a connectivity test.
 
 ## Policy model
 
@@ -97,7 +83,8 @@ an explicit opt-in — the defaults do not permit spam relaying.
 
 ### Allow-list
 
-Three entry shapes, all honoured by `GuestNetworkPolicy::classify`:
+`GuestNetworkPolicy::classify` matches IP prefixes. Domain names
+use the separate `EgressGate::check_host` path. The entry types are
 
 - `Ipv4Cidr { addr, prefix, ports }` — IPv4 CIDR, optional port
   filter (empty = any).
@@ -179,7 +166,7 @@ for [control-plane metrics](../crates/control-plane/src/metrics.rs).
 
 - `tx_bytes` — bytes sent by the guest.
 - `rx_bytes` — bytes delivered to the guest.
-- `connections_opened` — successful outbound TCP opens.
+- `connections_opened` — policy allowances counted by the egress gate before TCP connection success is known.
 - `blocked_by_policy` — refused connection attempts.
 
 All operations are lock-free `Relaxed` fetch-adds. Billing may see
