@@ -2,7 +2,7 @@
 //!
 //! The control plane assigns every newly created VM and snapshot to
 //! the calling [`OrgId`] and rejects subsequent operations from a
-//! different org with a 403 `cross_org`. List endpoints transparently
+//! different org with a 404 `not_found`. List endpoints transparently
 //! filter to the caller's org.
 //!
 //! ## Why here, not in `vm-core`
