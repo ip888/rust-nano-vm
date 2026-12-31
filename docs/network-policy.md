@@ -1,12 +1,13 @@
 # Guest network policy
 
-This document describes how `rust-nano-vm` controls what a sandbox VM
-can reach on the host network. It is the companion design doc for
-`crates/vm-core/src/net_policy.rs`.
+**Developer preview.** This is a policy design and component guide.
+The presence of a classifier, TAP attachment or generated firewall
+rules does not establish end-to-end guest egress isolation. Use trusted
+workloads only. No recipe here qualifies an untrusted multi-tenant service.
 
 ## Scope and threat model
 
-Every sandbox runs code the operator does not trust. A single
+The target threat model assumes untrusted guest code. A single
 mis-scoped egress path is enough to:
 
 - read cloud instance metadata (`169.254.169.254`,
@@ -105,7 +106,7 @@ Three entry shapes, all honoured by `GuestNetworkPolicy::classify`:
 - `DomainName { name, reresolve_secs, ports }` — DNS name resolved
   **on the host side** at connect time.
 
-#### DNS handling (honest statement)
+#### DNS handling in the policy gate
 
 DNS allow-list entries are resolved by the host, not the guest. The
 host re-resolves at most every `reresolve_secs` seconds (0 = every
@@ -133,6 +134,9 @@ and run their own TLS SNI check on the egress proxy.
 
 ### Resource caps
 
+The following describes host-side policy intent. Verify installation
+on the actual guest interface before relying on any limit.
+
 - `bandwidth_bytes_per_sec: Option<u64>` — per-sandbox outbound
   rate limit, enforced by a host-side `tc qdisc tbf` on the TAP
   interface. `None` = no cap. For public multi-tenant use, the
@@ -151,38 +155,27 @@ and run their own TLS SNI check on the egress proxy.
   Placed *before* the allow-list in the generated chain, so an
   allow-listed destination also obeys the cap.
 
-## Enforcement points (where the policy is read)
+## Enforcement points and current evidence
 
-Every place below *must* consult `GuestNetworkPolicy::classify`
-before permitting a flow:
-
-1. **`virtio-net` TAP/NAT datapath** (planned, sub-PR #D) — the
-   host-side nftables / eBPF rules generated from the policy.
-2. **Host-side DNS resolver** (planned, part of DNS handling
-   above) — pre-resolve allow-listed names, cache resolved IPs,
-   re-check against `is_hard_blocked` before each connect.
-3. **`SmoltcpBackend::open_client_socket`** — the host-side entry
-   point for opening a TCP socket on the guest-facing stack. Not
-   currently guest-reachable, but once a NAT path is wired any
-   guest-originated SYN will funnel through here.
-
-Operators should also deploy host-level defence in depth even when
-the above is wired:
-
-- `nftables` chain with an inet-table default-deny on `nanovm-tap-*`
-  interfaces plus explicit allows derived from the policy.
-- `iptables -t raw -I PREROUTING -i nanovm-tap-+ -d 169.254.169.254
-  -j DROP` as a belt-and-braces guard for AWS/GCP hosts.
-- A `kvm` cgroup with net_cls marking so a runaway sandbox is
-  separable from host-side traffic.
-
-The actual rule generator is PR 2 and 3 in the "Control sandbox
-network access" work stream.
+- [GuestNetworkPolicy](../crates/vm-core/src/net_policy.rs) classifies
+  destinations. [EgressGate](../crates/vm-core/src/egress_gate.rs)
+  provides a host resolver and policy decisions for callers that use it.
+- [NetworkSandbox](../crates/vm-core/src/host_netsetup.rs) manages a
+  host interface and rules. The [nftables generator](../crates/vm-core/src/nftables_ruleset.rs)
+  translates policy into a ruleset. Verify the actual interface name in
+  the session instead of assuming a prefix.
+- [The KVM backend](../crates/vm-kvm/src/lib.rs) supports attaching an
+  existing TAP. Attachment alone gives no guarantee that the host has
+  configured a policy for that interface or that the policy follows a fork.
+- [The namespace test](../crates/vm-core/tests/host_netsetup_netns.rs)
+  and [egress script](../scripts/egress-e2e.sh) exercise host setup.
+  Check prerequisites and skip messages. Neither proves guest traffic
+  traversed the intended path.
 
 ## Usage counters
 
 `NetworkUsageCounters` exposes four atomic counters per sandbox
-that the control plane's billing loop reads:
+for [control-plane metrics](../crates/control-plane/src/metrics.rs).
 
 - `tx_bytes` — bytes sent by the guest.
 - `rx_bytes` — bytes delivered to the guest.
@@ -216,17 +209,15 @@ blocked, IPv6 wide open". The same test battery
   Operators who need them inject them into the nftables rules
   generated downstream.
 
-## Roadmap for enforcement
+## Remaining acceptance work
 
-1. **PR 1 (this change)**: `GuestNetworkPolicy` type, hard
-   block-list classifier, default-deny invariant, unit tests, this
-   doc. No datapath changes.
-2. **PR 2**: host-side DNS pre-resolver with re-check against
-   `is_hard_blocked`, plus `SmoltcpBackend::open_client_socket`
-   gate. Netns-based integration test so it runs without KVM.
-3. **PR 3**: TAP/NAT datapath enforcement — the nftables ruleset
-   generator keyed off `GuestNetworkPolicy`. Requires real KVM to
-   validate; commands go to the "Verify real KVM on the laptop"
-   thread.
-4. **PR 4**: wire `NetworkUsageCounters` into the control-plane
-   billing read path.
+1. Trace each supported network backend through create, restore and fork.
+   Confirm policy installation before guest execution. Fail closed on
+   missing attachment or partial setup.
+2. On a qualified isolated host, use controlled test destinations to
+   verify allowed and denied IPv4 and IPv6 flows and resource caps.
+   Record the selected backend, interface, effective policy and observed
+   counters for each independent guest.
+3. Confirm accounting boundaries and cleanup on stop, cancellation and
+   failed setup. Inspect and remove only owned resources in the same
+   network namespace where they were created.
