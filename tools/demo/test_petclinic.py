@@ -1,4 +1,5 @@
 """Exercise the verification logic without needing a KVM host in CI."""
+import io
 import time
 import unittest
 from unittest.mock import patch
@@ -9,7 +10,7 @@ from petclinic import exercise
 
 
 class PetclinicTest(unittest.TestCase):
-    def trial(self, *, stale=False, repeated=False, shared=False, failures=None):
+    def trial(self, *, stale=False, repeated=False, shared=False, failures=None, owner_errors=None):
         cities = {1: "Madison"}
 
         def api(path, method="GET", body=None, **options):
@@ -48,6 +49,8 @@ class PetclinicTest(unittest.TestCase):
                     cities[target] = city
                 raise HTTPError(path, 302, "redirect", {}, None)
             self.assertTrue(path.endswith("/owners/1"))
+            if owner_errors:
+                raise owner_errors.pop(0)
             return f"George Franklin >{cities[vm]}<".encode()
 
         exercise(api, "petclinic", 2048)
@@ -77,3 +80,15 @@ class PetclinicTest(unittest.TestCase):
         with patch("petclinic.time.monotonic", side_effect=[0, 0, 241]):
             with self.assertRaisesRegex(RuntimeError, "clock deadline"):
                 self.trial(failures=[TimeoutError()])
+
+    @patch("petclinic.time.sleep")
+    def test_retry_only_owner_get_proxy_transport(self, sleep):
+        def failure(code=500, body=b'{"error":{"code":"internal","message":"guest HTTP proxy: reset"}}'):
+            return HTTPError("", code, "http", {}, io.BytesIO(body))
+
+        self.trial(owner_errors=[failure()])
+        sleep.assert_called_once_with(0.4)
+        for errors in ([failure(403)], [failure(body=b"bad")], [failure(body=b"{}")],
+                       [failure(), failure(), failure()]):
+            with self.assertRaises(HTTPError):
+                self.trial(owner_errors=errors)

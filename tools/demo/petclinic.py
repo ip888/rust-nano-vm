@@ -1,5 +1,6 @@
 """Private client of tools/java-demo/measure.py --api-server."""
 import argparse
+import json
 from pathlib import Path
 import signal
 import time
@@ -64,7 +65,29 @@ def exercise(api, app, memory):
         require(b"petclinic" in probe(vm, "8080", 20).lower(), "unexpected home page")
 
     def check(vm, city):
-        body = api(f"/vms/{vm}/ports/8080/owners/1", raw_http=True)
+        # Retry only idempotent reads when the control-plane proxy failed
+        # to send the request. Never replay edits or retry a bad H2 result.
+        for attempt in range(3):
+            try:
+                body = api(f"/vms/{vm}/ports/8080/owners/1", raw_http=True, timeout=6)
+                break
+            except HTTPError as exc:
+                try:
+                    if exc.code != 500 or attempt == 2:
+                        raise
+                    try:
+                        envelope = json.loads(exc.read(4096))
+                    except (ValueError, RecursionError):
+                        raise exc from None
+                    error = envelope.get("error") if isinstance(envelope, dict) else None
+                    if not (isinstance(error, dict) and error.get("code") == "internal"
+                            and isinstance(error.get("message"), str)
+                            and error["message"].startswith("guest HTTP proxy: ")):
+                        raise
+                finally:
+                    exc.close()
+                print(f"vm={vm} owner GET proxy HTTP 500, retry {attempt + 1}/2", flush=True)
+                time.sleep(0.4)
         require(b"George Franklin" in body and f">{city}<".encode() in body, "unexpected H2 row")
         print(f"vm={vm} H2 city={city}")
 
