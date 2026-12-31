@@ -8,7 +8,11 @@ firmware and reboot. If neither flag appears, the host is not usable
 as a KVM backend — develop on the mock backend instead. See
 [KVM host setup](kvm-host.md).
 
-## CLI errors with `unknown_vm` or `unknown_snapshot`
+## Resource lookup returns HTTP 404
+
+A `not_found` response can indicate an inaccessible or missing resource.
+Check the selected organization and the resource ID. Older releases may
+return `unknown_vm`, `unknown_snapshot` or an ownership-related 403.
 
 The control-plane ids are scoped to the live server. A restart of the
 control plane without a persisted state store loses the in-memory
@@ -56,8 +60,9 @@ not before. See [Benchmarking](benchmarking.md).
 
 ## Operator reconciliation does not update a workload
 
-The operator is **unreleased** on tags; install from `main` until it
-ships in a tag. Confirm the CRDs are installed
+The operator now lives in the sibling repository
+[ip888/rust-nano-vm-k8s](https://github.com/ip888/rust-nano-vm-k8s); build
+it from there. Confirm the CRDs are installed
 (`kubectl get crd nanovmdeployments.nanovm.app`) and the operator
 Deployment is `Available`. Logs live in
 `kubectl logs -n <ns> deploy/nanovm-operator`.

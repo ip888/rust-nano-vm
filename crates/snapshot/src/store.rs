@@ -136,6 +136,26 @@ pub trait SnapshotStore: Send + Sync + std::fmt::Debug {
     /// Human-readable identifier for log lines / dashboards
     /// (`"file:///.../snapshots"`, `"s3://bucket/"`).
     fn display(&self) -> String;
+
+    /// Total number of bytes retained by `snap_id` in this store,
+    /// summed across every artifact in its snapshot directory /
+    /// prefix (manifest + backing file + sidecars).
+    ///
+    /// The sum excludes backend-internal bookkeeping (completion
+    /// markers, staging directories), so the result is comparable
+    /// across `FsSnapshotStore` and `S3SnapshotStore` for the same
+    /// payload. Values exclude store-level overheads (block padding,
+    /// erasure coding, replication) that the backend does not report.
+    ///
+    /// Returns `Err(StoreError::NotFound)` for any snapshot that is
+    /// not committed — missing, partially uploaded, or in-flight.
+    /// This invariant is load-bearing for the per-org byte-level
+    /// storage cap: an admission check must never pre-charge an
+    /// upload that has not yet committed.
+    ///
+    /// Used by the control plane to enforce per-org byte-level
+    /// storage caps on admission to `POST /v1/vms/:id/snapshot`.
+    fn size_bytes(&self, snap_id: SnapshotIdNum) -> Result<u64, StoreError>;
 }
 
 /// Built-in [`SnapshotStore`] backed by a local directory.
@@ -337,6 +357,27 @@ impl SnapshotStore for FsSnapshotStore {
 
     fn display(&self) -> String {
         format!("file://{}", self.root.display())
+    }
+
+    fn size_bytes(&self, snap_id: SnapshotIdNum) -> Result<u64, StoreError> {
+        let dir = self.snap_dir(snap_id);
+        if !dir.exists() || !is_committed_snapshot_dir(&dir) {
+            return Err(StoreError::NotFound(snap_id));
+        }
+        let mut total: u64 = 0;
+        for entry in fs::read_dir(&dir)? {
+            let entry = entry?;
+            if !entry.file_type()?.is_file() {
+                continue;
+            }
+            // Skip the completion marker — it's a bookkeeping
+            // artifact that isn't part of the snapshot payload.
+            if entry.file_name() == std::ffi::OsStr::new(FS_COMPLETION_MARKER) {
+                continue;
+            }
+            total = total.saturating_add(entry.metadata()?.len());
+        }
+        Ok(total)
     }
 }
 
@@ -875,5 +916,52 @@ mod tests {
     fn fs_store_display_is_file_uri() {
         let store = FsSnapshotStore::new("/var/lib/nanovm/snapshots");
         assert_eq!(store.display(), "file:///var/lib/nanovm/snapshots");
+    }
+
+    #[test]
+    fn fs_store_size_bytes_sums_snapshot_artifacts() {
+        let root = tmp_dir("size");
+        let store = FsSnapshotStore::new(&root);
+        let src = tmp_dir("size-src");
+        make_src_snapshot(&src, 11);
+        store.put(11, &src).unwrap();
+
+        // make_src_snapshot writes: a manifest, a 4 KiB backing file,
+        // a 12-byte vcpu-0.json and a 12-byte machine.json. Rather
+        // than hard-code the manifest's size (which depends on the
+        // serializer), assert the size is >= the known bytes and
+        // within a sanity-sized upper bound.
+        let total = store.size_bytes(11).expect("size");
+        assert!(total >= 4096 + 12 + 12, "total = {total}");
+        assert!(
+            total < 64 * 1024,
+            "sanity upper bound (manifest got huge?): {total}"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&src);
+    }
+
+    #[test]
+    fn fs_store_size_bytes_returns_not_found_for_missing_snapshot() {
+        let root = tmp_dir("size-missing");
+        let store = FsSnapshotStore::new(&root);
+        let err = store.size_bytes(999).expect_err("missing");
+        assert!(matches!(err, StoreError::NotFound(999)), "got {err:?}");
+    }
+
+    #[test]
+    fn fs_store_size_bytes_treats_uncommitted_snap_dir_as_missing() {
+        // An on-disk `snap-<id>/` with neither the completion marker
+        // nor a readable manifest is an aborted stage: admission
+        // must not charge the org for it.
+        let root = tmp_dir("size-uncommitted");
+        let store = FsSnapshotStore::new(&root);
+        let dir = root.join("snap-77");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("stray.bin"), b"\x00\x01\x02\x03").unwrap();
+        let err = store.size_bytes(77).expect_err("uncommitted");
+        assert!(matches!(err, StoreError::NotFound(77)), "got {err:?}");
+        let _ = fs::remove_dir_all(&root);
     }
 }

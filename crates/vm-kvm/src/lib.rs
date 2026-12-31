@@ -14,14 +14,24 @@
 
 #![warn(missing_docs)]
 
+/// Device-free AArch64 boot planning. No ARM guest execution is enabled.
+pub mod aarch64;
+
 #[cfg(feature = "kvm")]
 mod cgroups;
 #[cfg(feature = "kvm")]
 mod seccomp;
 #[cfg(feature = "kvm")]
+mod timing;
+#[cfg(feature = "kvm")]
 mod virtio_net_dev;
 #[cfg(feature = "kvm")]
-mod vmstate;
+mod x86_64;
+#[cfg(feature = "kvm")]
+use x86_64::{
+    vmstate, KvmBootPlan, PAGE_SIZE, SERIAL_PORT_BASE, VSOCK_MMIO_BASE, VSOCK_MMIO_IRQ,
+    VSOCK_MMIO_SIZE,
+};
 
 // Public re-export so integration tests (and downstream callers that
 // want to install the sandbox before opening /dev/kvm themselves)
@@ -54,33 +64,20 @@ use std::mem;
 #[cfg(feature = "kvm")]
 use std::path::{Path, PathBuf};
 #[cfg(feature = "kvm")]
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 #[cfg(feature = "kvm")]
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 #[cfg(feature = "kvm")]
 use std::thread::{self, JoinHandle};
 
 #[cfg(feature = "kvm")]
-use kvm_bindings::{
-    kvm_fpu, kvm_pit_config, kvm_regs, kvm_segment, kvm_sregs, kvm_userspace_memory_region,
-    KVM_MAX_CPUID_ENTRIES, KVM_PIT_SPEAKER_DUMMY,
-};
+use kvm_bindings::kvm_userspace_memory_region;
 #[cfg(feature = "kvm")]
 use kvm_ioctls::{Kvm, VcpuExit, VcpuFd, VmFd};
 #[cfg(feature = "kvm")]
 use libc::{c_int, c_void, siginfo_t, EINTR};
 #[cfg(feature = "kvm")]
-use linux_loader::cmdline::Cmdline;
-#[cfg(feature = "kvm")]
-use linux_loader::configurator::linux::LinuxBootConfigurator;
-#[cfg(feature = "kvm")]
-use linux_loader::configurator::{BootConfigurator, BootParams};
-#[cfg(feature = "kvm")]
-use linux_loader::loader::bootparam::{boot_params, setup_header};
-#[cfg(feature = "kvm")]
-use linux_loader::loader::{load_cmdline, BzImage, KernelLoader};
-#[cfg(feature = "kvm")]
-use snapshot::{BackingFileHeader, Manifest, BACKING_HDR_LEN, MEMORY_DATA_OFFSET};
+use snapshot::{Architecture, BackingFileHeader, Manifest, BACKING_HDR_LEN, MEMORY_DATA_OFFSET};
 #[cfg(feature = "kvm")]
 use vm_memory::mmap::MmapRegion;
 #[cfg(feature = "kvm")]
@@ -143,6 +140,85 @@ struct NetworkSnapshot {
 
 #[cfg(feature = "kvm")]
 const NETWORK_SNAPSHOT_FILE: &str = "network.json";
+
+/// Rewrite a snapshot-sourced `VmConfig` into one safe to start a
+/// fork from.
+///
+/// Called at the top of [`KvmHypervisor::restore`] (and exercised
+/// directly by unit tests, which cannot bring up a real KVM VM).
+///
+/// Three independent concerns:
+///
+/// 1. **Fresh `sandbox_id`.** Each restore creates a new VM. Two
+///    forks of one snapshot must not share the id, otherwise both
+///    would target the same `nvt-<id>` TAP (second attach fails or
+///    both drain one RX queue) and the same nft table — including
+///    its bandwidth and per-tenant connection limits. Regenerated
+///    only when the source carried an id (keeps the non-Tap path
+///    unchanged).
+/// 2. **Policy from the owning customer, not the snapshot.** A
+///    serialized `GuestNetworkPolicy` from the snapshot may be
+///    stale, or (for an import-from-another-tenant case) hostile.
+///    Reset to default-deny here; the control plane re-applies the
+///    customer's current policy to the host nft ruleset on its
+///    side.
+/// 3. **Port forwards get fresh host ports.** Existing behaviour,
+///    kept — zeroing lets the hypervisor allocate.
+pub fn rewrite_config_for_fork_restore(config: &mut vm_core::VmConfig) {
+    for forward in &mut config.port_forwards {
+        forward.host_port = 0;
+    }
+    if config.sandbox_id.is_some() {
+        config.sandbox_id = Some(vm_core::host_netsetup::new_sandbox_id());
+    }
+    config.network_policy = vm_core::GuestNetworkPolicy::default();
+}
+
+/// G4 fork-entropy preflight (PR 429).
+///
+/// Refuses a fork restore when the caller asks for the post-fork
+/// entropy seal (`VmConfig::require_fork_entropy_seal = true`, the
+/// default) but the VM has no vsock channel to the guest-agent.
+/// Same check for the userspace fork-hook gate
+/// (`VmConfig::expect_fork_hook = true`), which also runs its wait
+/// over vsock. Pure function, `/dev/kvm`-free so the rule is
+/// unit-testable; `restore()` applies it before spawning the vCPU.
+#[cfg(any(feature = "kvm", test))]
+pub(crate) fn require_fork_entropy_seal_preflight(
+    seal_required: bool,
+    expect_fork_hook: bool,
+    vsock_present: bool,
+) -> vm_core::VmResult<()> {
+    if seal_required && !vsock_present {
+        return Err(vm_core::VmError::Backend(
+            "vm-kvm: post-fork entropy seal required, but this \
+             snapshot/VM has no vsock channel to the guest-agent \
+             (VmConfig::vsock_cid is None). Set VmConfig::vsock_cid \
+             to a non-zero CID so the host can reach the guest-agent \
+             over vsock and swap /dev/urandom + fork_id on every \
+             fork, or set VmConfig::require_fork_entropy_seal = false \
+             to explicitly accept running tenant code without a fresh \
+             CRNG (lab harnesses only; this is unsafe for \
+             multi-tenant production)."
+                .into(),
+        ));
+    }
+    if expect_fork_hook && !vsock_present {
+        return Err(vm_core::VmError::Backend(
+            "vm-kvm: userspace fork-hook gate requested \
+             (VmConfig::expect_fork_hook = true), but this snapshot/VM \
+             has no vsock channel to the guest-agent \
+             (VmConfig::vsock_cid is None). The gate's \
+             WaitForForkHookDone RPC cannot be delivered without a \
+             vsock backend. Set VmConfig::vsock_cid to a non-zero CID, \
+             or set VmConfig::expect_fork_hook = false to explicitly \
+             accept running tenant code without a userspace PRNG \
+             reseed confirmation."
+                .into(),
+        ));
+    }
+    Ok(())
+}
 #[cfg(feature = "kvm")]
 const VSOCK_SNAPSHOT_FILE: &str = "vsock.json";
 #[cfg(feature = "kvm")]
@@ -163,32 +239,62 @@ fn hard_link_or_copy(src: &Path, dst: &Path) -> std::io::Result<()> {
 }
 
 #[cfg(feature = "kvm")]
-fn validate_adoptable_snapshot(dir: &Path, manifest: &Manifest) -> VmResult<()> {
+fn validate_platform(manifest: &Manifest) -> VmResult<()> {
+    let arch = manifest
+        .guest_architecture()
+        .map_err(|e| VmError::Backend(format!("snapshot platform: {e}")))?;
+    if arch != Architecture::X86_64 {
+        return Err(VmError::Unsupported(
+            "x86_64 KVM cannot restore a foreign snapshot architecture",
+        ));
+    }
+    if manifest.vcpu_count != 1
+        || manifest.page_size != PAGE_SIZE as u32
+        || manifest.memory_bytes == 0
+        || !manifest.memory_bytes.is_multiple_of(PAGE_SIZE)
+        || manifest.memory_bytes > isize::MAX as u64
+    {
+        return Err(VmError::Unsupported(
+            "incompatible x86_64 snapshot geometry",
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(feature = "kvm")]
+fn open_snapshot_memory(dir: &Path, manifest: &Manifest) -> VmResult<File> {
+    validate_platform(manifest)?;
     let mut backing = File::open(manifest.backing_file_path(dir))
-        .map_err(|e| VmError::Backend(format!("vm-kvm: adopt: open memory backing: {e}")))?;
+        .map_err(|e| VmError::Backend(format!("vm-kvm: open memory backing: {e}")))?;
     let mut bytes = [0_u8; BACKING_HDR_LEN];
     backing
         .read_exact(&mut bytes)
-        .map_err(|e| VmError::Backend(format!("vm-kvm: adopt: read memory header: {e}")))?;
+        .map_err(|e| VmError::Backend(format!("vm-kvm: read memory header: {e}")))?;
     let header = BackingFileHeader::from_bytes(&bytes)
-        .map_err(|e| VmError::Backend(format!("vm-kvm: adopt: invalid memory header: {e}")))?;
+        .map_err(|e| VmError::Backend(format!("vm-kvm: invalid memory header: {e}")))?;
     if header.memory_bytes != manifest.memory_bytes || header.page_size != manifest.page_size {
         return Err(VmError::Backend(
-            "vm-kvm: adopt: memory header disagrees with manifest".to_owned(),
+            "vm-kvm: memory header disagrees with manifest".to_owned(),
         ));
     }
     let required_len = MEMORY_DATA_OFFSET
         .checked_add(manifest.memory_bytes)
-        .ok_or_else(|| VmError::Backend("vm-kvm: adopt: backing length overflow".to_owned()))?;
+        .ok_or_else(|| VmError::Backend("vm-kvm: backing length overflow".to_owned()))?;
     let actual_len = backing
         .metadata()
-        .map_err(|e| VmError::Backend(format!("vm-kvm: adopt: memory metadata: {e}")))?
+        .map_err(|e| VmError::Backend(format!("vm-kvm: memory metadata: {e}")))?
         .len();
     if actual_len < required_len {
         return Err(VmError::Backend(format!(
-            "vm-kvm: adopt: memory backing is truncated (have {actual_len}, need {required_len})"
+            "vm-kvm: memory backing is truncated (have {actual_len}, need {required_len})"
         )));
     }
+    Ok(backing)
+}
+
+#[cfg(feature = "kvm")]
+fn validate_adoptable_snapshot(dir: &Path, manifest: &Manifest) -> VmResult<()> {
+    open_snapshot_memory(dir, manifest)?;
     vmstate::VcpuState::read_from_dir(dir)?;
     vmstate::MachineState::read_from_dir(dir)?;
     Ok(())
@@ -306,6 +412,59 @@ struct VsockBackend {
     /// streaming exec needs an *owned* guard outliving the borrow
     /// of `&backend` — see [`RpcGuard`].
     rpc_in_flight: Arc<std::sync::atomic::AtomicBool>,
+    /// Monotonic "something changed" tick bumped every time a device
+    /// cycle completes (inbound bytes landed or the agent connected).
+    /// RPC drain / connect loops snapshot the tick, check their own
+    /// predicate, and park on the condvar until the tick advances or
+    /// their deadline fires — replacing the previous 20 ms / 50 ms
+    /// `thread::sleep` poll loops.
+    event: Arc<(Mutex<u64>, Condvar)>,
+}
+
+#[cfg(feature = "kvm")]
+impl VsockBackend {
+    /// Snapshot the event tick. Pair with [`wait_for_event`] to park
+    /// a reader until a device cycle advances it, without missing the
+    /// edge that might have landed between the check and the wait.
+    fn event_tick(&self) -> u64 {
+        *self
+            .event
+            .0
+            .lock()
+            .expect("vm-kvm: vsock event mutex poisoned")
+    }
+
+    /// Park the caller until the event tick advances past `since`, or
+    /// `timeout` expires. Returns the tick observed on wake. A spurious
+    /// return with the same tick is possible (treat it like a timeout
+    /// — the caller re-checks its own predicate).
+    fn wait_for_event(&self, since: u64, timeout: std::time::Duration) -> u64 {
+        let g = self
+            .event
+            .0
+            .lock()
+            .expect("vm-kvm: vsock event mutex poisoned");
+        let (g, _) = self
+            .event
+            .1
+            .wait_timeout_while(g, timeout, |tick| *tick == since)
+            .expect("vm-kvm: vsock event mutex poisoned");
+        *g
+    }
+
+    /// Bump the tick and wake every parked RPC reader. Called after a
+    /// device cycle (`VsockDevice::process`) that may have completed a
+    /// buffer the host cares about — queue kick from the guest,
+    /// host-side send, pending TRANSPORT_RESET delivery, etc.
+    fn signal_event(&self) {
+        let mut g = self
+            .event
+            .0
+            .lock()
+            .expect("vm-kvm: vsock event mutex poisoned");
+        *g = g.wrapping_add(1);
+        self.event.1.notify_all();
+    }
 }
 
 /// Owned guard for the per-vsock RPC gate. Spin-polls
@@ -384,12 +543,25 @@ impl VsockBackend {
         }
         // The guest kicked a queue — run the device against guest memory.
         let mem = GuestRamMem(&self.guest_mem);
-        match device.process(&mem) {
+        let outcome = device.process(&mem);
+        drop(device);
+        match outcome {
             Ok(true) => {
-                drop(device);
+                // A buffer completed on at least one ring: wake any
+                // parked RPC reader and inject the IRQ.
+                self.signal_event();
                 self.pulse_irq()?;
             }
-            Ok(false) => {}
+            Ok(false) => {
+                // Even a "no buffer completed" cycle may have latched
+                // state the RPC reader cares about (agent connection
+                // transitioning to established, for example — the
+                // connection handshake goes through the control queue
+                // without producing a payload buffer). Bumping the
+                // tick here is cheap and keeps the `wait_for_event`
+                // path tight.
+                self.signal_event();
+            }
             Err(e) => eprintln!("vm-kvm: vsock device process error: {e}"),
         }
         Ok(())
@@ -417,6 +589,7 @@ impl VsockBackend {
             .map_err(|e| VmError::Backend(format!("vm-kvm: vsock process during send: {e}")))?;
         drop(device);
         if completed {
+            self.signal_event();
             self.pulse_irq()?;
         }
         Ok(())
@@ -468,15 +641,17 @@ fn exec_over_vsock(backend: &VsockBackend, req: GuestExecRequest) -> VmResult<Gu
     // 1. Wait for the guest agent to connect out to our listener.
     let connect_deadline = Instant::now() + Duration::from_secs(15);
     let conn = loop {
+        let tick = backend.event_tick();
         if let Some(c) = backend.established_connection() {
             break c;
         }
-        if Instant::now() >= connect_deadline {
+        let remaining = connect_deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
             return Err(VmError::Backend(
                 "vm-kvm: guest agent did not connect over vsock within 15s".into(),
             ));
         }
-        std::thread::sleep(Duration::from_millis(50));
+        backend.wait_for_event(tick, remaining.min(Duration::from_millis(250)));
     };
 
     // 2. Encode and send the one-shot Exec request.
@@ -507,16 +682,18 @@ fn exec_over_vsock(backend: &VsockBackend, req: GuestExecRequest) -> VmResult<Gu
     let reply_deadline = Instant::now() + reply_timeout;
     let mut buf = Vec::new();
     loop {
+        let tick = backend.event_tick();
         backend.drain_inbound(&mut buf);
         match proto::frame::decode_response(&buf) {
             Ok((resp, _consumed)) => return response_to_exec_result(resp),
             Err(e) if e.is_incomplete() => {
-                if Instant::now() >= reply_deadline {
+                let remaining = reply_deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
                     return Err(VmError::Backend(
                         "vm-kvm: timed out waiting for the agent's exec response".into(),
                     ));
                 }
-                std::thread::sleep(Duration::from_millis(20));
+                backend.wait_for_event(tick, remaining.min(Duration::from_millis(250)));
             }
             Err(e) => {
                 return Err(VmError::Backend(format!(
@@ -577,15 +754,24 @@ fn rpc_oneshot(
 
     let connect_deadline = Instant::now() + Duration::from_secs(15);
     let conn = loop {
+        // Snapshot before the check so a device cycle that lands
+        // between the check and the park still wakes us.
+        let tick = backend.event_tick();
         if let Some(c) = backend.established_connection() {
             break c;
         }
-        if Instant::now() >= connect_deadline {
+        let remaining = connect_deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
             return Err(VmError::Backend(
                 "vm-kvm: guest agent did not connect over vsock within 15s".into(),
             ));
         }
-        std::thread::sleep(Duration::from_millis(50));
+        // Cap the park slice so a lost/missed signal cannot leave us
+        // sleeping past the deadline. 250 ms is large enough that a
+        // steady-state wait is driven by `signal_event`, not by the
+        // slice, and small enough that a lost edge costs at most
+        // 250 ms rather than 15 s.
+        backend.wait_for_event(tick, remaining.min(Duration::from_millis(250)));
     };
 
     let request = proto::Request {
@@ -601,16 +787,18 @@ fn rpc_oneshot(
     let reply_deadline = Instant::now() + timeout;
     let mut buf = Vec::new();
     loop {
+        let tick = backend.event_tick();
         backend.drain_inbound(&mut buf);
         match proto::frame::decode_response(&buf) {
             Ok((resp, _consumed)) => return rpc_response_body(resp),
             Err(e) if e.is_incomplete() => {
-                if Instant::now() >= reply_deadline {
+                let remaining = reply_deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
                     return Err(VmError::Backend(
                         "vm-kvm: timed out waiting for the agent's rpc response".into(),
                     ));
                 }
-                std::thread::sleep(Duration::from_millis(20));
+                backend.wait_for_event(tick, remaining.min(Duration::from_millis(250)));
             }
             Err(e) => {
                 return Err(VmError::Backend(format!(
@@ -659,8 +847,10 @@ fn rpc_response_body(resp: proto::Response) -> VmResult<proto::ResponseBody> {
 fn post_fork_reseed(backend: &VsockBackend, fork_id: &str) -> VmResult<u64> {
     use std::time::Duration;
 
+    let mut timing = timing::Timing::start("reseed");
     let mut seed = [0u8; 32];
     read_host_entropy(&mut seed)?;
+    timing.mark("entropy_read");
 
     let body = rpc_oneshot(
         backend,
@@ -669,34 +859,109 @@ fn post_fork_reseed(backend: &VsockBackend, fork_id: &str) -> VmResult<u64> {
         },
         Duration::from_secs(5),
     )?;
+    timing.mark("reseed_rpc");
     let expected = seed.len() as u64;
-    let bytes = match body {
-        proto::ResponseBody::EntropyMixed { bytes } if bytes == expected => bytes,
-        proto::ResponseBody::EntropyMixed { bytes } => {
-            return Err(VmError::Backend(format!(
-                "vm-kvm: reseed_entropy mixed {bytes} bytes but sent {expected}"
-            )))
+    let notify = fork_notification(body, expected, fork_id)?;
+    let body = rpc_oneshot(backend, notify, Duration::from_secs(5))?;
+    match body {
+        proto::ResponseBody::ForkNotified => {
+            timing.mark("notify_fork_rpc");
+            timing.finish();
+            Ok(expected)
         }
+        other => Err(VmError::Backend(format!(
+            "vm-kvm: unexpected notify_fork response: {other:?}"
+        ))),
+    }
+}
+
+#[cfg(feature = "kvm")]
+fn fork_notification(
+    body: proto::ResponseBody,
+    expected: u64,
+    id: &str,
+) -> VmResult<proto::RequestBody> {
+    use proto::{RequestBody, ResponseBody};
+    let (bytes, needs_clock) = match body {
+        ResponseBody::EntropyMixed { bytes } => (bytes, false),
+        ResponseBody::EntropyMixedNeedsClock { bytes } => (bytes, true),
         other => {
             return Err(VmError::Backend(format!(
                 "vm-kvm: unexpected reseed_entropy response: {other:?}"
             )))
         }
     };
+    if bytes != expected {
+        return Err(VmError::Backend(format!(
+            "vm-kvm: reseed_entropy mixed {bytes} bytes but sent {expected}"
+        )));
+    }
+    let fork_id = id.to_string();
+    if !needs_clock {
+        return Ok(RequestBody::NotifyFork { fork_id });
+    }
+    let unix_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|e| VmError::Backend(format!("host wall clock: {e}")))?
+        .as_millis()
+        .try_into()
+        .map_err(|_| VmError::Backend("host time overflow".into()))?;
+    Ok(RequestBody::NotifyForkAt { fork_id, unix_ms })
+}
+
+/// Block on the guest-agent until the userspace fork hook has
+/// written its "reseed done" ack for `fork_id`, or until
+/// `timeout` elapses. Returns the number of bytes in the reply
+/// payload (zero for `ForkHookDone`, kept for symmetry with
+/// [`post_fork_reseed`]).
+///
+/// See `docs/fork-entropy-design.md` §7 for the full gate design
+/// and `RequestBody::WaitForForkHookDone` for the on-wire shape.
+/// The host passes `timeout` as the agent's `timeout_ms` and waits
+/// an extra 500 ms on its own RPC read, so the agent's reply
+/// (success or `Timeout` RpcError) arrives before the host-side
+/// deadline fires. The agent caps `timeout_ms` at 60 s internally,
+/// so for very long host timeouts the agent's own timeout fires
+/// first, surfaces here, and `restore()` fails closed.
+#[cfg(feature = "kvm")]
+fn wait_for_fork_hook(
+    backend: &VsockBackend,
+    fork_id: &str,
+    timeout: std::time::Duration,
+) -> VmResult<()> {
+    use std::time::Duration;
+
+    // Host-side RPC timeout sits a little past the agent's
+    // deadline, so the agent's own reply (success or Timeout
+    // RpcError) arrives before the host-side read deadline
+    // fires. `saturating_add` to defeat a pathological
+    // Duration::MAX in `fork_hook_timeout`.
+    let host_timeout = timeout.saturating_add(Duration::from_millis(500));
+    let timeout_ms = u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX);
 
     let body = rpc_oneshot(
         backend,
-        proto::RequestBody::NotifyFork {
+        proto::RequestBody::WaitForForkHookDone {
             fork_id: fork_id.to_string(),
+            timeout_ms,
         },
-        Duration::from_secs(5),
+        host_timeout,
     )?;
     match body {
-        proto::ResponseBody::ForkNotified => Ok(bytes),
+        proto::ResponseBody::ForkHookDone => Ok(()),
         other => Err(VmError::Backend(format!(
-            "vm-kvm: unexpected notify_fork response: {other:?}"
+            "vm-kvm: unexpected wait_for_fork_hook_done response: {other:?}"
         ))),
     }
+}
+
+/// A new fleet worker starts its own VmId counter. Never use that counter
+/// as an acknowledgment token, especially when snapshotting a restored VM.
+#[cfg(feature = "kvm")]
+fn new_fork_id() -> VmResult<String> {
+    let mut bytes = [0u8; 16];
+    read_host_entropy(&mut bytes)?;
+    Ok(format!("nanovm-fork-{:032x}", u128::from_be_bytes(bytes)))
 }
 
 /// Read N bytes from host `/dev/urandom`. Uses the file interface
@@ -809,10 +1074,13 @@ impl vm_core::ExecStream for KvmExecStream {
                 }
                 Err(e) if e.is_incomplete() => {
                     // Need more bytes — drain whatever the vCPU
-                    // thread has pushed, then sleep briefly so we
-                    // don't spin the CPU.
+                    // thread has pushed, then park until it signals
+                    // more inbound data (or 250 ms, whichever first,
+                    // in case an edge was lost).
+                    let tick = self.backend.event_tick();
                     self.backend.drain_inbound(&mut self.buf);
-                    std::thread::sleep(Duration::from_millis(20));
+                    self.backend
+                        .wait_for_event(tick, Duration::from_millis(250));
                 }
                 Err(e) => {
                     self.done = true;
@@ -840,15 +1108,17 @@ fn exec_stream_over_vsock(
 
     let connect_deadline = Instant::now() + Duration::from_secs(15);
     let conn = loop {
+        let tick = backend.event_tick();
         if let Some(c) = backend.established_connection() {
             break c;
         }
-        if Instant::now() >= connect_deadline {
+        let remaining = connect_deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
             return Err(VmError::Backend(
                 "vm-kvm: guest agent did not connect over vsock within 15s".into(),
             ));
         }
-        std::thread::sleep(Duration::from_millis(50));
+        backend.wait_for_event(tick, remaining.min(Duration::from_millis(250)));
     };
 
     // `ExecStart` doesn't carry timeout_ms — the agent treats the
@@ -927,6 +1197,13 @@ struct VcpuControl {
     pause: AtomicBool,
     slot: Mutex<PauseSlot>,
     cvar: Condvar,
+    /// Diagnostics for the fail-closed restore path. `vm_entries`
+    /// counts KVM_RUN entries; `last_exit_kind` is a small integer
+    /// recording the most recent VcpuExit variant (see the match
+    /// arms in `run_vcpu_loop`). Both are updated lock-free so a
+    /// stalled vCPU does not stop the host reading them.
+    vm_entries: AtomicU64,
+    last_exit_kind: AtomicU32,
 }
 
 /// The pause hand-off slot guarded by [`VcpuControl::slot`].
@@ -1289,87 +1566,19 @@ impl KvmHypervisor {
             .kernel
             .as_ref()
             .ok_or_else(|| VmError::Backend("vm-kvm: kernel path is required".into()))?;
-        let boot_plan = KvmBootPlan::from_config(cfg)?;
+        let mut boot_plan = KvmBootPlan::from_config(cfg)?;
+        if let Some(khz) = x86_64::vcpu_tsc_khz(&self.kvm) {
+            boot_plan.set_tsc_khz(khz)?;
+        }
         let vm_fd = Arc::new(
             self.kvm
                 .create_vm()
                 .map_err(|e| VmError::Backend(format!("create VM: {e}")))?,
         );
-        vm_fd
-            .set_tss_address(
-                usize::try_from(KVM_TSS_ADDRESS)
-                    .map_err(|_| VmError::Backend("vm-kvm: TSS address overflow".into()))?,
-            )
-            .map_err(|e| VmError::Backend(format!("set TSS address: {e}")))?;
-        let pit_config = kvm_pit_config {
-            flags: KVM_PIT_SPEAKER_DUMMY,
-            ..Default::default()
-        };
-        vm_fd
-            .create_irq_chip()
-            .map_err(|e| VmError::Backend(format!("create irqchip: {e}")))?;
-        vm_fd
-            .create_pit2(pit_config)
-            .map_err(|e| VmError::Backend(format!("create PIT: {e}")))?;
+        x86_64::configure_machine(&vm_fd)?;
         register_guest_memory(&vm_fd, &boot_plan.guest_mem)?;
 
-        let mut kernel_file = File::open(kernel)
-            .map_err(|e| VmError::Backend(format!("open kernel {}: {e}", kernel.display())))?;
-        let kernel_load = BzImage::load(
-            &boot_plan.guest_mem,
-            Some(boot_plan.kernel_load_addr),
-            &mut kernel_file,
-            Some(GuestAddress(HIMEM_START)),
-        )
-        .map_err(|e| VmError::Backend(format!("load bzImage {}: {e}", kernel.display())))?;
-        // linux-loader returns the load base in `kernel_load`; the
-        // 64-bit entry (`startup_64`) is BZIMAGE_64BIT_ENTRY_OFFSET
-        // past it. We enter the vCPU already in long mode, so jumping
-        // to the load base (offset 0 = the 32-bit `startup_32`) would
-        // decode 32-bit boot code as 64-bit instructions and triple-
-        // fault. Add the offset to land on `startup_64`.
-        let entry_point = GuestAddress(
-            kernel_load
-                .kernel_load
-                .raw_value()
-                .checked_add(BZIMAGE_64BIT_ENTRY_OFFSET)
-                .ok_or_else(|| VmError::Backend("vm-kvm: entry point overflow".into()))?,
-        );
-        // Diagnostic: surface where linux-loader placed the kernel and
-        // the computed 64-bit entry. Shown under `cargo test
-        // --nocapture`; cheap and only on the kernel-boot path.
-        eprintln!(
-            "vm-kvm: bzImage loaded — load_base={:#x} entry(startup_64)={:#x} himem={:#x}",
-            kernel_load.kernel_load.raw_value(),
-            entry_point.raw_value(),
-            HIMEM_START,
-        );
-        let cmdline_size = boot_plan.cmdline_size()?;
-        load_cmdline(
-            &boot_plan.guest_mem,
-            GuestAddress(CMDLINE_START),
-            &boot_plan.cmdline,
-        )
-        .map_err(|e| VmError::Backend(format!("load kernel cmdline: {e}")))?;
-        // Optional initramfs: load high in guest RAM and tell the
-        // kernel about it via the boot params' ramdisk fields.
-        let initrd = match cfg.initrd.as_ref() {
-            Some(path) => Some(load_initrd(&boot_plan.guest_mem, path)?),
-            None => None,
-        };
-        if let Some((addr, size)) = initrd {
-            eprintln!(
-                "vm-kvm: initramfs loaded — addr={:#x} size={size}",
-                addr.raw_value(),
-            );
-        }
-        configure_linux_boot(
-            &boot_plan.guest_mem,
-            kernel_load.setup_header,
-            GuestAddress(CMDLINE_START),
-            cmdline_size,
-            initrd,
-        )?;
+        let entry_point = x86_64::load_linux(&boot_plan, kernel, cfg)?;
 
         // virtio-MMIO vsock device. The guest discovers it via the
         // `virtio_mmio.device=` cmdline param that from_config appends
@@ -1399,6 +1608,7 @@ impl KvmHypervisor {
                 vm_fd: Arc::clone(&vm_fd),
                 irq: VSOCK_MMIO_IRQ,
                 rpc_in_flight: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                event: Arc::new((Mutex::new(0), Condvar::new())),
             }
         });
 
@@ -1438,6 +1648,62 @@ impl KvmHypervisor {
                         boot_plan.guest_mem.clone(),
                         Arc::clone(&vm_fd),
                     ))
+                }
+            }
+            vm_core::NetBackendChoice::Tap => {
+                // The Tap datapath relies on
+                // `vm_core::host_netsetup::NetworkSandbox` having
+                // already created the persistent `nvt-<id>`
+                // interface (with the nft ruleset loaded and, when
+                // requested, the tc qdisc installed) BEFORE this
+                // runtime is built. The control plane holds the
+                // sandbox handle; here we only attach a fd to the
+                // existing interface, by name.
+                //
+                // Guest networking stays OFF by default: if
+                // `sandbox_id` is `None` (misconfigured caller) or
+                // the TAP attach fails for any reason, we fall
+                // back to `Mock` with a loud warning rather than
+                // boot a guest with a routed path that has not
+                // been validated. See
+                // `docs/network-policy-kvm-validation.md`.
+                let attached = cfg.sandbox_id.as_deref().and_then(|id| {
+                    let iface = format!("nvt-{id}");
+                    match virtio_net::TapDevice::attach(&iface) {
+                        Ok(tap) => Some(tap),
+                        Err(e) => {
+                            eprintln!(
+                                "vm-kvm: NetBackendChoice::Tap: TapDevice::attach(`{iface}`) \
+                                 failed ({e}); falling back to Mock. The host-side \
+                                 NetworkSandbox for this id must exist before the VM \
+                                 runtime is built."
+                            );
+                            None
+                        }
+                    }
+                });
+                match attached {
+                    Some(tap) => Some(virtio_net_dev::NetBackend::with_tap_backend(
+                        DEFAULT_MAC,
+                        tap,
+                        boot_plan.guest_mem.clone(),
+                        Arc::clone(&vm_fd),
+                    )),
+                    None => {
+                        if cfg.sandbox_id.is_none() {
+                            eprintln!(
+                                "vm-kvm: NetBackendChoice::Tap selected but \
+                                 VmConfig.sandbox_id is None; falling back to Mock. \
+                                 The control plane must generate a sandbox_id for \
+                                 every Tap VM — a customer-chosen id is never valid."
+                            );
+                        }
+                        Some(virtio_net_dev::NetBackend::with_mock_backend(
+                            DEFAULT_MAC,
+                            boot_plan.guest_mem.clone(),
+                            Arc::clone(&vm_fd),
+                        ))
+                    }
                 }
             }
         };
@@ -1539,9 +1805,9 @@ impl KvmHypervisor {
             .create_vcpu(0)
             .map_err(|e| VmError::Backend(format!("create vCPU for {id}: {e}")))?;
         if runtime.real_mode {
-            configure_boot_vcpu_realmode(&self.kvm, &mut vcpu, runtime.entry_point)?;
+            x86_64::configure_boot_vcpu_realmode(&self.kvm, &mut vcpu, runtime.entry_point)?;
         } else {
-            configure_boot_vcpu(
+            x86_64::configure_boot_vcpu(
                 &self.kvm,
                 &mut vcpu,
                 &runtime.boot_plan.guest_mem,
@@ -1644,6 +1910,20 @@ impl KvmHypervisor {
     /// releases the KVM fds, the vsock `Arc`, and any `PortProxy`
     /// listeners the restore registered — the parameter is
     /// load-bearing, not unused.
+    /// Copy the tail of `runtime.serial_output` into a bounded buffer.
+    /// Called before `shutdown_runtime` on fail-closed paths, so the
+    /// error surface carries whatever the guest managed to print.
+    fn drain_serial_tail(runtime: &KvmVmRuntime, max_bytes: usize) -> Vec<u8> {
+        let Ok(buf) = runtime.serial_output.lock() else {
+            return Vec::new();
+        };
+        if buf.len() <= max_bytes {
+            buf.clone()
+        } else {
+            buf[buf.len() - max_bytes..].to_vec()
+        }
+    }
+
     fn shutdown_runtime(thread: KvmVcpuThread, runtime: KvmVmRuntime, kick_signal: c_int) {
         thread.control.stop.store(true, Ordering::SeqCst);
         thread.control.cvar.notify_all();
@@ -1657,12 +1937,28 @@ impl KvmHypervisor {
         drop(runtime);
     }
 
-    /// On-disk directory for a snapshot id, under the process temp dir.
+    /// On-disk directory for a snapshot id.
+    ///
+    /// `$NANOVM_SNAPSHOT_DIR` wins when set (the control plane sets it
+    /// explicitly through `nanovm-fleet`). Otherwise the default is
+    /// `$XDG_STATE_HOME/nanovm/snapshots` falling back to
+    /// `$HOME/.local/state/nanovm/snapshots`. When neither `$XDG_STATE_HOME`
+    /// nor `$HOME` is set, falls back to
+    /// `std::env::temp_dir()/nanovm/snapshots` (usually
+    /// `/tmp/nanovm/snapshots`). The old `/tmp/nanovm-snapshots` single
+    /// shared directory was dropped: on modern Linux `/tmp` is usually
+    /// tmpfs and blows its RAM-backed quota writing a multi-GiB VM memory
+    /// snapshot (see the 2026-12-26 laptop run of
+    /// `nanovm-jvm-bench --memory-mib 2048`).
     fn snapshot_dir(&self, id: SnapshotId) -> PathBuf {
-        std::env::var_os("NANOVM_SNAPSHOT_DIR")
+        if let Some(dir) = std::env::var_os("NANOVM_SNAPSHOT_DIR") {
+            return PathBuf::from(dir).join(id.0.to_string());
+        }
+        let base = std::env::var_os("XDG_STATE_HOME")
             .map(PathBuf::from)
-            .unwrap_or_else(|| std::env::temp_dir().join("nanovm-snapshots"))
-            .join(id.0.to_string())
+            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/state")))
+            .unwrap_or_else(std::env::temp_dir);
+        base.join("nanovm/snapshots").join(id.0.to_string())
     }
 
     fn read_network_snapshot(dir: &Path) -> VmResult<Option<NetworkSnapshot>> {
@@ -1758,58 +2054,19 @@ impl KvmHypervisor {
         // guest touches them, and writes go to private anonymous copies.
         // N restores of the same snapshot share the read pages via the
         // page cache — "snapshot once, fork many".
-        let guest_mem = cow_guest_memory(&manifest.backing_file_path(dir), manifest.memory_bytes)?;
+        let guest_mem = cow_guest_memory(dir, manifest)?;
         let vm_fd = Arc::new(
             self.kvm
                 .create_vm()
                 .map_err(|e| VmError::Backend(format!("create VM: {e}")))?,
         );
-        vm_fd
-            .set_tss_address(
-                usize::try_from(KVM_TSS_ADDRESS)
-                    .map_err(|_| VmError::Backend("vm-kvm: TSS address overflow".into()))?,
-            )
-            .map_err(|e| VmError::Backend(format!("set TSS address: {e}")))?;
-        let pit_config = kvm_pit_config {
-            flags: KVM_PIT_SPEAKER_DUMMY,
-            ..Default::default()
-        };
-        vm_fd
-            .create_irq_chip()
-            .map_err(|e| VmError::Backend(format!("create irqchip: {e}")))?;
-        vm_fd
-            .create_pit2(pit_config)
-            .map_err(|e| VmError::Backend(format!("create PIT: {e}")))?;
+        x86_64::configure_machine(&vm_fd)?;
         // Guest memory is already populated via the file-backed CoW mmap
         // built above — no eager load step.
         register_guest_memory(&vm_fd, &guest_mem)?;
 
-        // Machine devices first (irqchip/PIT/clock), then the vCPU.
-        vmstate::MachineState::read_from_dir(dir)?.restore(&vm_fd)?;
-        let vcpu = vm_fd
-            .create_vcpu(0)
-            .map_err(|e| VmError::Backend(format!("create vCPU: {e}")))?;
-        let cpuid = self
-            .kvm
-            .get_supported_cpuid(KVM_MAX_CPUID_ENTRIES)
-            .map_err(|e| VmError::Backend(format!("get supported CPUID: {e}")))?;
-        vcpu.set_cpuid2(&cpuid)
-            .map_err(|e| VmError::Backend(format!("set CPUID: {e}")))?;
-        vmstate::VcpuState::read_from_dir(dir)?.restore(&vcpu)?;
-
-        let mut cmdline = Cmdline::new(KvmBootPlan::CMDLINE_CAPACITY)
-            .map_err(|e| VmError::Backend(format!("kernel cmdline capacity: {e}")))?;
-        if !manifest.kernel_cmdline.is_empty() {
-            cmdline
-                .insert_str(&manifest.kernel_cmdline)
-                .map_err(|e| VmError::Backend(format!("restore kernel cmdline: {e}")))?;
-        }
-        let boot_plan = KvmBootPlan {
-            guest_mem,
-            kernel_load_addr: GuestAddress(0),
-            initrd_load_addr: None,
-            cmdline,
-        };
+        let vcpu = x86_64::restore_cpu(&self.kvm, &vm_fd, dir)?;
+        let boot_plan = KvmBootPlan::from_snapshot(guest_mem, manifest)?;
         const DEFAULT_MAC: [u8; 6] = [0x52, 0x54, 0x00, 0x12, 0x34, 0x56];
         #[cfg(not(feature = "virtio-net-smoltcp"))]
         let net = match (cfg.net_backend, network_state) {
@@ -1852,8 +2109,17 @@ impl KvmHypervisor {
             }
             _ => (None, None, None),
         };
+        // Port forwards on the restore path are deferred: we bind
+        // and spawn proxy threads only AFTER `post_fork_reseed`
+        // succeeds, so no outside TCP can reach a tenant service
+        // (TLS terminator, auth sidecar, HTTP app) in the fork
+        // before its `/dev/urandom` has been re-seeded. The caller
+        // (`restore`) installs the real proxies after the seal
+        // succeeds; on refusal the runtime is torn down with its
+        // empty proxy list. (Reapply of PR #392 follow-up that
+        // was dropped by the squash.)
         #[cfg(feature = "virtio-net-smoltcp")]
-        let port_proxies = Self::build_port_proxies(cfg, &net_smoltcp)?;
+        let port_proxies: Vec<PortProxy> = Vec::new();
         let vsock = vsock_state
             .map(|snap| {
                 let device = virtio_vsock::VsockDevice::from_snapshot(snap)
@@ -1864,6 +2130,7 @@ impl KvmHypervisor {
                     vm_fd: Arc::clone(&vm_fd),
                     irq: VSOCK_MMIO_IRQ,
                     rpc_in_flight: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                    event: Arc::new((Mutex::new(0), Condvar::new())),
                 })
             })
             .transpose()?;
@@ -1883,153 +2150,6 @@ impl KvmHypervisor {
             port_proxies,
         };
         Ok((runtime, vcpu))
-    }
-}
-
-/// Minimal KVM boot resources that can be prepared without creating a VM.
-#[cfg(feature = "kvm")]
-#[derive(Debug)]
-#[allow(dead_code)]
-pub(crate) struct KvmBootPlan {
-    guest_mem: GuestMemoryMmap,
-    kernel_load_addr: GuestAddress,
-    initrd_load_addr: Option<GuestAddress>,
-    cmdline: Cmdline,
-}
-
-#[cfg(feature = "kvm")]
-#[allow(dead_code)]
-impl KvmBootPlan {
-    const CMDLINE_CAPACITY: usize = 4096;
-    const KERNEL_LOAD_ADDR: u64 = 0x20_0000;
-    const DEFAULT_CMDLINE: &str = "console=ttyS0 reboot=k panic=1 pci=off";
-
-    fn from_config(cfg: &VmConfig) -> VmResult<Self> {
-        let mem_size = cfg
-            .memory_mib
-            .checked_mul(1024 * 1024)
-            .ok_or_else(|| VmError::Backend("memory size overflow".into()))?;
-        let mem_len = usize::try_from(mem_size)
-            .map_err(|_| VmError::Backend(format!("memory size {mem_size} does not fit usize")))?;
-        let guest_mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), mem_len)])
-            .map_err(|e| VmError::Backend(format!("guest memory layout: {e}")))?;
-        if guest_mem.last_addr().raw_value() < Self::KERNEL_LOAD_ADDR {
-            return Err(VmError::Backend(format!(
-                "vm-kvm: guest memory must extend past kernel load address {:#x}",
-                Self::KERNEL_LOAD_ADDR,
-            )));
-        }
-        let mut cmdline = Cmdline::new(Self::CMDLINE_CAPACITY)
-            .map_err(|e| VmError::Backend(format!("kernel cmdline capacity: {e}")))?;
-        cmdline
-            .insert_str(Self::DEFAULT_CMDLINE)
-            .map_err(|e| VmError::Backend(format!("default kernel cmdline: {e}")))?;
-        if !cfg.cmdline.is_empty() {
-            cmdline
-                .insert_str(&cfg.cmdline)
-                .map_err(|e| VmError::Backend(format!("kernel cmdline: {e}")))?;
-        }
-        // Tell the guest's virtio_mmio driver where to find our vsock
-        // device. Format: <size>@<base>:<irq>. No device-tree/ACPI in
-        // this minimal boot, so this cmdline param is how the guest
-        // discovers an MMIO virtio device.
-        if cfg.vsock_cid.is_some() {
-            cmdline
-                .insert_str(format!(
-                    "virtio_mmio.device={VSOCK_MMIO_SIZE:#x}@{VSOCK_MMIO_BASE:#x}:{VSOCK_MMIO_IRQ}"
-                ))
-                .map_err(|e| VmError::Backend(format!("vsock cmdline: {e}")))?;
-        }
-
-        // virtio-net device advertisement. Unconditional for now —
-        // every KVM VM gets a NIC (see KvmVmRuntime::net construction).
-        // Guest's virtio_mmio driver scans cmdline tokens with this
-        // prefix and registers each as a separate device; the one
-        // whose DeviceID reads back as 1 (VIRTIO_ID_NET) binds to the
-        // in-tree `virtio_net` driver, exposing an `eth0` interface
-        // in guest userspace. The driver reads DRIVER_OK status after
-        // feature negotiation; sub-PR #C commit 5 adds the queue-drain
-        // + IRQ-raise paths that actually move Ethernet frames.
-        {
-            use virtio_net_dev::{NET_MMIO_BASE, NET_MMIO_IRQ, NET_MMIO_SIZE};
-            cmdline
-                .insert_str(format!(
-                    "virtio_mmio.device={NET_MMIO_SIZE:#x}@{NET_MMIO_BASE:#x}:{NET_MMIO_IRQ}"
-                ))
-                .map_err(|e| VmError::Backend(format!("virtio-net cmdline: {e}")))?;
-        }
-
-        // ------- vsock sidecar vars continue below -------
-        if cfg.vsock_cid.is_some() {
-            // The Linux init path hands unknown `key=value` cmdline
-            // tokens to PID 1 as environment variables. The guest agent
-            // reads NANOVM_AGENT_VSOCK to switch its transport from
-            // stdio to AF_VSOCK and connect to (HOST_CID, this port).
-            cmdline
-                .insert_str(format!("NANOVM_AGENT_VSOCK={VSOCK_HOST_PORT}"))
-                .map_err(|e| VmError::Backend(format!("vsock agent cmdline: {e}")))?;
-        }
-        Ok(Self {
-            guest_mem,
-            kernel_load_addr: GuestAddress(Self::KERNEL_LOAD_ADDR),
-            initrd_load_addr: None,
-            cmdline,
-        })
-    }
-
-    /// Like [`Self::from_config`] but skips the kernel-load-address
-    /// floor and the kernel cmdline plumbing. Intended for the
-    /// `flat_binary` boot mode — a hand-rolled real-mode program at
-    /// GPA 0 doesn't need either, and the floor would reject the
-    /// tiny guest sizes flat-binary tests use.
-    fn from_config_flat(cfg: &VmConfig) -> VmResult<Self> {
-        let mem_size = cfg
-            .memory_mib
-            .checked_mul(1024 * 1024)
-            .ok_or_else(|| VmError::Backend("memory size overflow".into()))?;
-        let mem_len = usize::try_from(mem_size)
-            .map_err(|_| VmError::Backend(format!("memory size {mem_size} does not fit usize")))?;
-        if mem_len == 0 {
-            return Err(VmError::Backend(
-                "vm-kvm: flat_binary mode requires memory_mib >= 1".into(),
-            ));
-        }
-        let guest_mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), mem_len)])
-            .map_err(|e| VmError::Backend(format!("guest memory layout: {e}")))?;
-        let cmdline = Cmdline::new(Self::CMDLINE_CAPACITY)
-            .map_err(|e| VmError::Backend(format!("kernel cmdline capacity: {e}")))?;
-        Ok(Self {
-            guest_mem,
-            kernel_load_addr: GuestAddress(0),
-            initrd_load_addr: None,
-            cmdline,
-        })
-    }
-
-    fn cmdline_size(&self) -> VmResult<usize> {
-        self.cmdline
-            .as_cstring()
-            .map(|cmdline| cmdline.as_bytes_with_nul().len())
-            .map_err(|e| VmError::Backend(format!("kernel cmdline CString: {e}")))
-    }
-
-    fn cmdline_string(&self) -> VmResult<String> {
-        self.cmdline
-            .as_cstring()
-            .map_err(|e| VmError::Backend(format!("kernel cmdline CString: {e}")))
-            .and_then(|cmdline| {
-                cmdline
-                    .into_string()
-                    .map_err(|e| VmError::Backend(format!("kernel cmdline UTF-8: {e}")))
-            })
-    }
-
-    fn memory_size_bytes(&self) -> u64 {
-        self.guest_mem.last_addr().raw_value() + 1
-    }
-
-    fn open_kvm() -> VmResult<Kvm> {
-        Kvm::new().map_err(|e| VmError::Backend(format!("open /dev/kvm: {e}")))
     }
 }
 
@@ -2160,7 +2280,13 @@ impl Hypervisor for KvmHypervisor {
                 // connection and queue a VIRTIO_VSOCK_EVENT_TRANSPORT_RESET
                 // for the restored guest. Listeners stay. See
                 // docs/vsock-snapshot-design.md.
-                device.drop_live_connections();
+                //
+                // Check quiescence BEFORE mutating the live device so a
+                // refused snapshot leaves the source VM untouched: if
+                // the transport has a pending host→guest notify/interrupt
+                // or the in-flight packet deques are non-empty, we return
+                // Err without evicting any connection. (Reapply of
+                // PR #392 follow-up that was dropped by the squash.)
                 if !device.is_quiescent() {
                     drop(device);
                     self.resume_vcpu(thread);
@@ -2170,6 +2296,7 @@ impl Hypervisor for KvmHypervisor {
                          device to settle first",
                     ));
                 }
+                device.drop_live_connections();
                 Some(device.snapshot())
             } else {
                 None
@@ -2184,7 +2311,8 @@ impl Hypervisor for KvmHypervisor {
                 std::fs::create_dir_all(&dir)
                     .map_err(|e| VmError::Backend(format!("vm-kvm: create snapshot dir: {e}")))?;
                 let mut manifest =
-                    Manifest::new(snap_id.0, mem_bytes, PAGE_SIZE as u32, vm.config.vcpus);
+                    Manifest::new(snap_id.0, mem_bytes, PAGE_SIZE as u32, vm.config.vcpus)
+                        .with_architecture(Architecture::X86_64);
                 manifest.created_at_unix_ms = now_unix_ms();
                 manifest.kernel_cmdline = cmdline.clone();
                 manifest
@@ -2236,6 +2364,40 @@ impl Hypervisor for KvmHypervisor {
                 Ok(())
             })();
 
+            // Source-side TRANSPORT_RESET delivery. `drop_live_connections`
+            // set `pending_transport_reset=true` on the live device and
+            // the capture a few lines up serialized that state so each
+            // restored fork can replay it under `restore()`. The source
+            // VM itself still needs the same slice to run against its
+            // own guest — otherwise the source agent stays blocked in
+            // `read()` on its now-dead vsock socket, the kernel sees no
+            // interrupt, the reconnect loop never fires, and the source
+            // appears silent on serial. Same primitive as the restore
+            // path uses for the fork.
+            if let Some(backend) = vm.runtime.vsock.as_ref() {
+                let mem = GuestRamMem(&vm.runtime.boot_plan.guest_mem);
+                let mut device = backend.lock_device();
+                if device.transport_reset_pending() {
+                    match device.process(&mem) {
+                        Ok(raised) => {
+                            drop(device);
+                            if raised {
+                                if let Err(e) = backend.pulse_irq() {
+                                    eprintln!(
+                                        "vm-kvm: WARNING pulse IRQ for source \
+                                         TRANSPORT_RESET on snapshot failed: {e}"
+                                    );
+                                }
+                            }
+                        }
+                        Err(e) => eprintln!(
+                            "vm-kvm: WARNING vsock process to deliver source \
+                             TRANSPORT_RESET on snapshot failed: {e}"
+                        ),
+                    }
+                }
+            }
+
             self.resume_vcpu(thread);
             write_result?;
 
@@ -2265,6 +2427,11 @@ impl Hypervisor for KvmHypervisor {
     }
 
     fn restore(&self, snap: SnapshotId) -> VmResult<VmHandle> {
+        // Opt-in phase timing (`NANOVM_TIMING=1`). Emits timestamps
+        // and a MajFlt delta to stderr so the laptop-side benches
+        // can grep them without a tracing subscriber. No behaviour
+        // change when the env var is unset.
+        let mut timing = timing::Timing::start("restore");
         let (dir, meta, network, source_config) = {
             let inner = self.lock_inner()?;
             let entry = inner
@@ -2280,41 +2447,107 @@ impl Hypervisor for KvmHypervisor {
         };
         let manifest = Manifest::read_from_dir(&dir)
             .map_err(|e| VmError::Backend(format!("vm-kvm: read snapshot manifest: {e}")))?;
+        validate_platform(&manifest)?;
+        if manifest.snapshot_id != snap.0
+            || manifest.memory_bytes != meta.memory_bytes
+            || manifest.page_size != meta.page_size
+            || manifest.vcpu_count != meta.vcpu_count
+        {
+            return Err(VmError::Backend(
+                "snapshot identity or geometry changed after registration".into(),
+            ));
+        }
         // Reconstruct the VM and resume it from the captured rip.
         let mut config = source_config;
         config.vcpus = meta.vcpu_count;
         config.memory_mib = meta.memory_bytes / (1024 * 1024);
         config.cmdline = meta.kernel_cmdline.clone();
-        for forward in &mut config.port_forwards {
-            forward.host_port = 0;
-        }
+        rewrite_config_for_fork_restore(&mut config);
         let vsock_state = Self::read_vsock_snapshot(&dir)?;
-        let (runtime, vcpu) =
+        // `runtime` is mutated below only under `virtio-net-smoltcp`
+        // (post-reseed `runtime.port_proxies = …`); without the feature
+        // the `mut` would read as unused, which CI's `-D warnings`
+        // treats as a hard error.
+        #[allow(unused_mut)]
+        let (mut runtime, vcpu) =
             self.restore_runtime(&manifest, &dir, &config, network, vsock_state)?;
+        timing.mark("runtime_restored");
         // If the snapshot carried a pending vsock transport-reset
         // event, deliver it into the guest's event queue NOW — before
         // the vCPU runs any guest code — so the virtio_transport
         // driver sees it the first time the guest polls. See
         // docs/vsock-snapshot-design.md.
+        // Diagnostics collected across the restore wait for the
+        // fail-closed error below. The booleans reflect the branch
+        // actually taken; `vsock_reset_irq_raised` only carries real
+        // signal when `vsock_reset_was_pending` is true.
+        let mut vsock_reset_was_pending = false;
+        let mut vsock_reset_process_ok = false;
+        let mut vsock_reset_irq_raised = false;
+        // Starts false; only set true on the branch that actually
+        // pulsed the IRQ successfully. Reading this back for diag
+        // only makes sense when `vsock_reset_irq_raised` is also
+        // true — otherwise no pulse was attempted.
+        let mut vsock_reset_irq_ok = false;
         if let Some(backend) = runtime.vsock.as_ref() {
             let mem = GuestRamMem(&runtime.boot_plan.guest_mem);
             let mut device = backend.lock_device();
             if device.transport_reset_pending() {
-                if let Err(e) = device.process(&mem) {
-                    eprintln!(
+                vsock_reset_was_pending = true;
+                match device.process(&mem) {
+                    Ok(raised) => {
+                        vsock_reset_process_ok = true;
+                        vsock_reset_irq_raised = raised;
+                        drop(device);
+                        if raised {
+                            // The event-queue completion is only
+                            // visible to the guest driver once the
+                            // KVM IRQ line pulses; without this the
+                            // restored agent would not see the end
+                            // of its session until some later kick.
+                            // (Reapply of PR #392 follow-up that was
+                            // dropped by the squash.)
+                            match backend.pulse_irq() {
+                                Ok(()) => vsock_reset_irq_ok = true,
+                                Err(e) => eprintln!(
+                                    "vm-kvm: WARNING pulse IRQ for TRANSPORT_RESET on restore failed: {e}"
+                                ),
+                            }
+                        }
+                    }
+                    Err(e) => eprintln!(
                         "vm-kvm: WARNING vsock process to deliver TRANSPORT_RESET on restore failed: {e}"
-                    );
+                    ),
                 }
             }
         }
+        // Fail-closed preflight (PR 429): if the G4 seal is required
+        // but the VM has no vsock channel to the guest-agent, refuse
+        // the restore before the vCPU is spawned. Before PR 429 the
+        // reseed was silently skipped in this configuration, even
+        // though `require_fork_entropy_seal` defaulted to `true`, so
+        // a fork briefly ran tenant code with the snapshot's stale
+        // `/dev/urandom` bytes and stale `fork_id`. Doing this check
+        // before `spawn_vcpu_thread` (rather than after it alongside
+        // the reseed-RPC failure path) means no guest code runs at
+        // all when the config is incoherent with the seal. The
+        // `require_fork_entropy_seal = false` opt-out exists for lab
+        // harnesses (unit tests, benches) that explicitly accept
+        // running tenant code without a fresh CRNG.
+        require_fork_entropy_seal_preflight(
+            config.require_fork_entropy_seal,
+            config.expect_fork_hook,
+            runtime.vsock.is_some(),
+        )?;
+        // Allocate before launching the vCPU so a host entropy error leaves
+        // no running guest. NotifyFork and WaitForForkHookDone share this id.
+        let fork_id = runtime.vsock.as_ref().map(|_| new_fork_id()).transpose()?;
         let id = VmId::next();
         let thread = self.spawn_vcpu_thread(id, vcpu, &runtime);
+        timing.mark("vcpu_spawned");
         // G4 post-fork entropy and fork-id announcement, after the
         // vCPU thread is spawned so the guest-agent has a chance to
-        // boot and connect out over vsock. Only runs on restored
-        // snapshots that carried vsock state; a snapshot without
-        // vsock leaves `runtime.vsock` None and the reseed is a
-        // no-op.
+        // boot and connect out over vsock.
         //
         // When `require_fork_entropy_seal` is set (the default for
         // every tenant VM), a reseed failure is fatal: we tear down
@@ -2323,19 +2556,107 @@ impl Hypervisor for KvmHypervisor {
         // `fork_id`. The opt-out path exists only for lab harnesses
         // (unit tests, benchmarks) that explicitly accept that
         // trade-off.
-        if let Some(backend) = runtime.vsock.clone() {
-            let fork_id = format!("nanovm-fork-{}", id.0);
-            if let Err(e) = post_fork_reseed(&backend, &fork_id) {
+        if let (Some(backend), Some(fork_id)) = (&runtime.vsock, &fork_id) {
+            if let Err(e) = post_fork_reseed(backend, fork_id) {
                 if config.require_fork_entropy_seal {
-                    // Tear down the vCPU thread + runtime before we
-                    // return; the VM was never inserted into
-                    // `inner.vms` so `destroy()` can't find it.
+                    // Snapshot whatever the forked guest printed to
+                    // serial before we tear it down, so the laptop
+                    // thread (and any post-mortem) has something to
+                    // look at: the VM is never inserted into
+                    // `inner.vms`, so `serial_output(id)` cannot read
+                    // it out after the fact. Also include a bare-bones
+                    // vCPU-progress report (entries, last exit kind)
+                    // and the TRANSPORT_RESET delivery trail so we can
+                    // tell apart "vCPU never ran" from "vCPU ran but
+                    // the reset event / its IRQ did not land".
+                    let serial_tail = Self::drain_serial_tail(&runtime, 16 * 1024);
+                    let vm_entries = thread.control.vm_entries.load(Ordering::Relaxed);
+                    let last_exit_kind = thread.control.last_exit_kind.load(Ordering::Relaxed);
+                    let established = runtime
+                        .vsock
+                        .as_ref()
+                        .map(|b| b.established_connection().is_some())
+                        .unwrap_or(false);
                     Self::shutdown_runtime(thread, runtime, self.kick_signal);
                     return Err(VmError::Backend(format!(
-                        "vm-kvm: post-fork entropy seal failed, restore aborted: {e}"
+                        "vm-kvm: post-fork entropy seal failed, restore aborted: {e}\n\
+                         --- diag ---\n\
+                         vcpu_entries={vm_entries} last_exit_kind={last_exit_kind} \
+                         (1=IoOut 2=IoIn 3=MmioRd 4=MmioWr 5=Hlt 6=Shutdown 7=Intr \
+                         8=FailEntry 9=InternalErr 10=OtherOk 11=EINTR 12=OtherErr)\n\
+                         vsock_reset_was_pending={vsock_reset_was_pending} \
+                         vsock_reset_process_ok={vsock_reset_process_ok} \
+                         vsock_reset_irq_raised={vsock_reset_irq_raised} \
+                         vsock_reset_irq_ok={vsock_reset_irq_ok} \
+                         established_connection_at_fail={established}\n\
+                         --- guest serial (last {serial_len} bytes) ---\n{serial}--- end guest serial ---",
+                        serial_len = serial_tail.len(),
+                        serial = String::from_utf8_lossy(&serial_tail),
                     )));
                 }
                 eprintln!("vm-kvm: WARNING post-fork reseed failed (opted out of seal): {e}");
+            }
+            timing.mark("reseed_done");
+        } else {
+            timing.mark("reseed_skipped");
+        }
+        // After the kernel-side reseed (above), optionally wait for
+        // the guest's userspace fork hook to confirm it has
+        // refreshed any in-process entropy pools (e.g. the JVM's
+        // `SecureRandom`). The kernel reseed closes the CRNG
+        // window; the userspace reseed closes the window where a
+        // language-level PRNG can serve pre-snapshot bytes.
+        //
+        // Gated on `cfg.expect_fork_hook`: a guest that carries
+        // no fork hook would time out on every fork. Templates
+        // and bench binaries that ship a hook flip this on at the
+        // entry point. See `docs/fork-entropy-design.md` §7.
+        if config.expect_fork_hook {
+            if let (Some(backend), Some(fork_id)) = (&runtime.vsock, &fork_id) {
+                if let Err(e) = wait_for_fork_hook(backend, fork_id, config.fork_hook_timeout) {
+                    let serial_tail = Self::drain_serial_tail(&runtime, 16 * 1024);
+                    Self::shutdown_runtime(thread, runtime, self.kick_signal);
+                    return Err(VmError::Backend(format!(
+                        "vm-kvm: fork-hook gate failed, restore aborted: {e}\n\
+                         expect_fork_hook=true fork_hook_timeout={:?} fork_id={fork_id}\n\
+                         --- guest serial (last {serial_len} bytes) ---\n{serial}--- end guest serial ---",
+                        config.fork_hook_timeout,
+                        serial_len = serial_tail.len(),
+                        serial = String::from_utf8_lossy(&serial_tail),
+                    )));
+                }
+                timing.mark("fork_hook_done");
+            } else {
+                // expect_fork_hook=true with no vsock is a
+                // producer-side bug: the guest cannot possibly
+                // ack. Fail closed rather than silently opening
+                // port-forward on stale userspace entropy.
+                Self::shutdown_runtime(thread, runtime, self.kick_signal);
+                return Err(VmError::Backend(
+                    "vm-kvm: expect_fork_hook=true but runtime.vsock is None; \
+                     a userspace fork hook cannot ack without a vsock backend"
+                        .into(),
+                ));
+            }
+        }
+        // Reseed (and, where requested, the userspace hook) has
+        // succeeded, or has been explicitly opted out of. Only
+        // now do we bind the port-forward listeners: a tenant
+        // service in the fork becomes externally reachable
+        // strictly after its `/dev/urandom` has been re-seeded
+        // and any in-process PRNG hook has refreshed, closing
+        // the window where a TLS or token service could answer
+        // with keys derived from a stale CRNG or stale
+        // `SecureRandom`. (Reapply of PR #392 follow-up that
+        // was dropped by the squash.)
+        #[cfg(feature = "virtio-net-smoltcp")]
+        {
+            match Self::build_port_proxies(&config, &runtime.net_smoltcp) {
+                Ok(proxies) => runtime.port_proxies = proxies,
+                Err(e) => {
+                    Self::shutdown_runtime(thread, runtime, self.kick_signal);
+                    return Err(e);
+                }
             }
         }
         let endpoints = Self::runtime_endpoints(&runtime);
@@ -2350,6 +2671,7 @@ impl Hypervisor for KvmHypervisor {
                 last_run_error: None,
             },
         );
+        timing.finish();
         Ok(VmHandle {
             id,
             state: VmState::Running,
@@ -2778,278 +3100,6 @@ fn register_guest_memory(vm_fd: &VmFd, guest_mem: &GuestMemoryMmap) -> VmResult<
 }
 
 #[cfg(feature = "kvm")]
-fn configure_linux_boot(
-    guest_mem: &GuestMemoryMmap,
-    setup_header: Option<setup_header>,
-    cmdline_addr: GuestAddress,
-    cmdline_size: usize,
-    initrd: Option<(GuestAddress, usize)>,
-) -> VmResult<()> {
-    let mut params = boot_params::default();
-    if let Some(header) = setup_header {
-        params.hdr = header;
-    }
-    params.hdr.type_of_loader = KERNEL_LOADER_OTHER;
-    params.hdr.boot_flag = KERNEL_BOOT_FLAG_MAGIC;
-    params.hdr.header = KERNEL_HDR_MAGIC;
-    params.hdr.kernel_alignment = KERNEL_MIN_ALIGNMENT_BYTES;
-    params.hdr.cmd_line_ptr = u32::try_from(cmdline_addr.raw_value())
-        .map_err(|_| VmError::Backend("vm-kvm: cmdline address does not fit boot params".into()))?;
-    params.hdr.cmdline_size = u32::try_from(cmdline_size)
-        .map_err(|_| VmError::Backend("vm-kvm: cmdline size does not fit boot params".into()))?;
-    if let Some((addr, size)) = initrd {
-        // The 32-bit ramdisk fields only reach 4 GiB; our guests are
-        // far smaller, and load_initrd places the image well under
-        // that, but check anyway so a future large-RAM guest fails
-        // loudly instead of truncating the pointer.
-        params.hdr.ramdisk_image = u32::try_from(addr.raw_value()).map_err(|_| {
-            VmError::Backend("vm-kvm: initrd address does not fit boot params".into())
-        })?;
-        params.hdr.ramdisk_size = u32::try_from(size)
-            .map_err(|_| VmError::Backend("vm-kvm: initrd size does not fit boot params".into()))?;
-    }
-    add_e820_entry(&mut params, 0, SYSTEM_MEM_START, E820_RAM)?;
-    add_e820_entry(
-        &mut params,
-        SYSTEM_MEM_START,
-        SYSTEM_MEM_SIZE,
-        E820_RESERVED,
-    )?;
-    let mem_end = guest_mem.last_addr().raw_value() + 1;
-    if mem_end > HIMEM_START {
-        add_e820_entry(&mut params, HIMEM_START, mem_end - HIMEM_START, E820_RAM)?;
-    }
-    LinuxBootConfigurator::write_bootparams(
-        &BootParams::new(&params, GuestAddress(ZERO_PAGE_START)),
-        guest_mem,
-    )
-    .map_err(|e| VmError::Backend(format!("write Linux boot params: {e}")))
-}
-
-#[cfg(feature = "kvm")]
-fn add_e820_entry(params: &mut boot_params, addr: u64, size: u64, mem_type: u32) -> VmResult<()> {
-    if usize::from(params.e820_entries) >= params.e820_table.len() {
-        return Err(VmError::Backend("vm-kvm: e820 table is full".into()));
-    }
-    let entry = &mut params.e820_table[usize::from(params.e820_entries)];
-    entry.addr = addr;
-    entry.size = size;
-    entry.type_ = mem_type;
-    params.e820_entries += 1;
-    Ok(())
-}
-
-/// Read an initramfs from `path` and copy it into guest RAM as high
-/// as it'll fit, page-aligned. Returns `(load_addr, size)` for the
-/// caller to stuff into the boot params' ramdisk fields.
-///
-/// Placing it high keeps it clear of the kernel image (loaded at
-/// `KERNEL_LOAD_ADDR`), the cmdline, and the zero page — all of
-/// which live low. The kernel relocates/unpacks it during early
-/// boot, so the exact address only needs to be valid RAM the kernel
-/// won't clobber before it consumes the ramdisk.
-#[cfg(feature = "kvm")]
-fn load_initrd(
-    guest_mem: &GuestMemoryMmap,
-    path: &std::path::Path,
-) -> VmResult<(GuestAddress, usize)> {
-    let bytes = std::fs::read(path)
-        .map_err(|e| VmError::Backend(format!("read initrd {}: {e}", path.display())))?;
-    let size = bytes.len();
-    if size == 0 {
-        return Err(VmError::Backend("vm-kvm: initrd is empty".into()));
-    }
-    let mem_end = guest_mem.last_addr().raw_value() + 1;
-    // Page-align the load address down from the top of RAM.
-    let raw = mem_end
-        .checked_sub(size as u64)
-        .ok_or_else(|| VmError::Backend("vm-kvm: initrd larger than guest memory".into()))?;
-    let load_addr = raw & !(PAGE_SIZE - 1);
-    if load_addr < HIMEM_START {
-        return Err(VmError::Backend(format!(
-            "vm-kvm: initrd ({size} bytes) leaves no room above himem {HIMEM_START:#x} \
-             in a {mem_end:#x}-byte guest",
-        )));
-    }
-    guest_mem
-        .write_slice(&bytes, GuestAddress(load_addr))
-        .map_err(|e| VmError::Backend(format!("write initrd into guest memory: {e}")))?;
-    Ok((GuestAddress(load_addr), size))
-}
-
-#[cfg(feature = "kvm")]
-fn configure_boot_vcpu(
-    kvm: &Kvm,
-    vcpu: &mut VcpuFd,
-    guest_mem: &GuestMemoryMmap,
-    entry_point: GuestAddress,
-) -> VmResult<()> {
-    let cpuid = kvm
-        .get_supported_cpuid(KVM_MAX_CPUID_ENTRIES)
-        .map_err(|e| VmError::Backend(format!("get supported CPUID: {e}")))?;
-    vcpu.set_cpuid2(&cpuid)
-        .map_err(|e| VmError::Backend(format!("set CPUID: {e}")))?;
-    setup_fpu(vcpu)?;
-    setup_regs(vcpu, entry_point)?;
-    setup_sregs(guest_mem, vcpu)?;
-    Ok(())
-}
-
-/// Bring up a vCPU in 16-bit real mode at `CS:base=0, selector=0,
-/// rip=entry_point`. Mirrors what the `hello_kvm` example does for
-/// the raw kvm-ioctls path, just shared through the Hypervisor
-/// trait. Skips the protected-mode / long-mode / paging setup
-/// `setup_sregs` does for kernel boots — propagating that to a
-/// hand-rolled real-mode binary would leave the vCPU unable to
-/// execute the program at GPA 0.
-#[cfg(feature = "kvm")]
-fn configure_boot_vcpu_realmode(
-    kvm: &Kvm,
-    vcpu: &mut VcpuFd,
-    entry_point: GuestAddress,
-) -> VmResult<()> {
-    let cpuid = kvm
-        .get_supported_cpuid(KVM_MAX_CPUID_ENTRIES)
-        .map_err(|e| VmError::Backend(format!("get supported CPUID: {e}")))?;
-    vcpu.set_cpuid2(&cpuid)
-        .map_err(|e| VmError::Backend(format!("set CPUID: {e}")))?;
-    setup_fpu(vcpu)?;
-    let mut sregs = vcpu
-        .get_sregs()
-        .map_err(|e| VmError::Backend(format!("get sregs (realmode): {e}")))?;
-    sregs.cs.base = 0;
-    sregs.cs.selector = 0;
-    vcpu.set_sregs(&sregs)
-        .map_err(|e| VmError::Backend(format!("set sregs (realmode): {e}")))?;
-    let regs = kvm_regs {
-        rip: entry_point.raw_value(),
-        rflags: 0x2,
-        ..Default::default()
-    };
-    vcpu.set_regs(&regs)
-        .map_err(|e| VmError::Backend(format!("set regs (realmode): {e}")))?;
-    Ok(())
-}
-
-#[cfg(feature = "kvm")]
-fn setup_fpu(vcpu: &VcpuFd) -> VmResult<()> {
-    let fpu = kvm_fpu {
-        fcw: 0x37f,
-        mxcsr: 0x1f80,
-        ..Default::default()
-    };
-    vcpu.set_fpu(&fpu)
-        .map_err(|e| VmError::Backend(format!("set FPU registers: {e}")))
-}
-
-#[cfg(feature = "kvm")]
-fn setup_regs(vcpu: &VcpuFd, entry_point: GuestAddress) -> VmResult<()> {
-    let regs = kvm_regs {
-        rflags: 0x2,
-        rip: entry_point.raw_value(),
-        rsp: BOOT_STACK_POINTER,
-        rbp: BOOT_STACK_POINTER,
-        rsi: ZERO_PAGE_START,
-        ..Default::default()
-    };
-    vcpu.set_regs(&regs)
-        .map_err(|e| VmError::Backend(format!("set base registers: {e}")))
-}
-
-#[cfg(feature = "kvm")]
-fn setup_sregs(guest_mem: &GuestMemoryMmap, vcpu: &VcpuFd) -> VmResult<()> {
-    let mut sregs = vcpu
-        .get_sregs()
-        .map_err(|e| VmError::Backend(format!("get special registers: {e}")))?;
-    configure_segments_and_sregs(guest_mem, &mut sregs)?;
-    setup_page_tables(guest_mem, &mut sregs)?;
-    vcpu.set_sregs(&sregs)
-        .map_err(|e| VmError::Backend(format!("set special registers: {e}")))
-}
-
-#[cfg(feature = "kvm")]
-fn configure_segments_and_sregs(
-    guest_mem: &GuestMemoryMmap,
-    sregs: &mut kvm_sregs,
-) -> VmResult<()> {
-    let gdt_table = [
-        gdt_entry(0, 0, 0),
-        gdt_entry(0xa09b, 0, 0xfffff),
-        gdt_entry(0xc093, 0, 0xfffff),
-        gdt_entry(0x808b, 0, 0xfffff),
-    ];
-    let code_seg = kvm_segment_from_gdt(gdt_table[1], 1);
-    let data_seg = kvm_segment_from_gdt(gdt_table[2], 2);
-    let tss_seg = kvm_segment_from_gdt(gdt_table[3], 3);
-
-    write_gdt_table(&gdt_table, guest_mem)?;
-    sregs.gdt.base = BOOT_GDT_OFFSET;
-    sregs.gdt.limit = u16::try_from(mem::size_of_val(&gdt_table) - 1)
-        .map_err(|_| VmError::Backend("vm-kvm: GDT limit overflow".into()))?;
-
-    write_idt_value(0, guest_mem)?;
-    sregs.idt.base = BOOT_IDT_OFFSET;
-    sregs.idt.limit = u16::try_from(mem::size_of::<u64>() - 1)
-        .map_err(|_| VmError::Backend("vm-kvm: IDT limit overflow".into()))?;
-
-    sregs.cs = code_seg;
-    sregs.ds = data_seg;
-    sregs.es = data_seg;
-    sregs.fs = data_seg;
-    sregs.gs = data_seg;
-    sregs.ss = data_seg;
-    sregs.tr = tss_seg;
-    sregs.cr0 |= X86_CR0_PE;
-    sregs.efer |= EFER_LME | EFER_LMA;
-    Ok(())
-}
-
-#[cfg(feature = "kvm")]
-fn write_gdt_table(table: &[u64], guest_mem: &GuestMemoryMmap) -> VmResult<()> {
-    let boot_gdt_addr = GuestAddress(BOOT_GDT_OFFSET);
-    for (index, entry) in table.iter().enumerate() {
-        let addr = guest_mem
-            .checked_offset(boot_gdt_addr, index * mem::size_of::<u64>())
-            .ok_or_else(|| VmError::Backend("vm-kvm: GDT write overflow".into()))?;
-        guest_mem
-            .write_obj(*entry, addr)
-            .map_err(|e| VmError::Backend(format!("write GDT entry {index}: {e}")))?;
-    }
-    Ok(())
-}
-
-#[cfg(feature = "kvm")]
-fn write_idt_value(value: u64, guest_mem: &GuestMemoryMmap) -> VmResult<()> {
-    guest_mem
-        .write_obj(value, GuestAddress(BOOT_IDT_OFFSET))
-        .map_err(|e| VmError::Backend(format!("write IDT: {e}")))
-}
-
-#[cfg(feature = "kvm")]
-fn setup_page_tables(guest_mem: &GuestMemoryMmap, sregs: &mut kvm_sregs) -> VmResult<()> {
-    let boot_pml4_addr = GuestAddress(PML4_START);
-    let boot_pdpte_addr = GuestAddress(PDPTE_START);
-    let boot_pde_addr = GuestAddress(PDE_START);
-
-    guest_mem
-        .write_obj(boot_pdpte_addr.raw_value() | 0x03, boot_pml4_addr)
-        .map_err(|e| VmError::Backend(format!("write PML4 entry: {e}")))?;
-    guest_mem
-        .write_obj(boot_pde_addr.raw_value() | 0x03, boot_pdpte_addr)
-        .map_err(|e| VmError::Backend(format!("write PDPTE entry: {e}")))?;
-    for index in 0..512u64 {
-        guest_mem
-            .write_obj((index << 21) | 0x83, GuestAddress(PDE_START + (index * 8)))
-            .map_err(|e| VmError::Backend(format!("write PDE entry {index}: {e}")))?;
-    }
-
-    sregs.cr3 = boot_pml4_addr.raw_value();
-    sregs.cr4 |= X86_CR4_PAE;
-    sregs.cr0 |= X86_CR0_PG | X86_CR0_ET;
-    Ok(())
-}
-
-#[cfg(feature = "kvm")]
 fn run_vcpu_loop(
     mut vcpu: VcpuFd,
     serial_output: Arc<Mutex<Vec<u8>>>,
@@ -3074,7 +3124,24 @@ fn run_vcpu_loop(
             }
             continue;
         }
-        match vcpu.run() {
+        control.vm_entries.fetch_add(1, Ordering::Relaxed);
+        let run_result = vcpu.run();
+        let exit_kind: u32 = match &run_result {
+            Ok(VcpuExit::IoOut(..)) => 1,
+            Ok(VcpuExit::IoIn(..)) => 2,
+            Ok(VcpuExit::MmioRead(..)) => 3,
+            Ok(VcpuExit::MmioWrite(..)) => 4,
+            Ok(VcpuExit::Hlt) => 5,
+            Ok(VcpuExit::Shutdown) => 6,
+            Ok(VcpuExit::Intr) => 7,
+            Ok(VcpuExit::FailEntry(..)) => 8,
+            Ok(VcpuExit::InternalError) => 9,
+            Ok(_) => 10,
+            Err(e) if e.errno() == EINTR => 11,
+            Err(_) => 12,
+        };
+        control.last_exit_kind.store(exit_kind, Ordering::Relaxed);
+        match run_result {
             Ok(VcpuExit::IoOut(port, data)) => handle_io_out(port, data, &serial_output)?,
             Ok(VcpuExit::IoIn(port, data)) => handle_io_in(port, data),
             Ok(VcpuExit::MmioRead(addr, data)) => {
@@ -3252,16 +3319,42 @@ fn dump_memory(guest_mem: &GuestMemoryMmap, mem_bytes: u64, path: &Path) -> VmRe
     let pad_len = snapshot::MEMORY_DATA_OFFSET as usize - snapshot::BACKING_HDR_LEN;
     file.write_all(&vec![0u8; pad_len])
         .map_err(|e| VmError::Backend(format!("vm-kvm: write memory header pad: {e}")))?;
-    let mut buf = vec![0u8; 1 << 20];
+    // The source is parked. Inspect actual bytes, including clean pages
+    // inherited from a previous snapshot. A dirty bitmap alone is insufficient.
+    // File::create truncates the destination, so holes always read back as zero.
+    use std::os::unix::fs::FileExt;
+    const BLOCK: usize = 16 * 1024;
+    const ZERO: [u8; BLOCK] = [0; BLOCK];
+    let mut buf = vec![0u8; 256 * 1024];
     let mut off = 0u64;
     while off < mem_bytes {
-        let n = ((mem_bytes - off) as usize).min(buf.len());
+        let n = (mem_bytes - off).min(buf.len() as u64) as usize;
         guest_mem
             .read_slice(&mut buf[..n], GuestAddress(off))
             .map_err(|e| VmError::Backend(format!("vm-kvm: read guest memory: {e}")))?;
-        file.write_all(&buf[..n])
-            .map_err(|e| VmError::Backend(format!("vm-kvm: write memory image: {e}")))?;
+        // Batch adjacent nonzero chunks into a single positional write.
+        let mut start = 0;
+        for (i, chunk) in buf[..n].chunks(BLOCK).enumerate() {
+            if chunk == &ZERO[..chunk.len()] {
+                let end = i * BLOCK;
+                if start < end {
+                    write_extent(&file, &buf[start..end], off + start as u64)?;
+                }
+                start = end + chunk.len();
+            }
+        }
+        if start < n {
+            write_extent(&file, &buf[start..n], off + start as u64)?;
+        }
         off += n as u64;
+    }
+    // Preserve the exact mmap extent even for a wholly empty or zero tail.
+    file.set_len(snapshot::MEMORY_DATA_OFFSET + mem_bytes)
+        .map_err(|e| VmError::Backend(format!("vm-kvm: size memory image: {e}")))?;
+
+    fn write_extent(file: &File, bytes: &[u8], offset: u64) -> VmResult<()> {
+        file.write_all_at(bytes, snapshot::MEMORY_DATA_OFFSET + offset)
+            .map_err(|e| VmError::Backend(format!("vm-kvm: write memory image: {e}")))
     }
     Ok(())
 }
@@ -3272,28 +3365,10 @@ fn dump_memory(guest_mem: &GuestMemoryMmap, mem_bytes: u64, path: &Path) -> VmRe
 /// unmodified pages via the kernel's page cache and only diverge for
 /// pages they actually dirty — the unit-economics win.
 #[cfg(feature = "kvm")]
-fn cow_guest_memory(path: &Path, mem_bytes: u64) -> VmResult<GuestMemoryMmap> {
-    let file = File::open(path)
-        .map_err(|e| VmError::Backend(format!("vm-kvm: open memory image: {e}")))?;
-    // Quick header sanity check (validates magic, page-count consistency)
-    // so we fail loudly on a foreign or corrupt file before mmap'ing.
-    {
-        let mut hdr = [0u8; snapshot::BACKING_HDR_LEN];
-        let mut h = &file;
-        h.read_exact(&mut hdr)
-            .map_err(|e| VmError::Backend(format!("vm-kvm: read memory header: {e}")))?;
-        let header = snapshot::BackingFileHeader::from_bytes(&hdr)
-            .map_err(|e| VmError::Backend(format!("vm-kvm: parse memory header: {e}")))?;
-        header
-            .validate()
-            .map_err(|e| VmError::Backend(format!("vm-kvm: invalid memory header: {e}")))?;
-        if header.memory_bytes != mem_bytes {
-            return Err(VmError::Backend(format!(
-                "vm-kvm: snapshot memory size {} does not match manifest {mem_bytes}",
-                header.memory_bytes,
-            )));
-        }
-    }
+fn cow_guest_memory(dir: &Path, manifest: &Manifest) -> VmResult<GuestMemoryMmap> {
+    // Map the same descriptor whose header and length were validated.
+    let file = open_snapshot_memory(dir, manifest)?;
+    let mem_bytes = manifest.memory_bytes;
     let mem_len = usize::try_from(mem_bytes)
         .map_err(|_| VmError::Backend("vm-kvm: snapshot memory size overflows usize".into()))?;
     let file_offset = FileOffset::new(file, snapshot::MEMORY_DATA_OFFSET);
@@ -3354,23 +3429,6 @@ fn unsupported() -> VmError {
     VmError::Unsupported("vm-kvm: build without the `kvm` feature")
 }
 
-#[cfg(feature = "kvm")]
-const SERIAL_PORT_BASE: u16 = 0x3f8;
-/// Guest-physical base of the virtio-MMIO vsock device register
-/// window. Chosen well above guest RAM (≤128 MiB here) in the
-/// PCI-hole area, so accesses miss every memory slot and KVM
-/// delivers them as MMIO exits. Matches the `virtio_mmio.device=`
-/// cmdline param `from_config` appends.
-#[cfg(feature = "kvm")]
-const VSOCK_MMIO_BASE: u64 = 0xd000_0000;
-/// Size of the vsock device's MMIO register window (one page; the
-/// register block + config space fit well within 0x1000).
-#[cfg(feature = "kvm")]
-const VSOCK_MMIO_SIZE: u64 = 0x1000;
-/// IRQ (GSI) the vsock device raises. Advertised to the guest via
-/// the `virtio_mmio.device=` cmdline param.
-#[cfg(feature = "kvm")]
-const VSOCK_MMIO_IRQ: u32 = 5;
 /// Host-side port the guest agent connects out to. The connection
 /// table accepts `Request`s addressed here.
 #[cfg(feature = "kvm")]
@@ -3379,157 +3437,218 @@ const VSOCK_HOST_PORT: u32 = 1024;
 /// connection (the `buf_alloc` in our control packets).
 #[cfg(feature = "kvm")]
 const VSOCK_DEFAULT_BUF_ALLOC: u32 = 64 * 1024;
-/// Guest page size. Used to page-align the initramfs load address.
-#[cfg(feature = "kvm")]
-const PAGE_SIZE: u64 = 0x1000;
-#[cfg(feature = "kvm")]
-const BOOT_STACK_POINTER: u64 = 0x8ff0;
-#[cfg(feature = "kvm")]
-const CMDLINE_START: u64 = 0x20_000;
-#[cfg(feature = "kvm")]
-const ZERO_PAGE_START: u64 = 0x7000;
-#[cfg(feature = "kvm")]
-const HIMEM_START: u64 = 0x10_0000;
-/// Offset of the 64-bit entry point (`startup_64`) from the start of
-/// the protected-mode kernel in a bzImage. The Linux x86 boot
-/// protocol places the 32-bit entry (`startup_32`) at offset 0 and
-/// the 64-bit entry at offset 0x200 (see
-/// `arch/x86/boot/compressed/head_64.S`). Since vm-kvm hands the
-/// vCPU to KVM already in long mode, we must enter at `startup_64`,
-/// not `startup_32` — `linux-loader` returns the load base in
-/// `kernel_load`, so we add this offset ourselves.
-#[cfg(feature = "kvm")]
-const BZIMAGE_64BIT_ENTRY_OFFSET: u64 = 0x200;
-#[cfg(feature = "kvm")]
-const SYSTEM_MEM_START: u64 = 0x9fc00;
-#[cfg(feature = "kvm")]
-const SYSTEM_MEM_SIZE: u64 = HIMEM_START - SYSTEM_MEM_START;
-#[cfg(feature = "kvm")]
-const KVM_TSS_ADDRESS: u64 = 0xfffb_d000;
-#[cfg(feature = "kvm")]
-const KERNEL_BOOT_FLAG_MAGIC: u16 = 0xaa55;
-#[cfg(feature = "kvm")]
-const KERNEL_HDR_MAGIC: u32 = 0x5372_6448;
-#[cfg(feature = "kvm")]
-const KERNEL_LOADER_OTHER: u8 = 0xff;
-#[cfg(feature = "kvm")]
-const KERNEL_MIN_ALIGNMENT_BYTES: u32 = 0x0100_0000;
-#[cfg(feature = "kvm")]
-const E820_RAM: u32 = 1;
-#[cfg(feature = "kvm")]
-const E820_RESERVED: u32 = 2;
-#[cfg(feature = "kvm")]
-const BOOT_GDT_OFFSET: u64 = 0x500;
-#[cfg(feature = "kvm")]
-const BOOT_IDT_OFFSET: u64 = 0x520;
-#[cfg(feature = "kvm")]
-const PML4_START: u64 = 0x9000;
-#[cfg(feature = "kvm")]
-const PDPTE_START: u64 = 0xa000;
-#[cfg(feature = "kvm")]
-const PDE_START: u64 = 0xb000;
-#[cfg(feature = "kvm")]
-const EFER_LMA: u64 = 0x400;
-#[cfg(feature = "kvm")]
-const EFER_LME: u64 = 0x100;
-#[cfg(feature = "kvm")]
-const X86_CR0_PE: u64 = 0x1;
-#[cfg(feature = "kvm")]
-const X86_CR0_ET: u64 = 0x10;
-#[cfg(feature = "kvm")]
-const X86_CR0_PG: u64 = 0x8000_0000;
-#[cfg(feature = "kvm")]
-const X86_CR4_PAE: u64 = 0x20;
-
-#[cfg(feature = "kvm")]
-fn gdt_entry(flags: u16, base: u32, limit: u32) -> u64 {
-    ((u64::from(base) & 0xff00_0000) << 32)
-        | ((u64::from(flags) & 0x0000_f0ff) << 40)
-        | ((u64::from(limit) & 0x000f_0000) << 32)
-        | ((u64::from(base) & 0x00ff_ffff) << 16)
-        | (u64::from(limit) & 0x0000_ffff)
-}
-
-#[cfg(feature = "kvm")]
-fn get_base(entry: u64) -> u64 {
-    ((entry & 0xff00_0000_0000_0000) >> 32)
-        | ((entry & 0x0000_00ff_0000_0000) >> 16)
-        | ((entry & 0x0000_0000_ffff_0000) >> 16)
-}
-
-#[cfg(feature = "kvm")]
-fn get_limit(entry: u64) -> u32 {
-    let limit =
-        ((((entry) & 0x000f_0000_0000_0000) >> 32) | ((entry) & 0x0000_0000_0000_ffff)) as u32;
-    if get_g(entry) == 0 {
-        limit
-    } else {
-        (limit << 12) | 0x0fff
-    }
-}
-
-#[cfg(feature = "kvm")]
-fn get_g(entry: u64) -> u8 {
-    ((entry & 0x0080_0000_0000_0000) >> 55) as u8
-}
-
-#[cfg(feature = "kvm")]
-fn get_db(entry: u64) -> u8 {
-    ((entry & 0x0040_0000_0000_0000) >> 54) as u8
-}
-
-#[cfg(feature = "kvm")]
-fn get_l(entry: u64) -> u8 {
-    ((entry & 0x0020_0000_0000_0000) >> 53) as u8
-}
-
-#[cfg(feature = "kvm")]
-fn get_avl(entry: u64) -> u8 {
-    ((entry & 0x0010_0000_0000_0000) >> 52) as u8
-}
-
-#[cfg(feature = "kvm")]
-fn get_p(entry: u64) -> u8 {
-    ((entry & 0x0000_8000_0000_0000) >> 47) as u8
-}
-
-#[cfg(feature = "kvm")]
-fn get_dpl(entry: u64) -> u8 {
-    ((entry & 0x0000_6000_0000_0000) >> 45) as u8
-}
-
-#[cfg(feature = "kvm")]
-fn get_s(entry: u64) -> u8 {
-    ((entry & 0x0000_1000_0000_0000) >> 44) as u8
-}
-
-#[cfg(feature = "kvm")]
-fn get_type(entry: u64) -> u8 {
-    ((entry & 0x0000_0f00_0000_0000) >> 40) as u8
-}
-
-#[cfg(feature = "kvm")]
-fn kvm_segment_from_gdt(entry: u64, table_index: u8) -> kvm_segment {
-    kvm_segment {
-        base: get_base(entry),
-        limit: get_limit(entry),
-        selector: u16::from(table_index) * 8,
-        type_: get_type(entry),
-        present: get_p(entry),
-        dpl: get_dpl(entry),
-        db: get_db(entry),
-        s: get_s(entry),
-        l: get_l(entry),
-        g: get_g(entry),
-        avl: get_avl(entry),
-        padding: 0,
-        unusable: if get_p(entry) == 0 { 1 } else { 0 },
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "kvm")]
+    #[test]
+    fn sparse_capture_preserves_every_byte_and_truncates_stale_data() {
+        let scratch = vmm_sys_util::tempdir::TempDir::new().unwrap();
+        let path = scratch.as_path().join("memory.cow");
+        let len = 131 * 4096;
+        let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), len)]).unwrap();
+        let mut expected = vec![0u8; len];
+        let offset = snapshot::MEMORY_DATA_OFFSET as usize;
+        for pattern in 0..4 {
+            match pattern {
+                0 => expected.fill(0xff),
+                1 => {
+                    expected.fill(0);
+                    for at in [0, 16383, 16384, 65535, 262143, 262144, len - 1] {
+                        expected[at] = 42;
+                    }
+                }
+                2 => expected[65536..].fill(0),
+                _ => expected.fill(0),
+            }
+            mem.write_slice(&expected, GuestAddress(0)).unwrap();
+            dump_memory(&mem, len as u64, &path).unwrap();
+            let bytes = std::fs::read(&path).unwrap();
+            assert_eq!(bytes.len(), offset + len);
+            assert_eq!(&bytes[offset..], &expected);
+            let manifest = Manifest::new(1, len as u64, PAGE_SIZE as u32, 1);
+            let clone = cow_guest_memory(scratch.as_path(), &manifest).unwrap();
+            clone.write_slice(&[99], GuestAddress(65536)).unwrap();
+            assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        }
+        assert!(dump_memory(&mem, len as u64 + PAGE_SIZE, &path).is_err());
+    }
+
+    #[cfg(feature = "kvm")]
+    #[test]
+    fn fork_notification_negotiates_the_clock_without_accepting_a_short_reseed() {
+        use proto::{RequestBody, ResponseBody};
+        let plain = ResponseBody::EntropyMixed { bytes: 32 };
+        assert_eq!(
+            fork_notification(plain, 32, "id").unwrap(),
+            RequestBody::NotifyFork {
+                fork_id: "id".into()
+            }
+        );
+        let timed = ResponseBody::EntropyMixedNeedsClock { bytes: 32 };
+        assert!(matches!(fork_notification(timed, 32, "id").unwrap(),
+            RequestBody::NotifyForkAt { fork_id, unix_ms } if fork_id == "id" && unix_ms > 0));
+        for reply in [
+            ResponseBody::EntropyMixed { bytes: 1 },
+            ResponseBody::EntropyMixedNeedsClock { bytes: 1 },
+            ResponseBody::ForkNotified,
+        ] {
+            assert!(fork_notification(reply, 32, "id").is_err());
+        }
+    }
+
+    #[cfg(feature = "kvm")]
+    #[test]
+    fn fork_notification_ids_do_not_depend_on_vm_counters() {
+        let a = new_fork_id().unwrap();
+        let b = new_fork_id().unwrap();
+        assert_ne!(a, b);
+        for id in [a, b] {
+            let suffix = id.strip_prefix("nanovm-fork-").unwrap();
+            assert_eq!(suffix.len(), 32);
+            assert!(suffix.bytes().all(|b| b.is_ascii_hexdigit()));
+        }
+    }
+
+    #[test]
+    fn preflight_refuses_seal_without_vsock() {
+        // Mirrors the config nanovm-fork-bench and any `VmConfig::default()`
+        // caller gets today: seal required, no vsock. Regression guard
+        // for the PR 429 hole the "Verify real KVM on the laptop"
+        // thread reported on main 1538c83.
+        let err = require_fork_entropy_seal_preflight(true, false, false)
+            .expect_err("seal=true, vsock=absent must fail");
+        assert!(
+            matches!(err, vm_core::VmError::Backend(_)),
+            "error must be VmError::Backend to keep the Err arm of \
+             g4_fork_entropy_seal_boot.rs matching; got {err:?}"
+        );
+        let s = err.to_string();
+        assert!(s.contains("vsock_cid"), "error must name vsock_cid: {s}");
+        assert!(
+            s.contains("require_fork_entropy_seal"),
+            "error must name the opt-out: {s}"
+        );
+    }
+
+    #[test]
+    fn preflight_allows_seal_with_vsock() {
+        require_fork_entropy_seal_preflight(true, false, true)
+            .expect("seal=true, vsock=present must succeed");
+    }
+
+    #[test]
+    fn preflight_allows_opt_out_without_vsock() {
+        // Lab-harness opt-out — keeps nanovm-jvm-bench, snapshot
+        // boot tests etc green when they deliberately set
+        // `require_fork_entropy_seal = false`.
+        require_fork_entropy_seal_preflight(false, false, false)
+            .expect("seal=false, vsock=absent must succeed (lab opt-out)");
+    }
+
+    #[test]
+    fn preflight_allows_opt_out_with_vsock() {
+        require_fork_entropy_seal_preflight(false, false, true)
+            .expect("seal=false, vsock=present must succeed");
+    }
+
+    #[test]
+    fn preflight_refuses_fork_hook_without_vsock() {
+        // The WaitForForkHookDone RPC is delivered over vsock; a
+        // producer that asks for the gate but ships no vsock
+        // backend is a config bug. Must fail closed at create_vm /
+        // restore time, not open the port-forward on stale
+        // userspace entropy.
+        let err = require_fork_entropy_seal_preflight(false, true, false)
+            .expect_err("expect_fork_hook=true, vsock=absent must fail");
+        assert!(matches!(err, vm_core::VmError::Backend(_)));
+        let s = err.to_string();
+        assert!(s.contains("fork-hook"), "error must name fork-hook: {s}");
+        assert!(s.contains("vsock_cid"), "error must name vsock_cid: {s}");
+        assert!(
+            s.contains("expect_fork_hook"),
+            "error must name the opt-out field: {s}"
+        );
+    }
+
+    #[test]
+    fn preflight_allows_fork_hook_with_vsock() {
+        require_fork_entropy_seal_preflight(true, true, true)
+            .expect("seal=true, expect_fork_hook=true, vsock=present must succeed");
+    }
+
+    #[test]
+    fn rewrite_config_for_fork_restore_regenerates_sandbox_id() {
+        let mut cfg = vm_core::VmConfig {
+            sandbox_id: Some("inherited_from_snapshot".into()),
+            ..vm_core::VmConfig::default()
+        };
+        let before = cfg.sandbox_id.clone();
+        rewrite_config_for_fork_restore(&mut cfg);
+        let after = cfg.sandbox_id.clone();
+        assert!(after.is_some(), "fork must still have a sandbox_id");
+        assert_ne!(
+            before, after,
+            "fork must get a fresh id, not the snapshot's id"
+        );
+        let mut cfg2 = vm_core::VmConfig {
+            sandbox_id: before.clone(),
+            ..vm_core::VmConfig::default()
+        };
+        rewrite_config_for_fork_restore(&mut cfg2);
+        assert_ne!(
+            after, cfg2.sandbox_id,
+            "two forks of one snapshot must have distinct sandbox_ids"
+        );
+    }
+
+    #[test]
+    fn rewrite_config_for_fork_restore_leaves_none_as_none() {
+        let mut cfg = vm_core::VmConfig {
+            sandbox_id: None,
+            ..vm_core::VmConfig::default()
+        };
+        rewrite_config_for_fork_restore(&mut cfg);
+        assert!(cfg.sandbox_id.is_none());
+    }
+
+    #[test]
+    fn rewrite_config_for_fork_restore_resets_network_policy_to_default() {
+        use std::net::Ipv4Addr;
+        use vm_core::{AllowedDestination, GuestNetworkPolicy};
+        let mut cfg = vm_core::VmConfig {
+            network_policy: GuestNetworkPolicy {
+                allow_destinations: vec![AllowedDestination::Ipv4Cidr {
+                    addr: Ipv4Addr::new(1, 2, 3, 4),
+                    prefix: 32,
+                    ports: vec![],
+                }],
+                blocked_ports: vec![25],
+                ..GuestNetworkPolicy::default()
+            },
+            ..vm_core::VmConfig::default()
+        };
+        rewrite_config_for_fork_restore(&mut cfg);
+        let d = GuestNetworkPolicy::default();
+        assert_eq!(cfg.network_policy.allow_destinations, d.allow_destinations);
+        assert_eq!(cfg.network_policy.blocked_ports, d.blocked_ports);
+    }
+
+    #[test]
+    fn rewrite_config_for_fork_restore_zeroes_host_ports() {
+        use vm_core::PortForward;
+        let mut cfg = vm_core::VmConfig {
+            port_forwards: vec![PortForward {
+                guest_port: 80,
+                host_address: "127.0.0.1".to_owned(),
+                host_port: 42000,
+            }],
+            ..vm_core::VmConfig::default()
+        };
+        rewrite_config_for_fork_restore(&mut cfg);
+        assert_eq!(cfg.port_forwards[0].host_port, 0);
+    }
 
     #[test]
     #[cfg(all(feature = "kvm", unix))]
@@ -3560,6 +3679,45 @@ mod tests {
             std::fs::metadata(&target).expect("target metadata").ino()
         );
         std::fs::remove_dir_all(root).expect("remove test directory");
+    }
+
+    #[test]
+    #[cfg(all(feature = "kvm", unix))]
+    fn restore_rechecks_page_size_and_length_before_mapping() {
+        let scratch = vmm_sys_util::tempdir::TempDir::new().unwrap();
+        let dir = scratch.as_path();
+        let m = Manifest::new(1, 65536, 4096, 1);
+        let file = m.backing_file_path(dir);
+        for (size, pages, expected) in [(65536, 1, "disagrees"), (4096, 16, "truncated")] {
+            std::fs::write(
+                &file,
+                BackingFileHeader::new(size, pages).unwrap().to_bytes(),
+            )
+            .unwrap();
+            let err = cow_guest_memory(dir, &m).unwrap_err();
+            assert!(err.to_string().contains(expected), "{err}");
+        }
+        scratch.remove().unwrap();
+    }
+
+    #[test]
+    #[cfg(all(feature = "kvm", unix))]
+    fn reject_foreign_state_before_touching_backing_files() {
+        let legacy = Manifest::new(7, 4096, 4096, 1);
+        validate_platform(&legacy).unwrap();
+        validate_platform(&legacy.clone().with_architecture(Architecture::X86_64)).unwrap();
+        let foreign = legacy.clone().with_architecture(Architecture::Aarch64);
+        let err = validate_adoptable_snapshot(Path::new("no-backing-file"), &foreign).unwrap_err();
+        assert!(err.to_string().contains("foreign snapshot architecture"));
+        for (size, page, cpus) in [
+            (0, 4096, 1),
+            (4097, 4096, 1),
+            (65536, 65536, 1),
+            (4096, 4096, 2),
+            (1 << 63, 4096, 1),
+        ] {
+            assert!(validate_platform(&Manifest::new(7, size, page, cpus)).is_err());
+        }
     }
 
     #[test]
@@ -3660,70 +3818,6 @@ mod tests {
             hv.read_file(VmId(1), "/tmp/x".into()).unwrap_err(),
             VmError::Unsupported(_)
         ));
-    }
-
-    #[cfg(feature = "kvm")]
-    #[test]
-    fn boot_plan_derives_memory_and_cmdline() {
-        let plan = KvmHypervisor::boot_plan(&VmConfig {
-            memory_mib: 64,
-            cmdline: "foo=bar".into(),
-            ..VmConfig::default()
-        })
-        .expect("boot plan");
-        let cmdline = plan.cmdline.as_cstring().expect("cmdline CString");
-        let cmdline = cmdline.to_str().expect("utf-8 cmdline");
-        assert_eq!(plan.memory_size_bytes(), 64 * 1024 * 1024);
-        assert_eq!(plan.kernel_load_addr, GuestAddress(0x20_0000));
-        assert!(plan.initrd_load_addr.is_none());
-        assert!(cmdline.contains("console=ttyS0"));
-        assert!(cmdline.contains("reboot=k"));
-        assert!(cmdline.contains("foo=bar"));
-    }
-
-    #[cfg(feature = "kvm")]
-    #[test]
-    fn configure_linux_boot_writes_zero_page_and_e820() {
-        let plan = KvmHypervisor::boot_plan(&VmConfig {
-            memory_mib: 64,
-            ..VmConfig::default()
-        })
-        .expect("boot plan");
-        let cmdline_size = plan.cmdline_size().expect("cmdline size");
-        configure_linux_boot(
-            &plan.guest_mem,
-            Some(setup_header::default()),
-            GuestAddress(CMDLINE_START),
-            cmdline_size,
-            None,
-        )
-        .expect("boot params");
-        let params: boot_params = plan
-            .guest_mem
-            .read_obj(GuestAddress(ZERO_PAGE_START))
-            .expect("read zero page");
-        let boot_flag = params.hdr.boot_flag;
-        let header = params.hdr.header;
-        let cmd_line_ptr = params.hdr.cmd_line_ptr;
-        let header_cmdline_size = params.hdr.cmdline_size;
-        let e820_entries = params.e820_entries;
-        let entry0_addr = params.e820_table[0].addr;
-        let entry0_type = params.e820_table[0].type_;
-        let entry1_addr = params.e820_table[1].addr;
-        let entry1_type = params.e820_table[1].type_;
-        let entry2_addr = params.e820_table[2].addr;
-        let entry2_type = params.e820_table[2].type_;
-        assert_eq!(boot_flag, KERNEL_BOOT_FLAG_MAGIC);
-        assert_eq!(header, KERNEL_HDR_MAGIC);
-        assert_eq!(cmd_line_ptr, CMDLINE_START as u32);
-        assert_eq!(header_cmdline_size, cmdline_size as u32);
-        assert_eq!(e820_entries, 3);
-        assert_eq!(entry0_addr, 0);
-        assert_eq!(entry0_type, E820_RAM);
-        assert_eq!(entry1_addr, SYSTEM_MEM_START);
-        assert_eq!(entry1_type, E820_RESERVED);
-        assert_eq!(entry2_addr, HIMEM_START);
-        assert_eq!(entry2_type, E820_RAM);
     }
 
     #[cfg(feature = "kvm")]

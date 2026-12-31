@@ -1,0 +1,46 @@
+name: SDK (TypeScript)
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "clients/typescript/**"
+      - ".github/workflows/sdk-typescript.yml"
+  pull_request:
+    paths:
+      - "clients/typescript/**"
+      - ".github/workflows/sdk-typescript.yml"
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        node: ["18", "20", "22"]
+    defaults:
+      run:
+        working-directory: clients/typescript
+    steps:
+      # Actions pinned to full commit SHAs per Semgrep
+      # github-actions-mutable-action-tag.
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: ${{ matrix.node }}
+          cache: npm
+          cache-dependency-path: clients/typescript/package-lock.json
+      - name: Install
+        run: npm ci --engine-strict
+      - name: Lint
+        run: npm run lint
+      - name: Typecheck
+        run: npm run typecheck
+      - name: Test
+        run: npm test
+      - name: Build
+        run: npm run build
+      - name: Check ESM and CommonJS package exports
+        run: |
+          node --input-type=module -e 'import { NanoVM } from "@nanovm/sdk"; new NanoVM({ baseUrl: "http://localhost" })'
+          node -e 'const { NanoVM } = require("@nanovm/sdk"); new NanoVM({ baseUrl: "http://localhost" })'

@@ -1,0 +1,105 @@
+name: SDK (TypeScript) release
+
+# Publishes `clients/typescript/` to npm via Trusted Publishing
+# (https://docs.npmjs.com/trusted-publishers), the OIDC-based successor
+# to long-lived automation tokens. No npm token is stored in this repo.
+# Before this workflow can publish:
+#   1. The npm package must exist OR the npm owner must create a
+#      Pending Trusted Publisher at
+#      https://www.npmjs.com/settings/<account>/packages with Owner:
+#      ip888, Repository: rust-nano-vm, Workflow:
+#      sdk-typescript-release.yml, Environment: npm.
+#   2. A GitHub environment named `npm` must exist on this repo. Wire
+#      approval reviewers here if an owner should sign off per release.
+#
+# Triggers:
+#   - `workflow_dispatch` (owner opts in to a release)
+#   - A git tag matching `sdk-typescript-v*` on `main`.
+
+on:
+  push:
+    tags:
+      - "sdk-typescript-v*"
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  build:
+    name: Build + test tarball
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: clients/typescript
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "20"
+          cache: npm
+          cache-dependency-path: clients/typescript/package-lock.json
+          registry-url: "https://registry.npmjs.org"
+      - name: Verify the release tag points at a main-branch commit
+        if: startsWith(github.ref, 'refs/tags/sdk-typescript-v')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          git fetch --no-tags --depth=200 origin main
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+            echo "::error::tag ${GITHUB_REF##*/} does not point at a commit on origin/main"
+            exit 1
+          fi
+      - name: Verify tag matches package.json version
+        if: startsWith(github.ref, 'refs/tags/sdk-typescript-v')
+        run: |
+          set -euo pipefail
+          tag="${GITHUB_REF##*/sdk-typescript-v}"
+          ver=$(node -p "require('./package.json').version")
+          if [ "$tag" != "$ver" ]; then
+            echo "::error::tag sdk-typescript-v$tag does not match package version $ver"
+            exit 1
+          fi
+      - name: Install
+        run: npm ci
+      - name: Lint + typecheck + test + build
+        run: |
+          npm run lint
+          npm run typecheck
+          npm test
+          npm run build
+      - name: Pack tarball
+        run: npm pack --pack-destination=../artifact
+      - name: Upload tarball
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: nanovm-typescript-tarball
+          path: clients/artifact/*.tgz
+
+  publish:
+    name: Publish to npm
+    # The publish job holds `id-token: write`; the build job above does
+    # not. Splitting them keeps dev-dependency install scripts and test
+    # scripts out of the OIDC-token blast radius: a compromised dep in
+    # `npm ci` can't mint a provenance token because the step that runs
+    # `npm publish --provenance` runs in a cleaner environment with
+    # nothing but the signed tarball and the official publish action.
+    needs: build
+    runs-on: ubuntu-24.04
+    environment:
+      name: npm
+      url: https://www.npmjs.com/package/${{ vars.NPM_PACKAGE_NAME }}
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "20"
+          registry-url: "https://registry.npmjs.org"
+      - name: Download tarball
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: nanovm-typescript-tarball
+          path: artifact
+      - name: Publish
+        run: npm publish --provenance --access public artifact/*.tgz

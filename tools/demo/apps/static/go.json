@@ -1,0 +1,1 @@
+{"binary":"service","args":["/data/fixture.txt"],"fixtures":["fixture.txt"],"memory_mib":192,"guest_port":8080}

@@ -6,6 +6,7 @@
 //!
 //! ```sh
 //! nanovm run /path/to/kernel.bin
+//! nanovm run --template web --port 8080 --memory-mib 384
 //! nanovm run --snapshot-dir /var/lib/nanovm/snap-001
 //! nanovm ps
 //! nanovm snapshot vm-0000000000000001
@@ -17,12 +18,16 @@
 
 #![forbid(unsafe_code)]
 
+mod doctor;
+
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
 use reqwest::blocking::{Client as Http, RequestBuilder};
 use reqwest::Method;
 use serde_json::{json, Value};
+
+mod guest;
 
 // ---------------------------------------------------------------------------
 // Copy endpoint helpers
@@ -51,7 +56,9 @@ fn parse_cp_endpoint(s: &str) -> Result<CpEndpoint, String> {
     Ok(CpEndpoint::Local(s.to_owned()))
 }
 
-/// Ephemeral code-execution sandbox microVM for LLM agents.
+mod analyze;
+
+/// Prepare and run isolated Linux workloads in microVMs.
 #[derive(Debug, Parser)]
 #[command(name = "nanovm", version, about, long_about = None)]
 struct Cli {
@@ -79,26 +86,14 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
-    /// Boot a new sandbox VM. Cold-boots from `image` if given;
-    /// restores from `--snapshot-dir` if that's given (the snapshot's
-    /// recorded geometry overrides `--memory-mib` / `--vcpus`).
-    Run {
-        /// Path to the kernel/rootfs image. Optional when
-        /// `--snapshot-dir` is given.
-        image: Option<String>,
-        /// Restore from a saved snapshot directory instead of cold-booting.
-        #[arg(long)]
-        snapshot_dir: Option<String>,
-        /// Memory in MiB. Ignored when `--snapshot-dir` is set.
-        #[arg(long, default_value_t = 256)]
-        memory_mib: u64,
-        /// Virtual CPUs. Ignored when `--snapshot-dir` is set.
-        #[arg(long, default_value_t = 1)]
-        vcpus: u32,
-        /// Skip the implicit `start` after creating the VM.
-        #[arg(long)]
-        no_start: bool,
+    /// Try a trusted workload from the Linux x86-64 release. See local --help.
+    #[command(disable_help_flag = true)]
+    Local {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<std::ffi::OsString>,
     },
+    /// Boot a sandbox from a kernel, a named template, a registered image or a snapshot.
+    Run(RunArgs),
     /// Execute a command inside an already-running sandbox.
     Exec {
         /// Target sandbox id (raw u64 or `vm-...` display form).
@@ -106,6 +101,17 @@ enum Command {
         /// Command + args to run inside the guest.
         #[arg(trailing_var_arg = true, required = true)]
         argv: Vec<String>,
+    },
+    /// Compare paired, verified CI trials locally and report measured break-even.
+    Analyze {
+        /// JSON evidence file in the format described in docs/analyze.md.
+        input: std::path::PathBuf,
+        /// Estimate both batches at this rate in millionths of one currency unit per hour.
+        #[arg(long)]
+        runner_micros_per_hour: Option<std::num::NonZeroU64>,
+        /// Round each complete batch up to this many seconds before estimating cost.
+        #[arg(long, requires = "runner_micros_per_hour")]
+        billing_seconds: Option<std::num::NonZeroU32>,
     },
     /// Copy a file into or out of a sandbox.
     Cp {
@@ -155,7 +161,7 @@ enum Command {
         id: String,
     },
     /// Destroy a sandbox. After this returns, the VM id is invalid and
-    /// any subsequent operation on it returns `unknown_vm`.
+    /// subsequent lookups return HTTP 404.
     RmVm {
         /// Target sandbox id (raw u64 or `vm-...` display form).
         id: String,
@@ -163,11 +169,80 @@ enum Command {
     /// List captured snapshots.
     Snapshots,
     /// Delete a snapshot. After this returns, `nanovm fork <id>` on it
-    /// fails with `unknown_snapshot`.
+    /// fails with HTTP 404.
     RmSnap {
         /// Snapshot id (raw u64 or `snap-...` display form).
         snapshot: String,
     },
+    /// Wait for a guest endpoint to return HTTP 200 through the control plane.
+    Wait(guest::Wait),
+    /// Print a bounded tail of the reference guest's application log.
+    Logs(guest::Logs),
+    /// Browse the control plane's sandbox template registry.
+    Templates {
+        #[command(subcommand)]
+        action: TemplatesAction,
+    },
+    /// Check this machine's KVM API and headroom without starting a VM.
+    Doctor(doctor::Options),
+}
+
+#[derive(Debug, Subcommand)]
+enum TemplatesAction {
+    /// List templates the caller can see (public + their own org).
+    List,
+    /// Show one template by name. Returns 404 for a template the
+    /// caller's org cannot see — the same shape as the HTTP API, so
+    /// the message is the one an SDK would surface.
+    Show {
+        /// Template name (e.g. `alpine-base`, `python-3-12`).
+        name: String,
+    },
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn check_local_bundle() -> std::io::Result<bool> {
+    use std::fs::{metadata, symlink_metadata};
+    use std::os::unix::fs::MetadataExt;
+
+    // Require an explicit working directory containing this same executable.
+    // Never infer a directory of executable helpers from argv[0] or a symlink.
+    let exe = metadata("/proc/self/exe")?;
+    let bundled = symlink_metadata("nanovm")?;
+    let owner = metadata("/proc/self")?.uid();
+    if (exe.dev(), exe.ino()) != (bundled.dev(), bundled.ino()) || bundled.nlink() != 1 {
+        return Ok(false);
+    }
+    for path in [".", "local", "local/session.py", "nanovm"] {
+        let entry = symlink_metadata(path)?;
+        if entry.uid() != owner || entry.mode() & 0o022 != 0 || entry.is_symlink() {
+            return Ok(false);
+        }
+    }
+    Ok(symlink_metadata("local/session.py")?.is_file())
+}
+
+fn local(args: Vec<std::ffi::OsString>) -> ExitCode {
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    {
+        use std::os::unix::process::CommandExt;
+        if check_local_bundle().unwrap_or(false) {
+            // Replace this process so cancellation reaches the session controller.
+            let err = std::process::Command::new("python3")
+                .args(["-I", "-S", "-B"])
+                .arg("local/session.py")
+                .args(args)
+                .env_remove("NANOVM_TOKEN")
+                .env_remove("NANOVM_SERVER")
+                .exec();
+            eprintln!("Cannot launch Python 3.11+ for the local session ({err})");
+            return ExitCode::FAILURE;
+        }
+    }
+    #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+    drop(args);
+    eprintln!("Run ./nanovm local inside your complete Linux x86-64 release directory. Extract privately with umask 077.");
+    ExitCode::FAILURE
 }
 
 fn main() -> ExitCode {
@@ -186,19 +261,27 @@ fn main() -> ExitCode {
         )
         .try_init();
 
-    let client = Client::new(cli.server.clone(), cli.token.clone());
+    // Local diagnostics must also work without a configured HTTP client.
+    let client = std::cell::LazyCell::new(|| Client::new(cli.server, cli.token));
     match cli.command {
-        Command::Run {
-            image,
-            snapshot_dir,
-            memory_mib,
-            vcpus,
-            no_start,
-        } => cmd_run(&client, image, snapshot_dir, memory_mib, vcpus, no_start),
+        Command::Local { args } => local(args),
+        Command::Run(args) => cmd_run(&client, args),
         Command::Exec { id, argv } => cmd_exec(&client, &id, argv),
+        Command::Analyze {
+            input,
+            runner_micros_per_hour,
+            billing_seconds,
+        } => analyze::run(
+            &input,
+            runner_micros_per_hour.map(|micros_per_hour| analyze::RunnerRate {
+                micros_per_hour,
+                billing_seconds,
+            }),
+        ),
         Command::Cp { src, dst } => cmd_cp(&client, &src, &dst),
         Command::Snapshot { id, to } => cmd_snapshot(&client, &id, to),
         Command::Fork { snapshot, count } => cmd_fork(&client, &snapshot, count),
+        Command::Doctor(options) => doctor::run(&options),
         Command::Ps => cmd_ps(&client),
         Command::Inspect { id } => cmd_inspect(&client, &id),
         Command::Start { id } => cmd_start(&client, &id),
@@ -206,6 +289,12 @@ fn main() -> ExitCode {
         Command::RmVm { id } => cmd_rm_vm(&client, &id),
         Command::Snapshots => cmd_snapshots(&client),
         Command::RmSnap { snapshot } => cmd_rm_snap(&client, &snapshot),
+        Command::Wait(args) => guest::wait(&client, args),
+        Command::Logs(args) => guest::logs(&client, args),
+        Command::Templates { action } => match action {
+            TemplatesAction::List => cmd_templates_list(&client),
+            TemplatesAction::Show { name } => cmd_templates_show(&client, &name),
+        },
     }
 }
 
@@ -351,31 +440,131 @@ fn parse_id(input: &str, expected_prefix: &str) -> Result<u64, String> {
 // Commands
 // ---------------------------------------------------------------------------
 
-fn cmd_run(
-    client: &Client,
+#[derive(Debug, clap::Args)]
+struct RunArgs {
+    /// Kernel path on the server.
+    #[arg(required_unless_present_any = ["snapshot_dir", "template", "image"])]
+    kernel: Option<String>,
+    /// Exact repository@sha256:digest from one visible initramfs template's oci.image label.
+    #[arg(long, conflicts_with_all = ["kernel", "snapshot_dir", "template"], value_parser = pinned_image)]
     image: Option<String>,
+    /// Name from nanovm templates list. The server selects the boot files.
+    #[arg(long, conflicts_with_all = ["kernel", "snapshot_dir"], value_parser = clap::builder::NonEmptyStringValueParser::new())]
+    template: Option<String>,
+    /// Restore from a saved snapshot directory.
+    #[arg(long)]
     snapshot_dir: Option<String>,
+    /// Guest TCP port to forward on an ephemeral loopback port. Repeat for multiple ports.
+    #[arg(long = "port", value_parser = clap::value_parser!(u16).range(1..), conflicts_with = "snapshot_dir")]
+    ports: Vec<u16>,
+    /// Memory in MiB. Ignored for a snapshot.
+    #[arg(long, default_value_t = 256)]
     memory_mib: u64,
+    /// Virtual CPUs. Ignored for a snapshot.
+    #[arg(long, default_value_t = 1)]
     vcpus: u32,
+    /// Create without starting.
+    #[arg(long)]
     no_start: bool,
-) -> ExitCode {
-    if image.is_none() && snapshot_dir.is_none() {
-        eprintln!(
-            "nanovm run: provide either an image path or --snapshot-dir.\n  \
-             For mock-backed dev: `nanovm run /tmp/dummy.bin`"
-        );
-        return ExitCode::from(2);
+}
+
+impl RunArgs {
+    fn request(&self) -> Value {
+        let mut body = json!({"vcpus": self.vcpus, "memory_mib": self.memory_mib});
+        for (field, value) in [
+            ("kernel", &self.kernel),
+            ("snapshot_dir", &self.snapshot_dir),
+            ("template", &self.template),
+        ] {
+            if let Some(value) = value {
+                body[field] = json!(value);
+            }
+        }
+        if !self.ports.is_empty() {
+            body["port_forwards"] = Value::Array(
+                self.ports
+                    .iter()
+                    .map(|port| json!({"guest_port": port}))
+                    .collect(),
+            );
+        }
+        body
     }
-    let mut body = json!({
-        "vcpus": vcpus,
-        "memory_mib": memory_mib,
+}
+
+// Distribution name and optional tag grammar. Keep the supplied spelling:
+// the registry label is an exact lookup key, never a reference to pull.
+// https://github.com/distribution/reference/blob/main/regexp.go
+fn valid_repository(input: &str) -> bool {
+    use regex_lite::Regex;
+    use std::sync::LazyLock;
+    static NAME: LazyLock<Regex> = LazyLock::new(|| {
+        let host = r"[a-zA-Z0-9](?:[a-zA-Z0-9-]*[a-zA-Z0-9])?";
+        let part = r"[a-z0-9]+(?:(?:[._]|__|-+)[a-z0-9]+)*";
+        Regex::new(&format!(
+            r"^(?:(?:{host}(?:\.{host})*|\[([0-9a-fA-F:.]+)\])(?::[0-9]+)?/)?({part}(?:/{part})*)(?::[a-zA-Z0-9_][a-zA-Z0-9_.-]{{0,127}})?$"
+        )).expect("valid repository syntax")
     });
-    if let Some(img) = image {
-        body["kernel"] = Value::String(img);
+    let Some(parts) = NAME.captures(input) else {
+        return false;
+    };
+    parts[2].len() <= 255
+        && parts
+            .get(1)
+            .is_none_or(|ip| ip.as_str().parse::<std::net::Ipv6Addr>().is_ok())
+}
+
+fn pinned_image(value: &str) -> Result<String, String> {
+    if let Some((repository, digest)) = value.split_once("@sha256:") {
+        if valid_repository(repository)
+            && digest.len() == 64
+            && digest
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        {
+            return Ok(value.to_owned());
+        }
     }
-    if let Some(snap) = snapshot_dir {
-        body["snapshot_dir"] = Value::String(snap);
+    Err("expected repository@sha256: followed by 64 lowercase hex digits".into())
+}
+
+fn image_template<'a>(catalogue: &'a Value, image: &str) -> Result<&'a str, &'static str> {
+    let mut matches = catalogue["templates"]
+        .as_array()
+        .ok_or("invalid template list")?
+        .iter()
+        .filter(|t| t["labels"]["oci.image"].as_str() == Some(image));
+    let entry = matches.next().ok_or("no visible template for this image")?;
+    if matches.next().is_some() {
+        return Err("image has multiple visible templates, use --template to select one");
     }
+    if !matches!(
+        entry["rootfs_kind"].as_str(),
+        Some("initramfs" | "initramfs+fork-hook")
+    ) {
+        return Err("image requires a registered initramfs template");
+    }
+    entry["name"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .ok_or("missing template name")
+}
+
+fn cmd_run(client: &Client, mut args: RunArgs) -> ExitCode {
+    if let Some(image) = &args.image {
+        let catalogue = match client.get("/v1/templates") {
+            Ok(value) => value,
+            Err(e) => return fail("run --image", &e),
+        };
+        match image_template(&catalogue, image) {
+            Ok(name) => args.template = Some(name.to_owned()),
+            Err(reason) => {
+                eprintln!("nanovm run --image: {reason}");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+    let body = args.request();
     let created = match client.post("/v1/vms", Some(body)) {
         Ok(v) => v,
         Err(e) => return fail("run", &e),
@@ -389,7 +578,7 @@ fn cmd_run(
     };
     let display = created["display"].as_str().unwrap_or("?");
 
-    if no_start {
+    if args.no_start {
         println!("{display} created");
         return ExitCode::SUCCESS;
     }
@@ -761,10 +950,207 @@ fn urlenc_path(path: &str) -> String {
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
+// Templates
+// ---------------------------------------------------------------------------
+
+fn cmd_templates_list(client: &Client) -> ExitCode {
+    let body = match client.get("/v1/templates") {
+        Ok(v) => v,
+        Err(e) => return fail("templates list", &e),
+    };
+    let templates = match body["templates"].as_array() {
+        Some(a) => a,
+        None => {
+            eprintln!("nanovm templates list: unexpected response shape: {body}");
+            return ExitCode::from(1);
+        }
+    };
+    if templates.is_empty() {
+        println!("no templates (is NANOVM_TEMPLATES_PATH set on the server?)");
+        return ExitCode::SUCCESS;
+    }
+    println!(
+        "{:<24} {:<8} {:>6} {:>8}  DESCRIPTION",
+        "NAME", "VIS", "VCPU", "MEM"
+    );
+    for t in templates {
+        let name = t["name"].as_str().unwrap_or("?");
+        let vis = t["visibility"].as_str().unwrap_or("?");
+        let vcpu = t["default_vcpus"]
+            .as_u64()
+            .map(|v| v.to_string())
+            .unwrap_or_else(|| "-".into());
+        let mem = t["default_memory_mib"]
+            .as_u64()
+            .map(|m| format!("{m} MiB"))
+            .unwrap_or_else(|| "-".into());
+        let desc = t["description"].as_str().unwrap_or("");
+        println!("{name:<24} {vis:<8} {vcpu:>6} {mem:>8}  {desc}");
+    }
+    ExitCode::SUCCESS
+}
+
+fn cmd_templates_show(client: &Client, name: &str) -> ExitCode {
+    let body = match client.get(&format!("/v1/templates/{name}")) {
+        Ok(v) => v,
+        Err(e) => return fail("templates show", &e),
+    };
+    // Pretty-print the raw JSON so operators get every field,
+    // including `kernel` / `rootfs` paths and declared SHA-256s.
+    match serde_json::to_string_pretty(&body) {
+        Ok(s) => println!("{s}"),
+        Err(e) => {
+            eprintln!("nanovm templates show: format response: {e}");
+            return ExitCode::from(1);
+        }
+    }
+    ExitCode::SUCCESS
+}
+
+// ---------------------------------------------------------------------------
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn image_requires_an_exact_unique_visible_archive() {
+        let image = format!("registry:5000/org/app@sha256:{}", "a".repeat(64));
+        let entry = json!({"name":"app", "rootfs_kind":"initramfs", "labels":{"oci.image":image}});
+        for kind in ["initramfs", "initramfs+fork-hook"] {
+            let mut current = entry.clone();
+            current["rootfs_kind"] = json!(kind);
+            let catalogue = json!({"templates":[{"name":"unrelated"}, current]});
+            assert_eq!(image_template(&catalogue, &image), Ok("app"));
+        }
+        for catalogue in [
+            json!({}),
+            json!({"templates":[]}),
+            json!({"templates":[entry, entry]}),
+            json!({"templates":[{"name":"legacy","labels":{"oci.image":image}}]}),
+            json!({"templates":[{"name":"disk","rootfs_kind":"block","labels":{"oci.image":image}}]}),
+            json!({"templates":[{"rootfs_kind":"initramfs","labels":{"oci.image":image}}]}),
+        ] {
+            assert!(image_template(&catalogue, &image).is_err());
+        }
+        assert!(image_template(
+            &json!({"templates":[entry]}),
+            &image.replace("app", "other")
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn image_reference_preserves_valid_names_and_rejects_bad_paths() {
+        for repo in [
+            "[2001:db8::1]:5000/team/app",
+            "[::1]/app",
+            "server:5000/a__b/x---y:v1.2",
+            "team/service",
+            "node:22",
+            "example.org/name:RC_3",
+        ] {
+            let value = format!("{repo}@sha256:{}", "a".repeat(64));
+            assert_eq!(pinned_image(&value).unwrap(), value);
+        }
+        for repo in [
+            "team//app",
+            "team/../app",
+            "/app",
+            "team/app/",
+            "team/UPPER",
+            "team/image:",
+            "team/img___a",
+            "server:bad/team/app",
+            "[:::1]/x",
+            "[::ffff:192.0.2.300]/repo",
+            "[::1]noport/x",
+            "user@host/org/app",
+            "https://example.org/app",
+            &"a".repeat(256),
+            &format!("app:{}", "a".repeat(129)),
+        ] {
+            assert!(!valid_repository(repo), "{repo}");
+        }
+    }
+
+    #[test]
+    fn image_is_exclusive_and_digest_pinned() {
+        let image = format!("org/app@sha256:{}", "a".repeat(64));
+        let argv = ["nanovm", "run", "--image", &image];
+        assert!(Cli::try_parse_from(argv).is_ok());
+        for extra in [
+            vec!["kernel"],
+            vec!["--snapshot-dir", "saved"],
+            vec!["--template", "other"],
+        ] {
+            assert!(Cli::try_parse_from(argv.into_iter().chain(extra)).is_err());
+        }
+        for bad in [
+            "org/app:latest",
+            "org/app@sha256:abc",
+            &image.to_uppercase(),
+            &format!("{image}0"),
+        ] {
+            assert!(Cli::try_parse_from(["nanovm", "run", "--image", bad]).is_err());
+        }
+    }
+
+    #[test]
+    fn template_run_omits_boot_overrides_and_uses_server_loopback_defaults() {
+        let cli = Cli::try_parse_from([
+            "nanovm",
+            "run",
+            "--template",
+            "petclinic",
+            "--port",
+            "8080",
+            "--port",
+            "8081",
+            "--memory-mib",
+            "2048",
+        ])
+        .unwrap();
+        let Command::Run(args) = cli.command else {
+            panic!()
+        };
+        assert_eq!(
+            args.request(),
+            json!({"template":"petclinic", "memory_mib":2048,
+            "vcpus":1, "port_forwards":[{"guest_port":8080}, {"guest_port":8081}]})
+        );
+    }
+
+    #[test]
+    fn reject_ambiguous_template_or_invalid_port_before_sending() {
+        for args in [
+            vec!["--template", "web", "kernel"],
+            vec!["--template", "web", "--snapshot-dir", "saved"],
+            vec!["--template", ""],
+            vec!["--template", "web", "--port", "0"],
+            vec!["--template", "web", "--port", "65536"],
+            vec!["--port", "8080"],
+        ] {
+            assert!(Cli::try_parse_from(["nanovm", "run"].into_iter().chain(args)).is_err());
+        }
+    }
+
+    #[test]
+    fn preserve_kernel_and_snapshot_run_requests() {
+        for (args, field) in [
+            (vec!["file"], "kernel"),
+            (vec!["--snapshot-dir", "file"], "snapshot_dir"),
+        ] {
+            let cli = Cli::try_parse_from(["nanovm", "run"].into_iter().chain(args)).unwrap();
+            let Command::Run(run) = cli.command else {
+                panic!()
+            };
+            assert_eq!(
+                run.request(),
+                json!({(field):"file", "memory_mib":256, "vcpus":1})
+            );
+        }
+    }
 
     #[test]
     fn parse_id_accepts_raw_u64() {

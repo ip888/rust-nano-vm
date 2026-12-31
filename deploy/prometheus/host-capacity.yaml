@@ -1,0 +1,33 @@
+# Opt in only on dedicated KVM hosts with node_exporter. Adjust the job,
+# snapshot filesystem mountpoint and reserve to the actual worker pool.
+# Sample reserve for one 2048 MiB guest and 768 MiB of headroom.
+groups:
+  - name: nanovm-host-capacity
+    rules:
+      - alert: NanovmHostMemoryLow
+        expr: node_memory_MemAvailable_bytes{job="nanovm-host"} < 2816 * 1024 * 1024
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: 'Low guest memory headroom on {{ $labels.instance }}'
+          description: 'Check guest reservations and cgroup limits before starting more VMs.'
+      - alert: NanovmSnapshotSpaceLow
+        expr: node_filesystem_avail_bytes{job="nanovm-host",mountpoint="/"} < 2816 * 1024 * 1024
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: 'Low snapshot space on {{ $labels.instance }} at {{ $labels.mountpoint }}'
+          description: 'Check snapshot retention and free inodes before capturing another VM.'
+      - alert: NanovmHostCapacityUnknown
+        expr: |
+          (up{job="nanovm-host"} == 0)
+          or (up{job="nanovm-host"} unless on(job, instance) node_memory_MemAvailable_bytes{job="nanovm-host"})
+          or (up{job="nanovm-host"} unless on(job, instance) node_filesystem_avail_bytes{job="nanovm-host",mountpoint="/"})
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: 'Missing capacity telemetry on {{ $labels.instance }}'
+          description: 'Check node_exporter availability, collectors and the configured snapshot mountpoint.'

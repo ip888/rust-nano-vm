@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build a Linux bzImage for vm-kvm's guest. Two profiles today:
+# Build a Linux bzImage for vm-kvm's guest. Available profiles:
 #
 #   - "tiny" (default) — minimal kernel for vm-kvm integration tests.
 #     Boots + prints to 8250 + panics on missing rootfs, nothing more.
@@ -8,10 +8,13 @@
 #   - "jvm" — adds TCP/IP, virtio-net, filesystems, HW_RANDOM, SMP,
 #     HIGH_RES_TIMERS, cgroups, so a JVM + Spring Boot guest can boot.
 #     Config: tools/kernel/jvm.fragment.
+#   - "oci" — JVM profile plus the Node catalogue syscall set.
+#     Config: tools/kernel/jvm.fragment + tools/kernel/oci.fragment.
 #
 # Select via env var:
 #   KERNEL_PROFILE=tiny tools/kernel/build-tiny-kernel.sh   # default
 #   KERNEL_PROFILE=jvm  tools/kernel/build-tiny-kernel.sh
+#   KERNEL_PROFILE=oci  tools/kernel/build-tiny-kernel.sh
 #
 # Why we ship a build script rather than a checked-in binary:
 #   - kernels are big (~1 MB compressed), repo would bloat over time.
@@ -68,8 +71,8 @@ readonly KERNEL_SHA256="b1a2562be56e42afb3f8489d4c2a7ac472ac23098f1ef1c1e40da601
 readonly KERNEL_PROFILE="${KERNEL_PROFILE:-tiny}"
 case "${KERNEL_PROFILE}" in
   tiny) CONFIG_FRAGMENT_NAME="tinyconfig.fragment" ;;
-  jvm)  CONFIG_FRAGMENT_NAME="jvm.fragment" ;;
-  *) echo "kernel: KERNEL_PROFILE must be 'tiny' or 'jvm' (got '${KERNEL_PROFILE}')" >&2
+  jvm|oci) CONFIG_FRAGMENT_NAME="jvm.fragment" ;;
+  *) echo "kernel: KERNEL_PROFILE must be 'tiny', 'jvm' or 'oci' (got '${KERNEL_PROFILE}')" >&2
      exit 1 ;;
 esac
 readonly CONFIG_FRAGMENT_NAME
@@ -90,12 +93,23 @@ readonly BZIMAGE_OUT="${SRC_DIR}/arch/x86/boot/bzImage"
 # cache/bzImage keeps pointing at the tiny build for back-compat.
 readonly BZIMAGE_LINK="${CACHE}/bzImage-${KERNEL_PROFILE}"
 readonly LEGACY_BZIMAGE_LINK="${CACHE}/bzImage"
-readonly CONFIG_FRAGMENT="${HERE}/${CONFIG_FRAGMENT_NAME}"
-
-if [[ ! -f "${CONFIG_FRAGMENT}" ]]; then
-  echo "kernel: config fragment not found at ${CONFIG_FRAGMENT}" >&2
-  exit 1
+fragments=("${HERE}/${CONFIG_FRAGMENT_NAME}")
+if [[ "$KERNEL_PROFILE" == oci ]]; then
+  fragments+=("${HERE}/oci.fragment")
 fi
+for fragment in "${fragments[@]}"; do
+  if [[ ! -f "$fragment" ]]; then
+    echo "kernel: config fragment not found at $fragment" >&2
+    exit 1
+  fi
+done
+
+newer_than_fragments() {
+  local input
+  for input in "${fragments[@]}"; do
+    [[ "$1" -nt "$input" ]] || return 1
+  done
+}
 
 mkdir -p "${CACHE}"
 readonly LOG_TAG="kernel/${KERNEL_PROFILE}"
@@ -125,7 +139,7 @@ fi
 # checkout` bumps the fragment's mtime to "now", so switching to a
 # branch that edited the fragment correctly invalidates the cache.
 # ----------------------------------------------------------------------
-if [[ -f "${BZIMAGE_OUT}" && -L "${BZIMAGE_LINK}" && "${BZIMAGE_OUT}" -nt "${CONFIG_FRAGMENT}" ]]; then
+if [[ -f "${BZIMAGE_OUT}" && -L "${BZIMAGE_LINK}" ]] && newer_than_fragments "$BZIMAGE_OUT"; then
   echo "${LOG_TAG}: bzImage already built at ${BZIMAGE_OUT} (newer than the config fragment)"
   echo "${LOG_TAG}: 'rm -rf ${CACHE}' forces a full rebuild"
   exit 0
@@ -199,17 +213,17 @@ cd "${SRC_DIR}"
 # Regenerate .config when it's missing OR older than the fragment, so
 # a fragment edit actually takes effect rather than reusing a stale
 # .config.
-if [[ ! -f .config || "${CONFIG_FRAGMENT}" -nt .config ]]; then
+if ! newer_than_fragments .config; then
   echo "${LOG_TAG}: running make tinyconfig"
   make tinyconfig
-  echo "${LOG_TAG}: merging ${CONFIG_FRAGMENT}"
-  cat "${CONFIG_FRAGMENT}" >> .config
+  echo "${LOG_TAG}: merging ${fragments[*]}"
+  cat "${fragments[@]}" >> .config
   # Resolve any dependency fall-outs from our additions.
   make olddefconfig
 fi
 
 # ----------------------------------------------------------------------
-# Step 4: build. -j defaults to nproc; override with MAKEFLAGS.
+# Step 4: build. Set KERNEL_JOBS=1 on memory-constrained hosts.
 #
 # We force `-std=gnu11` onto the compiler binary itself. Linux 6.12
 # predates the kernel's C23 readiness, and modern toolchains (GCC 15,
@@ -224,7 +238,9 @@ fi
 # ----------------------------------------------------------------------
 readonly CC_BASE="${CC:-gcc}"
 echo "${LOG_TAG}: building bzImage (CC=\"${CC_BASE} -std=gnu11\")"
-make CC="${CC_BASE} -std=gnu11" -j"$(nproc 2>/dev/null || echo 2)" bzImage
+jobs="${KERNEL_JOBS:-$(nproc 2>/dev/null || echo 2)}"
+[[ "$jobs" =~ ^[1-9][0-9]*$ ]] || { echo "expected positive KERNEL_JOBS" >&2; exit 2; }
+make CC="${CC_BASE} -std=gnu11" -j"$jobs" bzImage
 
 # ----------------------------------------------------------------------
 # Step 5: make the result easy for the test harness to find.

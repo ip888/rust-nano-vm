@@ -25,11 +25,13 @@ vm-mock.workspace = true
 # control plane needs to be able to wire it on demand without a
 # feature-flag rebuild — operators flip a single env var.
 nanovm-fleet.workspace = true
+nanovm-jailer.workspace = true
 # `s3` is propagated from the control-plane's own `s3` feature; the
 # bin opts in via `cargo build --features s3` to ship a binary with
 # durable S3 snapshot storage. The default build still works without
 # it (filesystem store only).
 snapshot.workspace = true
+templates.workspace = true
 axum.workspace = true
 base64.workspace = true
 tokio = { workspace = true, features = ["sync"] }
@@ -71,7 +73,20 @@ getrandom = { version = "0.4", optional = true }
 subtle = "2"
 
 [features]
-default = []
+default = ["tenancy"]
+# Multi-client (hosted-cloud) control-plane surface. Groups the
+# tenant-scoped endpoints and support modules that only pay off when
+# the control plane runs as a managed SaaS — today the per-org
+# "delete all my data" endpoint. The `billing` feature implies
+# `tenancy`, so turning `tenancy` off also disables the Stripe
+# signup/portal flow. Future tenancy-only code (org quotas,
+# cross-tenant audit, per-fork billing-metering) will hang off the
+# same feature so the public Java-cold-start release can ship with
+# `--no-default-features` and get a smaller binary plus a smaller
+# audit surface. On by default to keep every existing caller
+# (tests, CI, deploy/helm chart, cargo test --workspace) compiling
+# unchanged.
+tenancy = []
 # Adds the S3 snapshot store backend to the control plane. Forwards
 # to the `snapshot/s3` feature so `aws-sdk-s3` only ships when the
 # operator actually wants it.
@@ -86,7 +101,7 @@ sqlite = ["dep:rusqlite"]
 # `sqlite` (Stripe customer_id needs to survive control-plane
 # restart). Wire STRIPE_SECRET_KEY, STRIPE_BILLING_PORTAL_RETURN_URL,
 # NANOVM_SIGNUP_TOKEN at deploy time.
-billing = ["reqwest/rustls-tls-webpki-roots", "dep:hmac", "dep:getrandom", "sqlite"]
+billing = ["tenancy", "reqwest/rustls-tls-webpki-roots", "dep:hmac", "dep:getrandom", "sqlite"]
 # Enterprise SIEM sink for the JSONL audit log. When set,
 # NANOVM_AUDIT_SINK_URL receives an HTTP POST per audit line (Datadog,
 # Splunk HEC, custom collector). Bounded background queue so a slow

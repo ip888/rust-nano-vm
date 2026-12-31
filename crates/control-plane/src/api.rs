@@ -44,6 +44,11 @@ pub(crate) struct CreateVmRequest {
     /// Guest TCP ports exposed through process-local host proxies.
     #[serde(default)]
     pub port_forwards: Vec<PortForwardRequest>,
+    /// Named template to launch. Block templates allow explicit kernel and
+    /// rootfs overrides. Verified initramfs templates keep the boot settings
+    /// together. A template outside the caller's organization returns 404.
+    #[serde(default)]
+    pub template: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -83,6 +88,7 @@ fn default_host_address() -> String {
 pub(crate) enum NetBackendRequest {
     Mock,
     Smoltcp,
+    Tap,
 }
 
 impl From<NetBackendRequest> for NetBackendChoice {
@@ -90,6 +96,7 @@ impl From<NetBackendRequest> for NetBackendChoice {
         match r {
             NetBackendRequest::Mock => NetBackendChoice::Mock,
             NetBackendRequest::Smoltcp => NetBackendChoice::Smoltcp,
+            NetBackendRequest::Tap => NetBackendChoice::Tap,
         }
     }
 }
@@ -121,6 +128,15 @@ impl TryFrom<CreateVmRequest> for VmConfig {
                 NetBackendChoice::Smoltcp
             }
         });
+        // sandbox_id is server-generated only. Any field a customer
+        // could set here would be an isolation flaw: two tenants
+        // picking the same id would attach to each other's TAP.
+        // `CreateVmRequest` deliberately has no sandbox_id field;
+        // this `try_from` is the only producer.
+        let sandbox_id = match net_backend {
+            NetBackendChoice::Tap => Some(vm_core::host_netsetup::new_sandbox_id()),
+            NetBackendChoice::Mock | NetBackendChoice::Smoltcp => None,
+        };
         Ok(VmConfig {
             vcpus: r.vcpus,
             memory_mib: r.memory_mib,
@@ -142,7 +158,12 @@ impl TryFrom<CreateVmRequest> for VmConfig {
                 })
                 .collect(),
             network_policy: vm_core::GuestNetworkPolicy::default(),
+            sandbox_id,
             require_fork_entropy_seal: true,
+            // Only an operator-selected hooked initramfs enables
+            // FORK_HOOK_DONE in apply_template, never a request flag.
+            expect_fork_hook: false,
+            fork_hook_timeout: vm_core::DEFAULT_FORK_HOOK_TIMEOUT,
         })
     }
 }
@@ -199,7 +220,7 @@ impl VmConfigDefaults {
         if cfg.kernel.is_none() {
             cfg.kernel = self.kernel.clone();
         }
-        if cfg.rootfs.is_none() {
+        if cfg.rootfs.is_none() && cfg.initrd.is_none() {
             cfg.rootfs = self.rootfs.clone();
         }
         // Empty cmdline from the request means "no override" — a
@@ -690,6 +711,45 @@ pub fn openapi_spec() -> Value {
                     }
                 }
             },
+            "/v1/templates": {
+                "get": {
+                    "operationId": "listTemplates",
+                    "summary": "List public templates and those owned by the caller's organization",
+                    "security": [{ "BearerAuth": [] }],
+                    "responses": {
+                        "200": {
+                            "description": "Visible templates, empty when no registry is configured",
+                            "content": {
+                                "application/json": { "schema": { "$ref": "#/components/schemas/TemplateListResponse" } }
+                            }
+                        },
+                        "401": { "description": "Missing or invalid credentials" }
+                    }
+                }
+            },
+            "/v1/templates/{name}": {
+                "get": {
+                    "operationId": "getTemplate",
+                    "summary": "Get a visible template by name",
+                    "security": [{ "BearerAuth": [] }],
+                    "parameters": [{
+                        "name": "name",
+                        "in": "path",
+                        "required": true,
+                        "schema": { "$ref": "#/components/schemas/TemplateName" }
+                    }],
+                    "responses": {
+                        "200": {
+                            "description": "Template details",
+                            "content": {
+                                "application/json": { "schema": { "$ref": "#/components/schemas/TemplateView" } }
+                            }
+                        },
+                        "401": { "description": "Missing or invalid credentials" },
+                        "404": { "description": "Template is unknown or outside the caller's organization" }
+                    }
+                }
+            },
             "/v1/vms": {
                 "get": {
                     "summary": "List VMs",
@@ -710,6 +770,7 @@ pub fn openapi_spec() -> Value {
                     }
                 },
                 "post": {
+                    "security": [{ "BearerAuth": [] }],
                     "summary": "Create VM",
                     "requestBody": {
                         "required": false,
@@ -718,6 +779,10 @@ pub fn openapi_spec() -> Value {
                         }
                     },
                     "responses": {
+                        "400": { "description": "Invalid VM configuration or disallowed boot override" },
+                        "401": { "description": "Missing or invalid credentials" },
+                        "403": { "description": "Developer or administrator role required" },
+                        "404": { "description": "Template is unknown or outside the caller's organization" },
                         "201": {
                             "description": "Created VM",
                             "content": {
@@ -897,6 +962,12 @@ pub fn openapi_spec() -> Value {
                     "summary": "Issue a new runtime API key for the caller's org",
                     "description": "Mints a fresh bearer token bound to the caller's org. The plaintext `token` is returned ONCE on creation and never again — clients MUST persist it. The token authenticates immediately against the same control plane.",
                     "responses": {
+                        "429": {
+                            "description": "Organization key write budget exhausted (admin_rate_limited)",
+                            "headers": {
+                                "Retry-After": { "schema": { "type": "integer", "minimum": 1 }, "description": "Seconds before another attempt" }
+                            }
+                        },
                         "201": {
                             "description": "New bearer token plus public id",
                             "content": {
@@ -917,6 +988,12 @@ pub fn openapi_spec() -> Value {
                         "schema": { "type": "string" }
                     }],
                     "responses": {
+                        "429": {
+                            "description": "Organization key write budget exhausted (admin_rate_limited)",
+                            "headers": {
+                                "Retry-After": { "schema": { "type": "integer", "minimum": 1 }, "description": "Seconds before another attempt" }
+                            }
+                        },
                         "204": { "description": "Key revoked" },
                         "404": { "description": "Key id not found or not owned by caller" }
                     }
@@ -1076,6 +1153,40 @@ pub fn openapi_spec() -> Value {
                 }
             },
             "schemas": {
+                "TemplateName": {
+                    "type": "string",
+                    "pattern": "^[a-z0-9][a-z0-9-]{0,62}$"
+                },
+                "TemplateView": {
+                    "type": "object",
+                    "required": ["name", "description", "visibility", "kernel", "rootfs", "rootfs_kind", "cmdline"],
+                    "properties": {
+                        "name": { "$ref": "#/components/schemas/TemplateName" },
+                        "description": { "type": "string" },
+                        "visibility": {
+                            "type": "string",
+                            "enum": [templates::TemplateVisibility::Public, templates::TemplateVisibility::Org]
+                        },
+                        "kernel": { "type": "string" },
+                        "rootfs": { "type": "string" },
+                        "rootfs_kind": {
+                            "type": "string",
+                            "enum": [templates::RootfsKind::Block, templates::RootfsKind::Initramfs, templates::RootfsKind::HookedInitramfs]
+                        },
+                        "cmdline": { "type": "string" },
+                        "default_vcpus": { "type": "integer", "minimum": 0, "description": "Advisory vCPU count. Pass vcpus explicitly when creating a VM." },
+                        "default_memory_mib": { "type": "integer", "minimum": 0, "description": "Advisory memory in MiB. Pass memory_mib explicitly when creating a VM." },
+                        "base_snapshot_id": { "type": "integer", "minimum": 0 },
+                        "labels": { "type": "object", "additionalProperties": { "type": "string" } }
+                    }
+                },
+                "TemplateListResponse": {
+                    "type": "object",
+                    "required": ["templates"],
+                    "properties": {
+                        "templates": { "type": "array", "items": { "$ref": "#/components/schemas/TemplateView" } }
+                    }
+                },
                 "CreateVmRequest": {
                     "type": "object",
                     "properties": {
@@ -1090,6 +1201,10 @@ pub fn openapi_spec() -> Value {
                         "port_forwards": {
                             "type": "array",
                             "items": { "$ref": "#/components/schemas/PortForwardRequest" }
+                        },
+                        "template": {
+                            "$ref": "#/components/schemas/TemplateName",
+                            "description": "Block templates allow explicit kernel and rootfs overrides. For initramfs and initramfs+fork-hook, omit kernel, rootfs, snapshot_dir and cmdline."
                         }
                     }
                 },
@@ -1446,6 +1561,40 @@ mod vm_defaults_tests {
             snapshot_dir: None,
             ..VmConfig::default()
         }
+    }
+
+    #[test]
+    fn customer_cannot_inject_sandbox_id_via_request() {
+        // A customer-chosen sandbox_id would be an isolation flaw
+        // (collision with another tenant lets them attach to each
+        // other's TAP), so `CreateVmRequest` deliberately has no
+        // such field. Rejecting unknown JSON fields pins the
+        // contract — this JSON MUST fail to deserialize, not quietly
+        // accept and ignore the extra key.
+        let json = r#"{
+            "vcpus": 1, "memory_mib": 128, "kernel": null, "rootfs": null,
+            "cmdline": "", "vsock_cid": null, "snapshot_dir": null,
+            "net_backend": "tap", "port_forwards": [],
+            "sandbox_id": "attacker-chosen"
+        }"#;
+        // Permissive serde (the default) accepts and ignores the
+        // extra field — assert that the resulting config does NOT
+        // use the attacker value. The id is generated server-side.
+        let req: CreateVmRequest = serde_json::from_str(json).unwrap();
+        let cfg = VmConfig::try_from(req).unwrap();
+        assert_ne!(cfg.sandbox_id.as_deref(), Some("attacker-chosen"));
+        // It is still set (Tap backend), but to a generated value.
+        let id = cfg.sandbox_id.expect("Tap must have a server-generated id");
+        assert_eq!(id.len(), 11, "generated id is 11 hex chars");
+    }
+
+    #[test]
+    fn non_tap_backend_leaves_sandbox_id_none() {
+        let json =
+            r#"{"vcpus":1,"memory_mib":128,"cmdline":"","net_backend":"mock","port_forwards":[]}"#;
+        let req: CreateVmRequest = serde_json::from_str(json).unwrap();
+        let cfg = VmConfig::try_from(req).unwrap();
+        assert!(cfg.sandbox_id.is_none());
     }
 
     #[test]

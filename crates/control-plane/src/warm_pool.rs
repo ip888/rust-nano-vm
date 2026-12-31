@@ -61,11 +61,60 @@ impl std::fmt::Debug for WarmPool {
 
 #[derive(Debug, Default)]
 struct Inner {
-    /// Pre-restored VMs ready to hand out, keyed by source snapshot.
-    queues: HashMap<SnapshotId, VecDeque<VmHandle>>,
-    /// Refill tasks currently in flight per snapshot. Caps spawn so a
-    /// burst of takes can't oversaturate the backend.
-    in_flight: HashMap<SnapshotId, usize>,
+    queues: HashMap<SnapshotId, Queue>,
+}
+
+#[derive(Debug, Default)]
+struct Queue {
+    ready: VecDeque<VmHandle>,
+    pending: usize,
+    // An ID can be reused after drain, e.g. after a failed delete.
+    generation: Arc<()>,
+}
+
+/// One reserved slot. Dropping a cancelled or panicking task releases its slot.
+struct Refill {
+    pool: Arc<WarmPool>,
+    snap: SnapshotId,
+    generation: Option<Arc<()>>,
+}
+
+impl Refill {
+    fn finish(&mut self, handle: Option<VmHandle>) {
+        let Some(generation) = self.generation.take() else {
+            return;
+        };
+        if let Ok(mut inner) = self.pool.inner.lock() {
+            if let Some(queue) = inner
+                .queues
+                .get_mut(&self.snap)
+                .filter(|q| Arc::ptr_eq(&generation, &q.generation))
+            {
+                // Publish and release in one critical section. No take can
+                // reserve this slot between decrementing and enqueueing.
+                queue.pending -= 1;
+                if let Some(h) = handle {
+                    let vm = h.id;
+                    queue.ready.push_back(h);
+                    drop(inner);
+                    debug!("warm slot published snapshot={} vm={}", self.snap.0, vm.0);
+                } else if queue.pending == 0 && queue.ready.is_empty() {
+                    inner.queues.remove(&self.snap);
+                }
+                return;
+            }
+        }
+        // Drained during restore. Never destroy a VM under the queue lock.
+        if let Some(h) = handle {
+            self.pool.reap(self.snap, h);
+        }
+    }
+}
+
+impl Drop for Refill {
+    fn drop(&mut self) {
+        self.finish(None);
+    }
 }
 
 impl WarmPool {
@@ -114,31 +163,53 @@ impl WarmPool {
         if self.is_disabled() {
             return None;
         }
-        let handle = {
+        let (handle, needed, generation) = {
             let mut inner = self.inner.lock().ok()?;
-            inner.queues.get_mut(&snap).and_then(|q| q.pop_front())
+            let queue = inner.queues.entry(snap).or_default();
+            let handle = queue.ready.pop_front();
+            let needed = self
+                .per_snapshot
+                .saturating_sub(queue.ready.len() + queue.pending);
+            queue.pending += needed;
+            (handle, needed, Arc::clone(&queue.generation))
         };
-        // Top up regardless of hit/miss so a stream of takes keeps the
-        // queue at depth instead of starving on the slow path.
-        self.kick_refill(snap);
+        for _ in 0..needed {
+            let mut refill = Refill {
+                pool: Arc::clone(self),
+                snap,
+                generation: Some(Arc::clone(&generation)),
+            };
+            // Complete on the blocking worker itself so cancelling an async
+            // waiter cannot discard an already restored VM.
+            tokio::task::spawn_blocking(move || match refill.pool.hypervisor.restore(snap) {
+                Ok(h) => refill.finish(Some(h)),
+                Err(e) => debug!(snap = snap.0, error = %e, "warm-pool refill failed"),
+            });
+        }
         handle
+    }
+
+    fn reap(&self, snap: SnapshotId, h: VmHandle) {
+        if let Err(e) = self.hypervisor.destroy(h.id) {
+            warn!(snap = snap.0, vm = h.id.0, error = %e, "warm-pool destroy failed");
+        }
     }
 
     /// Destroy every pre-warmed VM for `snap` and forget the queue.
     /// Idempotent — calling for an unknown snapshot is a no-op. Call
     /// before the underlying `Hypervisor::delete_snapshot` so warm
-    /// children are reaped before their parent disappears.
+    /// children are reaped before their parent disappears. A restore already
+    /// running is reaped by its worker on completion, without blocking drain.
     pub fn drain(&self, snap: SnapshotId) {
-        let queue: VecDeque<VmHandle> = {
+        let queue = {
             let Ok(mut inner) = self.inner.lock() else {
                 return;
             };
-            inner.in_flight.remove(&snap);
-            inner.queues.remove(&snap).unwrap_or_default()
+            inner.queues.remove(&snap)
         };
-        for h in queue {
-            if let Err(e) = self.hypervisor.destroy(h.id) {
-                debug!(snap = snap.0, vm = h.id.0, error = %e, "warm-pool drain destroy");
+        if let Some(queue) = queue {
+            for h in queue.ready {
+                self.reap(snap, h);
             }
         }
     }
@@ -149,60 +220,8 @@ impl WarmPool {
         self.inner
             .lock()
             .ok()
-            .and_then(|i| i.queues.get(&snap).map(|q| q.len()))
+            .and_then(|i| i.queues.get(&snap).map(|q| q.ready.len()))
             .unwrap_or(0)
-    }
-
-    fn kick_refill(self: &Arc<Self>, snap: SnapshotId) {
-        if self.is_disabled() {
-            return;
-        }
-        let target = self.per_snapshot;
-        let needed = {
-            let Ok(mut inner) = self.inner.lock() else {
-                return;
-            };
-            let have = inner.queues.get(&snap).map(|q| q.len()).unwrap_or(0);
-            let in_flight = inner.in_flight.get(&snap).copied().unwrap_or(0);
-            let need = target.saturating_sub(have + in_flight);
-            if need > 0 {
-                *inner.in_flight.entry(snap).or_insert(0) += need;
-            }
-            need
-        };
-        for _ in 0..needed {
-            let this = Arc::clone(self);
-            tokio::spawn(async move {
-                let hv = Arc::clone(&this.hypervisor);
-                // `restore` is blocking on real backends (memory map +
-                // vCPU setup). Push it onto the blocking pool so we
-                // don't stall the reactor for ~10 ms a pop.
-                let result = tokio::task::spawn_blocking(move || hv.restore(snap)).await;
-                if let Ok(mut inner) = this.inner.lock() {
-                    let count = inner.in_flight.entry(snap).or_insert(0);
-                    *count = count.saturating_sub(1);
-                    if *count == 0 {
-                        inner.in_flight.remove(&snap);
-                    }
-                }
-                match result {
-                    Ok(Ok(handle)) => {
-                        if let Ok(mut inner) = this.inner.lock() {
-                            inner.queues.entry(snap).or_default().push_back(handle);
-                        }
-                    }
-                    Ok(Err(e)) => {
-                        // Common case: caller deleted the snapshot
-                        // between the take that kicked us and the
-                        // restore. Not noisy enough for `warn`.
-                        debug!(snap = snap.0, error = %e, "warm-pool refill failed");
-                    }
-                    Err(join_err) => {
-                        warn!(snap = snap.0, error = %join_err, "warm-pool refill panicked");
-                    }
-                }
-            });
-        }
     }
 }
 
@@ -304,19 +323,77 @@ mod tests {
         assert_eq!(pool.depth(snap), 4);
     }
 
+    #[tokio::test]
+    async fn drain_invalidates_pending_restores_even_if_the_snapshot_survives() {
+        let hv: Arc<dyn Hypervisor> = Arc::new(MockHypervisor::new());
+        let snap = fresh_snapshot(&*hv);
+        let pool = WarmPool::new(Arc::clone(&hv), 2);
+        let before = hv.list_vms().unwrap().len();
+        assert!(pool.take(snap).is_none());
+        pool.drain(snap);
+        // Simulate a failed backend delete. Even a successful late restore
+        // must never repopulate the drained queue or leak a VM.
+        assert!(wait_until(|| Arc::strong_count(&pool) == 1, Duration::from_secs(2)).await);
+        assert_eq!(pool.depth(snap), 0);
+        assert_eq!(hv.list_vms().unwrap().len(), before);
+    }
+
+    #[test]
+    fn late_result_cannot_consume_a_new_reservation() {
+        let hv: Arc<dyn Hypervisor> = Arc::new(MockHypervisor::new());
+        let snap = fresh_snapshot(&*hv);
+        let pool = WarmPool::new(Arc::clone(&hv), 1);
+        let reserve = || {
+            let mut inner = pool.inner.lock().unwrap();
+            let queue = inner.queues.entry(snap).or_default();
+            queue.pending += 1;
+            Refill {
+                pool: Arc::clone(&pool),
+                snap,
+                generation: Some(Arc::clone(&queue.generation)),
+            }
+        };
+
+        let before = hv.list_vms().unwrap().len();
+        let mut old = reserve();
+        let stale = hv.restore(snap).unwrap();
+        pool.drain(snap);
+        let replacement = reserve();
+        old.finish(Some(stale));
+        assert_eq!(hv.list_vms().unwrap().len(), before);
+        assert_eq!(pool.depth(snap), 0);
+        assert_eq!(pool.inner.lock().unwrap().queues[&snap].pending, 1);
+        drop(replacement); // cancellation must release this reservation
+        assert!(!pool.inner.lock().unwrap().queues.contains_key(&snap));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn delete_while_refilling_leaves_no_children() {
+        let hv: Arc<dyn Hypervisor> = Arc::new(MockHypervisor::new());
+        let snap = fresh_snapshot(&*hv);
+        let pool = WarmPool::new(Arc::clone(&hv), 2);
+        let before = hv.list_vms().unwrap().len();
+        assert!(pool.take(snap).is_none());
+        pool.drain(snap);
+        hv.delete_snapshot(snap).unwrap();
+        assert!(wait_until(|| Arc::strong_count(&pool) == 1, Duration::from_secs(2)).await);
+        assert_eq!(pool.depth(snap), 0);
+        assert_eq!(hv.list_vms().unwrap().len(), before);
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn refill_against_deleted_snapshot_does_not_panic() {
         let hv: Arc<dyn Hypervisor> = Arc::new(MockHypervisor::new());
         let snap = fresh_snapshot(&*hv);
         let pool = WarmPool::new(Arc::clone(&hv), 2);
 
-        // Kick refill, then yank the snapshot.
-        let _ = pool.take(snap);
+        // An already deleted snapshot must release every reservation.
+        // Deleting concurrently without drain can legitimately race a
+        // successful restore. The test above covers invalidating those.
         hv.delete_snapshot(snap).unwrap();
-
-        // Give the (now-doomed) refill tasks time to settle. They
-        // should fail gracefully — no panic, no stuck in-flight.
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(pool.take(snap).is_none());
+        assert!(wait_until(|| Arc::strong_count(&pool) == 1, Duration::from_secs(2)).await);
+        assert!(!pool.inner.lock().unwrap().queues.contains_key(&snap));
         assert_eq!(pool.depth(snap), 0);
     }
 }

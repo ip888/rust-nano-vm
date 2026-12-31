@@ -344,3 +344,89 @@ async fn worker_can_be_aborted_pre_accept_with_signal() {
     // SIGKILL → exits with signal, not a code. Just confirm it died.
     assert!(!status.success() || status.code().is_some());
 }
+
+/// Helper: spawn the worker with an explicit `--expected-peer-uid`.
+async fn spawn_worker_with_expected_uid(
+    tmp: &tempfile::TempDir,
+    expected_uid: u32,
+) -> (Child, PathBuf) {
+    let socket = tmp.path().join("worker.sock");
+    let child = Command::new(binary_path())
+        .arg("--socket")
+        .arg(&socket)
+        .arg("--expected-peer-uid")
+        .arg(expected_uid.to_string())
+        .env("RUST_LOG", "warn")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("spawn vmm-child");
+    for _ in 0..50 {
+        if socket.exists() {
+            return (child, socket);
+        }
+        sleep(Duration::from_millis(20)).await;
+    }
+    panic!("worker socket {} never appeared", socket.display());
+}
+
+#[cfg(unix)]
+fn own_uid(tmp: &tempfile::TempDir) -> u32 {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata(tmp.path()).unwrap().uid()
+}
+
+#[tokio::test]
+#[cfg(unix)]
+async fn expected_peer_uid_matches_own_uid_accepts_connection() {
+    // G11: when the orchestrator connects from the same UID the worker
+    // was told to expect, the worker accepts the connection and the
+    // normal request loop proceeds.
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut child, socket) = spawn_worker_with_expected_uid(&tmp, own_uid(&tmp)).await;
+    let mut stream = connect(&socket).await;
+    assert_eq!(roundtrip(&mut stream, Request::Ping).await, Response::Pong);
+    let _ = roundtrip(&mut stream, Request::Shutdown).await;
+    drop(stream);
+    let _ = timeout(Duration::from_secs(3), child.wait()).await;
+}
+
+#[tokio::test]
+#[cfg(unix)]
+async fn expected_peer_uid_mismatch_closes_connection() {
+    // G11: when the peer's UID does not match --expected-peer-uid,
+    // the worker rejects the connection before reading any frames.
+    // We can't easily spawn a connection as a different UID in an
+    // unprivileged test, so we pass a bogus UID the test process
+    // cannot have and confirm the worker drops the connection and
+    // exits non-zero.
+    let tmp = tempfile::tempdir().unwrap();
+    let bogus_uid = own_uid(&tmp).wrapping_add(1);
+    let (child, socket) = spawn_worker_with_expected_uid(&tmp, bogus_uid).await;
+    let mut stream = connect(&socket).await;
+
+    // The kernel can accept a write before the peer exits. Use a
+    // valid frame and require the specific pre-protocol rejection.
+    let _ = write_frame(&mut stream, &Request::Ping).await;
+    let response = timeout(
+        Duration::from_secs(3),
+        read_frame::<_, Response>(&mut stream),
+    )
+    .await
+    .expect("worker did not close the socket");
+    assert!(response.is_err(), "unexpected IPC response");
+    let output = timeout(Duration::from_secs(5), child.wait_with_output())
+        .await
+        .expect("worker did not exit after rejecting peer")
+        .expect("worker wait");
+    assert!(!output.status.success());
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        error.contains(&format!(
+            "peer UID {} does not match expected {bogus_uid}",
+            own_uid(&tmp)
+        )),
+        "{error}"
+    );
+}

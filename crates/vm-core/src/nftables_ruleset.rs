@@ -200,6 +200,23 @@ pub fn generate_ruleset(
         .unwrap();
     }
 
+    // --- Concurrent-connection count cap ---
+    // `ct count over N` matches when the conntrack table already
+    // holds N entries that match the rule's context (the chain is
+    // per-sandbox, so the count is per-sandbox). Available since
+    // nftables 0.9.6. Dropping NEW connections above the cap bounds
+    // the conntrack-table footprint of one sandbox without
+    // affecting established flows.
+    if let Some(cap) = policy.max_connections {
+        writeln!(
+            out,
+            "add rule inet {t} forward_egress iifname \"{iface}\" \
+             ct state new ct count over {cap} counter drop \
+             comment \"max-conns\""
+        )
+        .unwrap();
+    }
+
     // --- New-connection rate cap ---
     // Drops NEW outbound TCP connections above the configured rate,
     // regardless of allow-list. Protects the host NAT state table
@@ -531,6 +548,35 @@ mod tests {
         assert!(generate_ruleset(&p, &tn(), "nanovm-tap-01").is_ok());
         assert!(generate_ruleset(&p, &tn(), "eth0").is_ok());
         assert!(generate_ruleset(&p, &tn(), "a_b-c").is_ok());
+    }
+
+    #[test]
+    fn max_connections_emits_ct_count_rule_before_allow_list() {
+        let p = GuestNetworkPolicy {
+            allow_destinations: vec![AllowedDestination::Ipv4Cidr {
+                addr: Ipv4Addr::new(93, 184, 216, 0),
+                prefix: 24,
+                ports: vec![443],
+            }],
+            max_connections: Some(128),
+            ..Default::default()
+        };
+        let rs = generate_ruleset(&p, &tn(), "nanovm-tap-01").unwrap();
+        let cap_idx = rs.find("max-conns").expect("ct count rule emitted");
+        let allow_idx = rs.find("allow-list").expect("allow-list emitted");
+        assert!(
+            cap_idx < allow_idx,
+            "ct count rule must precede allow-list so an allow-listed dest also obeys the cap"
+        );
+        assert!(rs.contains("ct state new ct count over 128"));
+    }
+
+    #[test]
+    fn no_ct_count_rule_when_max_connections_unset() {
+        let p = GuestNetworkPolicy::default();
+        let rs = generate_ruleset(&p, &tn(), "nanovm-tap-01").unwrap();
+        assert!(!rs.contains("max-conns"));
+        assert!(!rs.contains("ct count over"));
     }
 
     #[test]

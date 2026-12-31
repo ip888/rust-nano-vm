@@ -77,21 +77,28 @@ fn escape_label(v: &str) -> std::borrow::Cow<'_, str> {
     }
 }
 
+/// Count and latency for the same set of successful fork requests.
+#[derive(Debug, Default, Clone, Copy)]
+pub(crate) struct ForkUsage {
+    pub(crate) count: u64,
+    pub(crate) total_ms: u64,
+}
+
+impl ForkUsage {
+    pub(crate) fn record(&mut self, latency_ms: u64) {
+        self.count = self.count.saturating_add(1);
+        self.total_ms = self.total_ms.saturating_add(latency_ms);
+    }
+}
+
 /// Process-local metrics, shared via `Arc<Metrics>` in `AppState`.
 #[derive(Debug)]
 pub struct Metrics {
     /// Successful fork count, keyed by token fingerprint.
     forks_total: Mutex<HashMap<String, u64>>,
-    /// Successful fork count, keyed by org id. Same denominator the
-    /// billing pipeline consumes: `rate(nanovm_forks_total_by_org{org="..."}[5m])`
-    /// is the per-org fork rate, which Stripe Metering / Orb / etc.
-    /// turn into the monthly bill. Token-level counters stay around
-    /// for operator-side per-key triage.
-    forks_total_by_org: Mutex<HashMap<String, u64>>,
-    /// Cumulative fork wall-time (ms) by org. Lets the billing pipeline
-    /// charge by compute-seconds instead of (or in addition to) fork
-    /// count.
-    fork_latency_ms_sum_by_org: Mutex<HashMap<String, u64>>,
+    /// Keep the two per-organization values under one lock so a concurrent
+    /// report cannot pair a new count with an old latency sum or vice versa.
+    forks_by_org: Mutex<HashMap<String, ForkUsage>>,
     /// Fork attempts rejected by the per-token quota (429).
     throttled_total: Mutex<HashMap<String, u64>>,
     /// Fork attempts rejected by the per-token quota (429), keyed by
@@ -157,8 +164,7 @@ impl Default for Metrics {
     fn default() -> Self {
         Self {
             forks_total: Mutex::default(),
-            forks_total_by_org: Mutex::default(),
-            fork_latency_ms_sum_by_org: Mutex::default(),
+            forks_by_org: Mutex::default(),
             throttled_total: Mutex::default(),
             throttled_total_by_org: Mutex::default(),
             fork_latency_ms_sum: AtomicU64::new(0),
@@ -197,11 +203,8 @@ impl Metrics {
         if let Ok(mut map) = self.forks_total.lock() {
             *map.entry(token_fp.to_owned()).or_insert(0) += 1;
         }
-        if let Ok(mut map) = self.forks_total_by_org.lock() {
-            *map.entry(org.to_owned()).or_insert(0) += 1;
-        }
-        if let Ok(mut map) = self.fork_latency_ms_sum_by_org.lock() {
-            *map.entry(org.to_owned()).or_insert(0) += latency_ms;
+        if let Ok(mut map) = self.forks_by_org.lock() {
+            map.entry(org.to_owned()).or_default().record(latency_ms);
         }
         // Cumulative histogram: bump every finite bucket whose upper
         // bound the observation does NOT exceed, THEN the count (which
@@ -289,25 +292,16 @@ impl Metrics {
     /// triples. Used by `GET /v1/usage/by-org` to render the
     /// caller's billing-relevant totals without scraping `/metrics`.
     pub fn forks_by_org_snapshot(&self) -> Vec<(String, u64, u64)> {
-        let counts = self
-            .forks_total_by_org
-            .lock()
-            .map(|m| m.clone())
-            .unwrap_or_default();
-        let sums = self
-            .fork_latency_ms_sum_by_org
-            .lock()
-            .map(|m| m.clone())
-            .unwrap_or_default();
-        let mut keys: std::collections::BTreeSet<String> = counts.keys().cloned().collect();
-        keys.extend(sums.keys().cloned());
-        keys.into_iter()
-            .map(|k| {
-                let c = counts.get(&k).copied().unwrap_or(0);
-                let s = sums.get(&k).copied().unwrap_or(0);
-                (k, c, s)
-            })
-            .collect()
+        let mut rows: Vec<_> = match self.forks_by_org.lock() {
+            Ok(map) => map
+                .iter()
+                .map(|(org, usage)| (org.clone(), usage.count, usage.total_ms))
+                .collect(),
+            Err(_) => return Vec::new(),
+        };
+        // Release the writer lock before sorting or formatting a scrape.
+        rows.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        rows
     }
 
     /// Record a fork served from the warm pool.
@@ -438,25 +432,22 @@ impl Metrics {
             "# HELP nanovm_forks_total_by_org Successful forks, rolled up per org (billing dimension).\n",
         );
         out.push_str("# TYPE nanovm_forks_total_by_org counter\n");
-        if let Ok(map) = self.forks_total_by_org.lock() {
-            for (org, n) in sorted_pairs(&map) {
-                let org = escape_label(org.as_str());
-                let _ = writeln!(out, "nanovm_forks_total_by_org{{org=\"{org}\"}} {n}");
-            }
+        let usage = self.forks_by_org_snapshot();
+        for (org, n, _) in &usage {
+            let org = escape_label(org);
+            let _ = writeln!(out, "nanovm_forks_total_by_org{{org=\"{org}\"}} {n}");
         }
 
         out.push_str(
             "# HELP nanovm_fork_latency_ms_sum_by_org Cumulative fork wall-time (ms), per org.\n",
         );
         out.push_str("# TYPE nanovm_fork_latency_ms_sum_by_org counter\n");
-        if let Ok(map) = self.fork_latency_ms_sum_by_org.lock() {
-            for (org, n) in sorted_pairs(&map) {
-                let org = escape_label(org.as_str());
-                let _ = writeln!(
-                    out,
-                    "nanovm_fork_latency_ms_sum_by_org{{org=\"{org}\"}} {n}"
-                );
-            }
+        for (org, _, n) in &usage {
+            let org = escape_label(org);
+            let _ = writeln!(
+                out,
+                "nanovm_fork_latency_ms_sum_by_org{{org=\"{org}\"}} {n}"
+            );
         }
 
         out.push_str(
@@ -761,13 +752,52 @@ mod tests {
     }
 
     #[test]
+    fn concurrent_org_reports_pair_each_count_with_its_latency() {
+        let m = Metrics::new();
+        m.record_fork("fixture", "acme", 7);
+        let start = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                start.wait();
+                for _ in 0..2_000 {
+                    m.record_fork("fixture", "acme", 7);
+                }
+            });
+            start.wait();
+            for _ in 0..256 {
+                let rows = m.forks_by_org_snapshot();
+                let (_, count, sum) = rows[0];
+                assert_eq!(sum, count * 7, "inconsistent usage response");
+
+                let text = m.render_text();
+                let value = |metric: &str| {
+                    let prefix = format!("{metric}{{org=\"acme\"}} ");
+                    text.lines()
+                        .find_map(|line| line.strip_prefix(&prefix))
+                        .unwrap()
+                        .parse::<u64>()
+                        .unwrap()
+                };
+                assert_eq!(
+                    value("nanovm_fork_latency_ms_sum_by_org"),
+                    value("nanovm_forks_total_by_org") * 7,
+                    "inconsistent Prometheus scrape"
+                );
+            }
+        });
+        assert_eq!(
+            m.forks_by_org_snapshot(),
+            [("acme".to_owned(), 2_001, 14_007)]
+        );
+    }
+
+    #[test]
     fn forks_by_org_snapshot_returns_count_and_total_ms_per_org() {
         let m = Metrics::new();
         m.record_fork("tok-alpha-12", "acme", 7);
         m.record_fork("tok-alpha-12", "acme", 9);
         m.record_fork("tok-beta-12", "globex", 14);
         let snap = m.forks_by_org_snapshot();
-        // BTreeSet keys → sorted output.
         assert_eq!(
             snap,
             vec![("acme".to_owned(), 2, 16), ("globex".to_owned(), 1, 14),]

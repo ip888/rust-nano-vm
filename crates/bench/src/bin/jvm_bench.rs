@@ -5,17 +5,16 @@
 //! as an initramfs guest, waits for the in-guest warmup driver to
 //! emit `NANOVM_PETCLINIC_READY` on the serial console, snapshots
 //! the guest, then forks the snapshot N times and measures the
-//! per-fork "time to a ready guest" latency.
+//! per-fork restore latency, including the Java acknowledgment.
 //!
 //! ## Cold vs warm snapshot
 //!
 //! The bench supports three modes via `--snapshot-at`:
 //!
 //! - **`warm`** (default) — snapshot AFTER the ready marker. Each
-//!   restored fork is instantly serving; the reported latency is just
-//!   the `restore()` cost. This is the marketing number.
+//!   sample measures `restore()`. No new readiness marker is awaited.
 //!
-//! - **`cold`** — snapshot as soon as the guest kernel finishes boot
+//! - **`cold`** — snapshot when the JVM first accepts TCP
 //!   (before the ready marker). Each forked child still has to
 //!   complete Spring context init + warmup after the restore, so the
 //!   reported latency is `restore()` + wait-for-marker in the child.
@@ -72,7 +71,7 @@ fn main() {
 
 #[cfg(feature = "kvm")]
 mod inner {
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
     use std::sync::Arc;
     use std::time::{Duration, Instant};
 
@@ -80,6 +79,8 @@ mod inner {
     use clap::{Parser, ValueEnum};
     use vm_core::{Hypervisor, SnapshotId, VmConfig, VmId};
     use vm_kvm::KvmHypervisor;
+
+    use crate::probe_http_until_200;
 
     // `serial_output` is a KVM-specific helper, not part of the
     // `Hypervisor` trait, so every function that needs to read guest
@@ -169,6 +170,43 @@ mod inner {
         /// Print every Nth fork's latency for visibility.
         #[arg(long, default_value_t = 5)]
         pub progress_every: usize,
+
+        /// Optional directory that receives one serial-console dump per
+        /// forked guest (`<phase>-<idx>.log`). Intended for the real-KVM
+        /// G4 verification procedure (`docs/java-fork-entropy-verify.md`)
+        /// where the probe application prints bytes to stdout that the
+        /// verifier later greps. Left unset, the bench dumps nothing.
+        #[arg(long)]
+        pub serial_dump_dir: Option<PathBuf>,
+
+        /// Keep each fork alive for this many seconds after it has
+        /// reached `READY_MARKER`, instead of tearing it down right
+        /// after the latency measurement. Lets the G4 verifier reach
+        /// the fork's probe HTTP endpoint from the host before the
+        /// guest is destroyed. 0 (default) keeps the previous
+        /// tear-down-immediately behaviour.
+        #[arg(long, default_value_t = 0)]
+        pub hold_fork_secs: u64,
+
+        /// Optional HTTP URL to probe after each fork's restore to
+        /// measure the real "time to first HTTP 200" (not just the
+        /// serial marker). Expects the URL to be reachable from the
+        /// host — i.e. a `virtio-net-smoltcp` port proxy is in play.
+        /// Timeout is 30 s per probe. Left unset (default), no HTTP
+        /// probing happens and behaviour is identical to earlier
+        /// bench runs.
+        #[arg(long)]
+        pub wait_http: Option<String>,
+
+        /// Sleep this many milliseconds between snapshot creation
+        /// and the very first fork of each phase. Default 0 (no
+        /// delay). Used to diagnose slow first-fork reseed: if the
+        /// first reseed_rpc stays slow at e.g. 30 s delay, the cost
+        /// is first-touch memory work; if it drops, the snapshot
+        /// was still being written to disk or the golden VM was
+        /// competing for the host.
+        #[arg(long, default_value_t = 0)]
+        pub pre_fork_delay_ms: u64,
     }
 
     pub(crate) fn run() -> Result<()> {
@@ -214,6 +252,21 @@ mod inner {
             kernel: Some(args.kernel.clone()),
             initrd: Some(args.initramfs.clone()),
             cmdline: "console=ttyS0,115200 panic=-1 rdinit=/sbin/init".into(),
+            // The Java rootfs now carries `nanovm-agent`, so the
+            // engine's post-fork entropy seal (default on) can be
+            // delivered on every fork. Setting `vsock_cid` here is
+            // what makes the engine actually run `ReseedEntropy` +
+            // `NotifyFork` on the restored guest; leaving it None
+            // would now be refused by the engine (PR #429). CID 3
+            // is the first guest CID; the agent connects out to
+            // host CID 2 on port 1024.
+            vsock_cid: Some(3),
+            // The rootfs ships the Spring Boot fork hook, so hold each
+            // restore until Java has reseeded its own generators. The
+            // first fork reads its memory from disk and can take
+            // seconds on a slow one; the deadline only bounds failure.
+            expect_fork_hook: true,
+            fork_hook_timeout: Duration::from_secs(60),
             ..VmConfig::default()
         };
         let golden = hv.create_vm(&cfg).context("create golden VM")?;
@@ -274,6 +327,12 @@ mod inner {
             None
         };
 
+        let serial_dump_dir = args.serial_dump_dir.as_deref();
+        if let Some(dir) = serial_dump_dir {
+            std::fs::create_dir_all(dir)
+                .with_context(|| format!("create serial-dump dir {}", dir.display()))?;
+        }
+
         let cold_stats = if let Some(snap) = cold_snap {
             Some(bench_snapshot(
                 hv,
@@ -284,6 +343,10 @@ mod inner {
                 args.progress_every,
                 args.warmup_secs,
                 /* wait_ready_in_fork */ true,
+                serial_dump_dir,
+                args.hold_fork_secs,
+                args.wait_http.as_deref(),
+                args.pre_fork_delay_ms,
             )?)
         } else {
             None
@@ -299,6 +362,10 @@ mod inner {
                 args.progress_every,
                 args.warmup_secs,
                 /* wait_ready_in_fork */ false,
+                serial_dump_dir,
+                args.hold_fork_secs,
+                args.wait_http.as_deref(),
+                args.pre_fork_delay_ms,
             )?)
         } else {
             None
@@ -348,9 +415,7 @@ mod inner {
     /// still has to redo its warmup after the restore, so the
     /// delta is the guest-side JIT warmup time.
     ///
-    /// Returns a [`PhasePair`] carrying both PhaseStats so the
-    /// final cross-phase summary can present the honest restore-
-    /// cost comparison alongside the time-to-ready comparison.
+    /// Compare only restore times across modes. Only cold forks wait for a new marker.
     #[allow(clippy::too_many_arguments)]
     fn bench_snapshot(
         hv: &KvmHypervisor,
@@ -361,7 +426,11 @@ mod inner {
         progress_every: usize,
         wait_ready_secs: u64,
         wait_ready_in_fork: bool,
-    ) -> Result<PhasePair> {
+        serial_dump_dir: Option<&Path>,
+        hold_fork_secs: u64,
+        wait_http: Option<&str>,
+        pre_fork_delay_ms: u64,
+    ) -> Result<PhaseStats> {
         println!("\n=== {label} phase: {forks} measured forks (+{warmup} warmup) ===",);
 
         let total_iters = forks + warmup;
@@ -370,6 +439,12 @@ mod inner {
         let phase_start = Instant::now();
 
         for i in 0..total_iters {
+            if i == 0 && pre_fork_delay_ms > 0 {
+                eprintln!(
+                    "  {label} pre-fork-delay-ms={pre_fork_delay_ms} (sleeping before first fork)"
+                );
+                std::thread::sleep(Duration::from_millis(pre_fork_delay_ms));
+            }
             let t = Instant::now();
             let fork = hv
                 .restore(snap)
@@ -386,49 +461,88 @@ mod inner {
 
             if i >= warmup {
                 restore_samples.push(restore_lat);
-                total_samples.push(total_lat);
+                if wait_ready_in_fork {
+                    total_samples.push(total_lat);
+                }
+            }
+            if let Some(url) = wait_http {
+                match probe_http_until_200(url, Duration::from_secs(30)) {
+                    Ok(elapsed) => {
+                        eprintln!("  {label} fork #{i} http_200_us={}", elapsed.as_micros())
+                    }
+                    Err(e) => eprintln!("  {label} fork #{i} http probe failed: {e:#}"),
+                }
+            }
+            if hold_fork_secs > 0 {
+                // Hold this fork alive long enough for the G4 verifier
+                // (an external process on the host) to hit its probe
+                // HTTP endpoint and record `/dev/urandom` + fork_id
+                // before we destroy the VM.
+                std::thread::sleep(Duration::from_secs(hold_fork_secs));
+            }
+            // Dump the serial AFTER the hold so the per-fork log
+            // captures everything the guest wrote while alive —
+            // including the entropy probe's NANOVM_ENTROPY_PROBE
+            // lines, which print ~hundreds of ms after `fork_id
+            // updated` and were being cut off when the dump ran
+            // before the hold.
+            if let Some(dir) = serial_dump_dir {
+                if let Err(e) = dump_serial(hv, fork.id, dir, label, i) {
+                    eprintln!("  {label} fork #{i} serial dump failed: {e:#}");
+                }
             }
             finalize(hv, fork.id);
 
-            if progress_every > 0 && (i + 1) % progress_every == 0 {
+            if progress_every > 0 && (i == 0 || (i + 1) % progress_every == 0) {
                 eprintln!(
-                    "  {label} {}/{}: restore={:?} total={:?}",
+                    "  {label} {}/{}: restore={:?} total={:?} ({})",
                     i + 1,
                     total_iters,
                     restore_lat,
                     total_lat,
+                    if i < warmup { "discarded" } else { "measured" },
                 );
             }
         }
 
         let total = phase_start.elapsed();
         let restore_stats = PhaseStats::from_samples(
-            format!("{label} (restore only — honest fork cost)"),
+            format!("{label} (restore including Java acknowledgment)"),
             restore_samples,
             total,
         );
-        let total_stats = PhaseStats::from_samples(
-            format!("{label} (restore + wait-for-ready)"),
-            total_samples,
-            total,
-        );
         restore_stats.print_report();
-        total_stats.print_report();
-        Ok(PhasePair {
-            restore: restore_stats,
-            total: total_stats,
-        })
+        if wait_ready_in_fork {
+            PhaseStats::from_samples(
+                format!("{label} (restore + wait for guest READY)"),
+                total_samples,
+                total,
+            )
+            .print_report();
+        } else {
+            println!("Warm restore does not poll a fresh guest READY marker.");
+        }
+        Ok(restore_stats)
     }
 
-    /// Pair of per-phase statistics: the raw `restore()` cost and
-    /// the time to a ready guest. `warm`-mode phases have the two
-    /// identical by construction (the guest is already ready at
-    /// snapshot time, so `wait_for_marker` returns immediately);
-    /// `cold`-mode phases have `total` > `restore` by the guest's
-    /// JIT warmup time.
-    pub(crate) struct PhasePair {
-        restore: PhaseStats,
-        total: PhaseStats,
+    /// Write the current serial transcript of `vm` to
+    /// `<dir>/<label>-<idx>.log`. Best-effort: used only by the real-KVM
+    /// G4 verification procedure and silently skipped if the serial
+    /// backend returns an error.
+    fn dump_serial(
+        hv: &KvmHypervisor,
+        vm: VmId,
+        dir: &Path,
+        label: &str,
+        idx: usize,
+    ) -> Result<()> {
+        let bytes = hv
+            .serial_output(vm)
+            .with_context(|| format!("read serial output for vm {}", vm.0))?;
+        let path = dir.join(format!("{}-{idx}.log", label.to_ascii_lowercase()));
+        std::fs::write(&path, bytes)
+            .with_context(|| format!("write serial dump {}", path.display()))?;
+        Ok(())
     }
 
     /// Poll the guest's serial output until `marker` appears or the
@@ -539,7 +653,7 @@ mod inner {
         fn print_report(&self) {
             println!("--- {} results ---", self.label);
             println!("  n:      {}", self.n);
-            println!("  total:  {:?}", self.total);
+            println!("  phase wall time including warmups: {:?}", self.total);
             println!("  p50:    {:?}", self.p50);
             println!("  p95:    {:?}", self.p95);
             println!("  p99:    {:?}", self.p99);
@@ -557,66 +671,52 @@ mod inner {
         sorted[idx.min(sorted.len() - 1)]
     }
 
-    fn print_comparison(cold: &PhasePair, warm: &PhasePair) {
-        // Section 1: honest fork cost. This is the apples-to-apples
-        // restore()-only comparison — warm and cold measure the same
-        // thing, so a near-1.0× speedup here is CORRECT and important.
-        // It proves the MAP_PRIVATE fork mechanism costs the same
-        // regardless of guest-side state at snapshot time.
-        println!("\n=== cold vs warm — honest fork cost (restore only) ===");
-        println!("| metric | cold | warm | speedup |");
-        println!("|--------|------|------|---------|");
-        let row = |name: &str, c: Duration, w: Duration| {
-            let speedup = if w.as_nanos() > 0 {
-                c.as_secs_f64() / w.as_secs_f64()
-            } else {
-                0.0
-            };
-            println!("| {name:<6} | {c:?} | {w:?} | {speedup:.2}x |");
-        };
-        row("p50", cold.restore.p50, warm.restore.p50);
-        row("p95", cold.restore.p95, warm.restore.p95);
-        row("p99", cold.restore.p99, warm.restore.p99);
-        row("mean", cold.restore.mean, warm.restore.mean);
-        println!(
-            "\nnote: both columns measure `hv.restore()` wall-clock only. \
-             This is the honest fork-mechanism cost; expect ~1x speedup \
-             because the fork itself is the same MAP_PRIVATE operation \
-             regardless of snapshot age."
-        );
-
-        // Section 2: time-to-ready (what a product user actually sees).
-        // Here the speedup IS large because the warm snapshot captures
-        // a JIT-warmed JVM — the forked child is immediately serving.
-        // The cold snapshot captures the JVM just after it bound :8080,
-        // so each forked child redoes 30 s of JIT warmup before READY.
-        println!("\n=== cold vs warm — time-to-ready (product metric) ===");
-        println!("| metric | cold | warm | speedup |");
-        println!("|--------|------|------|---------|");
-        let row2 = |name: &str, c: Duration, w: Duration| {
-            let speedup = if w.as_nanos() > 0 {
-                c.as_secs_f64() / w.as_secs_f64()
-            } else {
-                0.0
-            };
-            println!("| {name:<6} | {c:?} | {w:?} | {speedup:.1}x |");
-        };
-        row2("p50", cold.total.p50, warm.total.p50);
-        row2("p95", cold.total.p95, warm.total.p95);
-        row2("p99", cold.total.p99, warm.total.p99);
-        row2("mean", cold.total.mean, warm.total.mean);
-        println!(
-            "\nnote: time-to-ready = `hv.restore()` + wait-for-{READY_MARKER}. \
-             Warm snapshots signal READY immediately on restore; cold \
-             snapshots force each forked child to rerun the 30 s JIT \
-             warmup loop. The huge speedup is the SNAPSHOT-STATE value, \
-             not the fork-mechanism value. Both are real but measure \
-             different things."
-        );
+    fn print_comparison(cold: &PhaseStats, warm: &PhaseStats) {
+        println!("\n=== cold vs warm snapshots — restore including Java acknowledgment ===");
+        println!("| metric | cold | warm |");
+        println!("|--------|------|------|");
+        for (name, c, w) in [
+            ("p50", cold.p50, warm.p50),
+            ("p95", cold.p95, warm.p95),
+            ("p99", cold.p99, warm.p99),
+            ("mean", cold.mean, warm.mean),
+        ] {
+            println!("| {name:<6} | {c:?} | {w:?} |");
+        }
+        println!("Use nanovm-java-demo for application HTTP measurements.");
     }
 }
 
 #[cfg(feature = "kvm")]
 fn main() -> anyhow::Result<()> {
     inner::run()
+}
+
+/// Minimal "wait for HTTP 200" probe. Uses the blocking `reqwest`
+/// client so the bench loop stays sync and single-threaded. Polls at
+/// 5 ms cadence until 200, a non-transient HTTP status, or the
+/// deadline — whichever first. Returns the wall-clock from the start
+/// of the probe. Diagnostic-only: a failure (timeout, connection
+/// reset) is logged by the caller, never breaks the fork loop.
+#[cfg(feature = "kvm")]
+fn probe_http_until_200(
+    url: &str,
+    deadline: std::time::Duration,
+) -> anyhow::Result<std::time::Duration> {
+    use std::time::Instant;
+    let client = reqwest::blocking::Client::builder()
+        .timeout(std::time::Duration::from_secs(2))
+        .build()?;
+    let start = Instant::now();
+    loop {
+        match client.get(url).send() {
+            Ok(resp) if resp.status().as_u16() == 200 => return Ok(start.elapsed()),
+            Ok(_) | Err(_) => {
+                if start.elapsed() >= deadline {
+                    anyhow::bail!("http probe {url}: no 200 within {deadline:?}");
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        }
+    }
 }

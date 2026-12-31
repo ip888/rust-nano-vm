@@ -1,0 +1,1 @@
+{"binary":"worker","fixtures":["fixture.txt"],"memory_mib":192,"ready_file":"ready","fork_ack":true}

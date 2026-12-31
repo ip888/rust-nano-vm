@@ -1,0 +1,77 @@
+name: sandbox-images
+
+# Build and smoke-test the three sandbox rootfs images
+# (`node-20`, `python-3-12`, `headless-chrome`) on every push and
+# every PR that touches their build inputs.
+#
+# The smoke test runs the language binary inside the plain docker
+# container — no KVM. The rootfs.ext4 pack uses `mkfs.ext4 -d` to
+# populate the image from the exported docker tarball without a
+# loopback mount (which GitHub-hosted runners refuse). Booting the
+# image as a microVM rootfs is validated on the laptop separately
+# once the template registry lands on the host.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "tools/node-rootfs/**"
+      - "tools/python-rootfs/**"
+      - "tools/chrome-rootfs/**"
+      - "crates/guest-agent/**"
+      - ".github/workflows/sandbox-images.yml"
+  pull_request:
+    paths:
+      - "tools/node-rootfs/**"
+      - "tools/python-rootfs/**"
+      - "tools/chrome-rootfs/**"
+      - "crates/guest-agent/**"
+      - ".github/workflows/sandbox-images.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: ${{ matrix.image }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - image: node-20
+            dir: tools/node-rootfs
+          - image: python-3-12
+            dir: tools/python-rootfs
+          - image: headless-chrome
+            dir: tools/chrome-rootfs
+    env:
+      IMAGE_TAG: nanovm-${{ matrix.image }}-rootfs:ci
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up Docker buildx
+        uses: docker/setup-buildx-action@v3
+      - name: Install shellcheck + e2fsprogs
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends shellcheck e2fsprogs
+      - name: shellcheck build.sh and init.sh
+        run: shellcheck ${{ matrix.dir }}/build.sh ${{ matrix.dir }}/init.sh
+      - name: Build + smoke-test + pack rootfs.ext4
+        run: bash ${{ matrix.dir }}/build.sh
+      - name: Report sizes and hashes
+        run: |
+          docker image inspect "${IMAGE_TAG}" --format 'docker image size={{.Size}} bytes'
+          ls -lh ${{ matrix.dir }}/cache/rootfs.ext4
+          echo "rootfs.ext4 sha256: $(cat ${{ matrix.dir }}/cache/rootfs.sha256)"
+      - name: Upload rootfs artefacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.image }}-rootfs
+          path: |
+            ${{ matrix.dir }}/cache/rootfs.ext4
+            ${{ matrix.dir }}/cache/rootfs.sha256
+            ${{ matrix.dir }}/cache/image.tar
+            ${{ matrix.dir }}/cache/image.sha256
+          if-no-files-found: error
+          retention-days: 14

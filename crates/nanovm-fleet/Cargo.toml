@@ -13,6 +13,7 @@ categories = ["virtualization"]
 path = "src/lib.rs"
 
 [dependencies]
+rustix = { version = "1", features = ["process"] }
 vm-core.workspace = true
 vmm-ipc.workspace = true
 serde.workspace = true

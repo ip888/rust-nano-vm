@@ -8,10 +8,10 @@ Scope, commercial terms, data handling, and acceptance criteria are agreed
 before work begins.
 
 Current evidence
-The public JVM prototype is Spring Boot 3.x Spring Petclinic with JDK 21 on
-Linux x86_64 and KVM. A warmed snapshot restored 20 forks at 3.37 ms p50 with
-zero failures in that measurement run. This is a prototype result, not a
-compatibility or latency guarantee for another workload.
+Three restored Spring Petclinic guests on JDK 21 returned HTTP 200 and kept
+independent H2 edits on one Intel KVM laptop. Earlier attempts encountered a
+server timeout and memory pressure. See https://nanovm.app/#results for the
+tested revision, timing boundaries and limitations. Performance varies by workload.
 
 Prerequisites
 * One representative workload with a reproducible build and readiness check.

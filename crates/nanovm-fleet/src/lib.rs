@@ -44,10 +44,9 @@
 //! The `Hypervisor` trait is synchronous; `vmm-ipc` is
 //! `tokio`-async. Each trait method drives the IPC roundtrip via a
 //! shared multi-thread runtime owned by the [`ProcessFleet`]. The
-//! control plane already wraps `spawn_blocking` around hypervisor
-//! calls in the routes layer, so blocking the caller for the
-//! duration of the IPC round-trip is the documented contract — no
-//! reactor stall.
+//! control plane can enter this synchronous interface directly from
+//! a Tokio handler. IpcRuntime keeps nested runtime entry and shutdown
+//! out of the handler's async context.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
@@ -264,13 +263,48 @@ pub struct ProcessFleet {
     /// borrowed) so the fleet works in non-tokio callers — the
     /// control plane creates a dedicated worker pool when it
     /// installs the fleet.
-    runtime: Arc<tokio::runtime::Runtime>,
+    runtime: IpcRuntime,
     /// Pre-spawned idle workers waiting for `create_vm`. Each
     /// entry is a fully-handshaken worker that hasn't seen
     /// `CreateVm` yet. `create_vm` pops the front; a separate
     /// refill keeps the queue at `config.warm_pool_size`. Empty
     /// when `warm_pool_size == 0`.
     warm_pool: Mutex<std::collections::VecDeque<WarmEntry>>,
+}
+
+// Runtime::block_on and synchronous runtime shutdown both panic when
+// called directly from an async task. Keep this boundary inside the fleet
+// so it also covers warm worker creation and startup error paths.
+struct IpcRuntime(Option<tokio::runtime::Runtime>);
+
+impl IpcRuntime {
+    fn block_on<F>(&self, future: F) -> F::Output
+    where
+        F: std::future::Future + Send,
+        F::Output: Send,
+    {
+        use tokio::runtime::{Handle, RuntimeFlavor};
+        let run = || self.0.as_ref().expect("live IPC runtime").block_on(future);
+        match Handle::try_current() {
+            Err(_) => run(),
+            Ok(handle) if handle.runtime_flavor() == RuntimeFlavor::MultiThread => {
+                tokio::task::block_in_place(run)
+            }
+            // A current-thread runtime cannot hand off its reactor. The
+            // IPC runtime owns independent I/O and timer drivers.
+            Ok(_) => std::thread::scope(|scope| scope.spawn(run).join().expect("IPC thread")),
+        }
+    }
+}
+
+impl Drop for IpcRuntime {
+    fn drop(&mut self) {
+        if tokio::runtime::Handle::try_current().is_ok() {
+            if let Some(runtime) = self.0.take() {
+                runtime.shutdown_background();
+            }
+        }
+    }
 }
 
 impl std::fmt::Debug for ProcessFleet {
@@ -309,6 +343,7 @@ impl ProcessFleet {
             .enable_time()
             .thread_name("nanovm-fleet-ipc")
             .build()?;
+        let runtime = IpcRuntime(Some(runtime));
         let snapshot_namespace = create_snapshot_namespace(&config.snapshot_root)?;
         let fleet = Self {
             config,
@@ -318,7 +353,7 @@ impl ProcessFleet {
             snapshot_routing: Mutex::new(()),
             next_vm_id: AtomicU64::new(1),
             next_snapshot_id: AtomicU64::new(1),
-            runtime: Arc::new(runtime),
+            runtime,
             warm_pool: Mutex::new(std::collections::VecDeque::new()),
         };
         // Synchronously fill the pool to its target depth so the
@@ -451,6 +486,10 @@ impl ProcessFleet {
         if let Some(parent) = &self.config.cgroup_parent {
             cmd.arg("--cgroup-parent").arg(parent);
         }
+        // Authenticate the connecting fleet even when the jailer changes
+        // the worker UID. Always pass the check through both launch paths.
+        cmd.arg("--expected-peer-uid")
+            .arg(rustix::process::geteuid().as_raw().to_string());
         // CI occasionally races an in-flight relink of the jailer/worker
         // binary and returns ETXTBSY from execve(). Treat that as transient.
         let mut child = None;
@@ -1190,7 +1229,10 @@ impl Hypervisor for ProcessFleet {
     fn vm_meta(&self, id: VmId) -> VmResult<VmMeta> {
         let resp = self.dispatch_remapped(id, |worker_id| Request::VmMeta { id: worker_id })?;
         unwrap_response(resp, |r| match r {
-            Response::VmMeta(m) => Ok(m),
+            Response::VmMeta(mut meta) => {
+                meta.id = id;
+                Ok(meta)
+            }
             other => Err(other),
         })
     }

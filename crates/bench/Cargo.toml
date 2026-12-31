@@ -29,6 +29,10 @@ path = "src/bin/parallel_fork_bench.rs"
 name = "nanovm-java-demo"
 path = "src/bin/java_demo.rs"
 
+[[bin]]
+name = "nanovm-template-warm"
+path = "src/bin/template_warm.rs"
+
 [dependencies]
 vm-core.workspace = true
 vm-kvm = { workspace = true }
@@ -37,6 +41,11 @@ control-plane.workspace = true
 clap.workspace = true
 anyhow.workspace = true
 tokio.workspace = true
+# `nanovm-template-warm` drives the control plane over HTTP, so it
+# doesn't need the `kvm` feature. The host it runs against still does.
+reqwest.workspace = true
+serde = { workspace = true, features = ["derive"] }
+serde_json.workspace = true
 
 # The bench is a KVM-only tool, but enabling `vm-kvm/kvm` *unconditionally*
 # turns the feature on for every other workspace member that depends on

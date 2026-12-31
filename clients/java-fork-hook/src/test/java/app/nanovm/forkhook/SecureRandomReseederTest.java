@@ -14,31 +14,37 @@ import org.junit.jupiter.api.Test;
 final class SecureRandomReseederTest {
 
     @Test
-    void registerThenReseedAdvancesSha1PrngStream() throws NoSuchAlgorithmException {
-        SecureRandom sha1 = SecureRandom.getInstance("SHA1PRNG");
-        // Record 16 bytes from the (deterministic) stream BEFORE the fork hook fires.
-        byte[] before = new byte[16];
-        sha1.nextBytes(before);
+    void registerThenReseedChangesSha1PrngStream() throws NoSuchAlgorithmException {
+        // Honest proof that `onFork` really mixes entropy into SHA1PRNG: seed a reference
+        // instance and a test instance with the same explicit key, draw the first 16 bytes
+        // from the test instance (equivalent to drawing the first 16 of the reference), then
+        // fire the fork event and draw another 16 from the test instance. Those 16 must
+        // differ from the reference instance's bytes 16..32, which is what the test instance
+        // would have produced without a reseed.
+        byte[] key = new byte[32];
+        new SecureRandom().nextBytes(key);
 
-        SecureRandomReseeder reseeder = new SecureRandomReseeder().register(sha1);
+        SecureRandom ref = SecureRandom.getInstance("SHA1PRNG");
+        ref.setSeed(key);
+        byte[] refStream = new byte[32];
+        ref.nextBytes(refStream);
+        byte[] refLate = Arrays.copyOfRange(refStream, 16, 32);
+
+        SecureRandom test = SecureRandom.getInstance("SHA1PRNG");
+        test.setSeed(key);
+        byte[] early = new byte[16];
+        test.nextBytes(early);
+        assertFalse(Arrays.equals(early, refLate), "sanity: first 16 cannot equal late 16");
+
+        SecureRandomReseeder reseeder = new SecureRandomReseeder().register(test);
         assertEquals(1, reseeder.registered());
-
         reseeder.onFork(new ForkEvent("fork-1"));
 
-        byte[] after = new byte[16];
-        sha1.nextBytes(after);
-        // A reseed mixes fresh entropy into the state, so the next draws must differ from a
-        // continuation of the pre-reseed stream. Compare to the deterministic continuation of
-        // the pre-reseed stream and require inequality.
-        SecureRandom twin = SecureRandom.getInstance("SHA1PRNG");
-        byte[] discard = new byte[16];
-        twin.nextBytes(discard); // mirror the first draw
-        // Seed twin the same as `sha1` was at construction by exercising the same provider
-        // defaults — we cannot clone state, so we use a looser check: `after` must not equal
-        // `before` (would be a regression where setSeed was a no-op). This is a weak check by
-        // design because JCE SHA1PRNG state is opaque; the strong proof lives in the integration
-        // test on real KVM.
-        assertFalse(Arrays.equals(before, after), "reseed must advance SHA1PRNG state");
+        byte[] late = new byte[16];
+        test.nextBytes(late);
+        assertFalse(
+                Arrays.equals(refLate, late),
+                "reseed must change SHA1PRNG output from what it would have produced");
     }
 
     @Test

@@ -60,23 +60,25 @@ fn vmm_child_binary() -> PathBuf {
 }
 
 /// Build a shell stub that ignores every jailer-specific arg
-/// except `--vmm-child-binary` + `--socket` and execs the worker
+/// except the binary, socket and required peer UID, then exec the worker
 /// directly. This lets the test exercise the orchestration loop
 /// on any Linux host without needing cgroup v2 delegation.
 fn make_stub_jailer(dir: &Path) -> PathBuf {
     let script = dir.join("stub-jailer.sh");
     let body = r#"#!/bin/sh
-# Parse out --vmm-child-binary and --socket; ignore everything else.
+EXPECTED=""
 WORKER=""
 SOCKET=""
 while [ $# -gt 0 ]; do
     case "$1" in
         --vmm-child-binary) WORKER="$2"; shift 2 ;;
         --socket) SOCKET="$2"; shift 2 ;;
+        --expected-peer-uid) EXPECTED="$2"; shift 2 ;;
         *) shift ;;
     esac
 done
-exec "$WORKER" --socket "$SOCKET"
+[ -n "$EXPECTED" ] || exit 2
+exec "$WORKER" --socket "$SOCKET" --expected-peer-uid "$EXPECTED"
 "#;
     fs::write(&script, body).expect("write stub");
     let mut perm = fs::metadata(&script).unwrap().permissions();
@@ -185,6 +187,10 @@ fn restore_roundtrips_via_export_and_adopt_to_a_fresh_worker() {
     let live = fleet.list_vms().expect("list_vms");
     assert_eq!(live.len(), 2);
 
+    // Enriching GET /v1/vms must not replace both ids by worker-local 1.
+    for handle in &live {
+        assert_eq!(fleet.vm_meta(handle.id).unwrap().id, handle.id);
+    }
     // Both workers should be addressable independently.
     assert!(fleet.state(h.id).is_ok());
     assert!(fleet.state(restored.id).is_ok());
@@ -413,4 +419,37 @@ fn repeated_cross_worker_restore_remains_stable() {
     fleet.delete_snapshot(snapshot).expect("delete snapshot");
     assert_eq!(fleet.worker_count(), 0);
     assert_eq!(fleet.snapshot_route_count(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fleet_can_drop_inside_server_runtime() {
+    let dir = tempfile::tempdir().unwrap();
+    drop(make_fleet(dir.path()));
+    assert_eq!(
+        fs::read_dir(dir.path().join("snapshots")).unwrap().count(),
+        0
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fleet_serves_async_handlers() {
+    tokio::spawn(async {
+        let dir = tempfile::tempdir().unwrap();
+        let fleet = make_fleet_with_warm(dir.path(), 1);
+        let vm = fleet.create_vm(&VmConfig::default()).unwrap();
+        fleet.start(vm.id).unwrap();
+        assert_eq!(fleet.state(vm.id).unwrap(), VmState::Running);
+        fleet.destroy(vm.id).unwrap();
+        assert!(fleet.list_vms().unwrap().is_empty());
+    })
+    .await
+    .expect("REST worker task");
+}
+
+#[tokio::test]
+async fn fleet_supports_a_current_thread_caller() {
+    let dir = tempfile::tempdir().unwrap();
+    let fleet = make_fleet(dir.path());
+    let vm = fleet.create_vm(&VmConfig::default()).unwrap();
+    fleet.destroy(vm.id).unwrap();
 }

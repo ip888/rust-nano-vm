@@ -1,0 +1,23 @@
+[package]
+name = "templates"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Named sandbox templates for rust-nano-vm: immutable pointers to (kernel, rootfs, cmdline) with optional SHA-256 integrity checks and public/org tenancy."
+keywords = ["microvm", "template", "sandbox"]
+categories = ["virtualization"]
+readme = "../../README.md"
+
+[dependencies]
+thiserror.workspace = true
+serde = { workspace = true, features = ["derive"] }
+serde_json.workspace = true
+sha2 = "0.11"
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints]
+workspace = true

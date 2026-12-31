@@ -51,6 +51,18 @@ rm -f /dev/null 2>/dev/null
 $BB mknod /dev/null c 1 3 2>/dev/null
 $BB chmod 666 /dev/null 2>/dev/null
 
+# `docker export` drops device nodes, so the kernel's random devices are
+# missing too. They have to exist before the JVM starts: without them Java
+# has no NativePRNG and SecureRandom.getInstanceStrong() gathers its own
+# entropy, which takes about 8 s instead of milliseconds. That is longer
+# than the post-fork hook is allowed to take.
+for node in "zero 5" "random 8" "urandom 9"; do
+    set -- $node
+    rm -f "/dev/$1"
+    $BB mknod "/dev/$1" c 1 "$2"
+    $BB chmod 666 "/dev/$1"
+done
+
 set -eu
 
 # ---- basic pseudo-filesystems ----------------------------------------
@@ -83,6 +95,41 @@ ip link set eth0 up
 ip addr add 169.254.0.2/24 dev eth0 2>/dev/null || true
 echo "[init] loopback and eth0 up (169.254.0.2/24)"
 
+# ---- nanovm-agent (post-fork reseed + fork_id) ----------------------
+# The engine requires a vsock-connected guest-agent when the fork
+# entropy seal is on (VmConfig::require_fork_entropy_seal, default
+# true). The agent connects out to the host on AF_VSOCK; the host
+# port is 1024 by default. Running it in the background so it is up
+# by the time the first fork lands.
+mkdir -p /run/nanovm
+# Redirect to a file instead of /dev/kmsg so the agent's output is
+# clearly separable from the kernel + init log stream, and so kmsg
+# rate-limiting cannot silently drop agent lines. `cat` the tail
+# below if the agent doesn't survive the sanity check.
+# The host engine places `NANOVM_AGENT_VSOCK=1024` on the kernel
+# cmdline whenever `vsock_cid` is set (crates/vm-kvm/src/lib.rs:2104).
+# Linux hands unknown `key=value` cmdline tokens to PID 1 as
+# environment variables, which this shell inherits — so the env var
+# is already set to the real host listener port when the engine
+# runs us. Fall back to 1024 only if it is missing (keeps this
+# rootfs usable outside the engine for smoke checks); never ship
+# a literal `=1`, which the agent would faithfully try to connect
+# to and get reset by the (nonexistent) port-1 listener.
+export NANOVM_AGENT_VSOCK="${NANOVM_AGENT_VSOCK:-1024}"
+/sbin/nanovm-agent >/run/nanovm/agent.log 2>&1 &
+AGENT_PID=$!
+echo "[init] nanovm-agent pid=${AGENT_PID}, vsock port ${NANOVM_AGENT_VSOCK}"
+# Short gate so a mis-exec surfaces here rather than as an opaque
+# "post-fork entropy seal failed" when the first fork lands. Matches
+# the JVM-alive check below.
+$BB sleep 1
+if ! $BB kill -0 "$AGENT_PID" 2>/dev/null; then
+    echo "[init] FATAL: nanovm-agent died within 1s. Agent log tail:"
+    $BB cat /run/nanovm/agent.log 2>&1 || echo "[init]   (no log)"
+    exit 1
+fi
+echo "[init] nanovm-agent alive after 1s"
+
 # Readiness is a separate, tiny HTTP server so the host can distinguish
 # "Spring accepted a TCP connection" from "the full JIT warmup completed".
 # warmup.sh creates the served file immediately before the ready marker.
@@ -98,11 +145,28 @@ JAVA_OPTS="\
     --add-opens java.base/java.lang=ALL-UNNAMED \
 "
 
-echo "[init] launching JVM: java $JAVA_OPTS -jar /opt/petclinic.jar"
+# Launch through Spring Boot's PropertiesLauncher with
+# `-Dloader.path=/opt/nanovm-libs/` so the nanovm-fork-hook library and
+# its Spring Boot starter land on the application classpath without
+# patching Petclinic's own pom. PropertiesLauncher reads Start-Class
+# from the fat jar's manifest and delegates to it; auto-configuration
+# imports in the starter JAR are picked up normally.
+#
+# The starter writes /run/nanovm/fork_hook_done after
+# SecureRandomReseeder.onFork returns, which is what the host-side
+# engine's FORK_HOOK_DONE gate waits on (see
+# docs/fork-entropy-design.md §7). With the gate off (the current
+# default in the bench binaries), the writer still runs but its
+# output goes unread — harmless.
+echo "[init] launching JVM via PropertiesLauncher with loader.path=/opt/nanovm-libs/"
 echo "[init] jdk path exists: $($BB ls -la /opt/jdk-21/bin/java 2>&1 | head -1)"
 echo "[init] jar path exists: $($BB ls -la /opt/petclinic.jar  2>&1 | head -1)"
+echo "[init] nanovm-libs: $($BB ls /opt/nanovm-libs 2>&1 | tr '\n' ' ')"
 
-/opt/jdk-21/bin/java $JAVA_OPTS -jar /opt/petclinic.jar \
+/opt/jdk-21/bin/java $JAVA_OPTS \
+    -Dloader.path=/opt/nanovm-libs/ \
+    -cp /opt/petclinic.jar \
+    org.springframework.boot.loader.launch.PropertiesLauncher \
     --server.port=8080 \
     > /tmp/petclinic.log 2>&1 &
 JVM_PID=$!

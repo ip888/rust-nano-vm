@@ -5,14 +5,49 @@ This document lists the cheapest viable options.
 
 ## Quick check
 
+Run the local diagnostic on the Linux x86-64 machine that will host the
+VM. Use the intended memory size and an existing snapshot directory.
+
+```sh
+cargo run --locked -p cli --bin nanovm -- doctor --memory-mib 384 --snapshot-dir /var/tmp
+```
+
+The command opens the KVM device and checks its API version. It checks
+host available memory and writable filesystem capacity for one guest
+and one full snapshot, with a 768 MiB reserve in each check. Choose a
+disk-backed directory. The check rejects tmpfs and ramfs and checks for
+at least six free inodes when the filesystem reports an inode limit.
+Additional devices can require more files. It exits
+with status 1 on a failed check. A world-writable KVM device produces
+a warning. It never contacts the server, changes permissions or boots
+a VM.
+
+Run the command in the same cgroup as the intended worker. For each
+visible cgroup v2 level with a finite `memory.max`, the diagnostic
+subtracts that level's `memory.current`. The tightest remaining budget
+must also fit the guest and reserve. This conservative estimate counts
+reclaimable cache as used. It can change as sibling processes allocate
+memory. An unavailable controller, a hidden path or unreadable counters
+produce a warning. Readable limits still apply when other counters are
+missing. If usage is missing or invalid, the finite maximum still bounds
+available memory. A known insufficient bound fails the check. A larger
+bound with incomplete counters produces a warning and cannot confirm
+sufficient headroom. The check reports unknown headroom if the cgroup v2 mount at
+`/sys/fs/cgroup` cannot be mapped to the caller's namespace root. Check any limits outside the visible hierarchy, the
+worker's own configuration, memory pressure and space for additional
+copies separately. The Java trial has its own running resource guards.
+
+To inspect the device and CPU flags manually:
+
 ```sh
 ls -la /dev/kvm                 # device should exist, mode 0660, owned root:kvm
 grep -E 'vmx|svm' /proc/cpuinfo # at least one CPU flag must appear
 kvm-ok                          # Ubuntu convenience check; exits 0 if usable
 ```
 
-If `/dev/kvm` is missing but the CPU flags are present, your BIOS is
-disabling virtualisation — enable `Intel VT-x` / `AMD-V` in firmware.
+If the device is missing, check firmware virtualization settings, kernel
+module availability and whether the host exposes the device to your
+container or nested VM.
 
 ## Continue developing without `/dev/kvm` (safe scope)
 

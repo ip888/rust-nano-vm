@@ -3,7 +3,7 @@
 //! Every accepted token belongs to exactly one org. On a successful
 //! `require_token` pass, the middleware injects the calling `OrgId` into the
 //! request's extensions; handlers read it to scope reads (list filters) and
-//! writes (ownership inserts + cross-org 403s on subsequent ops).
+//! writes (ownership inserts + cross-org 404s on subsequent lookups).
 //!
 //! ## Env format
 //!

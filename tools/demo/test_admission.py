@@ -1,0 +1,189 @@
+from concurrent.futures import CancelledError
+from dataclasses import replace
+import threading
+from types import SimpleNamespace
+from mixed import Fleet
+from mixed_queue import execute
+import unittest
+from unittest.mock import Mock
+
+from admission import Admission, Busy, Host
+
+
+class Limits(unittest.TestCase):
+    def setUp(self):
+        self.t = 1
+        self.host = Host(3500, 5000, 3300, 0.1, 3)
+        self.gate = Admission({"small": 192, "big": 384}, 2, 512, lambda: self.host,
+                              clock=lambda: self.t)
+        self.cancel = threading.Event()
+
+    def reserve(self, name="small", wait=False):
+        return self.gate.reserve(name, 10, self.cancel, wait=wait)
+
+    def test_reservations_and_cleanup(self):
+        self.assertEqual(self.gate.status("small")["available_slots"], 2)
+        with self.reserve():
+            with self.assertRaises(Busy) as busy, self.reserve("big"):
+                self.fail()
+            self.assertTrue(busy.exception.status["retryable"])
+            self.assertEqual(busy.exception.status["reason"], "budget")
+            with self.reserve():
+                self.assertEqual(self.gate.status("small")["available_slots"], 0)
+        self.assertEqual(self.gate.used, 0)
+
+    def test_observed_peak_never_discounts_ram(self):
+        for mib in (80, None, 210, 190):
+            self.gate.observe("small", mib)
+        status = self.gate.status("small")
+        self.assertEqual((status["observed_peak_mib"], status["next_mib"]), (210, 274))
+        self.assertEqual(status["available_slots"], 1)
+        self.assertEqual(self.gate.status("big")["next_mib"], 448)
+
+    def test_atomic_last_slot(self):
+        ready = threading.Event()
+        release = threading.Event()
+        def occupy():
+            with self.reserve("big"):
+                ready.set()
+                release.wait(3)
+        thread = threading.Thread(target=occupy)
+        thread.start()
+        try:
+            self.assertTrue(ready.wait(2))
+            with self.assertRaises(Busy), self.reserve():
+                self.fail()
+        finally:
+            release.set()
+            thread.join()
+        self.assertEqual(self.gate.active, 0)
+
+    def test_pressure_requires_cooldown(self):
+        for self.t, psi, expected in [(1, 1, 0), (2, 0.5, 0), (3, 0.6, 0),
+                                      (4, 0.1, 0), (5, 0, 0), (6, 0.3, 2)]:
+            self.host = replace(self.host, memory_full_avg10=psi)
+            self.assertEqual(self.gate.status("small")["available_slots"], expected)
+
+    def test_backpressure_preserves_deadline(self):
+        self.host = replace(self.host, disk_free_mib=1800)
+        self.cancel.wait = Mock(side_effect=lambda _: setattr(self, "t", 11))
+        with self.assertRaises(Busy) as error, self.reserve(wait=True):
+            self.fail()
+        self.assertEqual(error.exception.status["reason"], "disk")
+        self.assertEqual(self.gate.deferrals, 1)
+        self.assertEqual(self.gate.used, 0)
+
+    def test_failure_and_cancel(self):
+        with self.assertRaises(OSError), self.reserve():
+            raise OSError("launch failed")
+        self.cancel.set()
+        with self.assertRaises(CancelledError), self.reserve():
+            self.fail()
+        self.assertEqual(self.gate.active, 0)
+
+    def test_reserve_and_oom(self):
+        self.host = replace(self.host, available_mib=1500)
+        self.assertEqual(self.gate.status("small")["reason"], "ram")
+        self.host = replace(self.host, available_mib=4000, swap_free_mib=4095)
+        self.assertEqual(self.gate.status("small")["reason"], "pressure")
+        self.host = replace(self.host, oom_kills=4)
+        with self.assertRaises(RuntimeError):
+            self.gate.status("small")
+
+    def test_queue_reports_sustained_pressure_before_watchdog(self):
+        gate = Admission({"small": 192, "go": 192}, 1, 256, lambda: self.host)
+        fleet = Fleet(None, SimpleNamespace(gate=gate), 3)
+        fleet.snapshots["go"] = 1
+        def quota_wait(*_):
+            self.host = replace(self.host, memory_full_avg10=2)
+        fleet.admit = quota_wait
+        with self.assertRaises(Busy) as caught:
+            execute([dict(id="job-001", template="go", value=1)], 1, 0.5, 0,
+                    fleet.invoke, self.cancel)
+        self.assertEqual(caught.exception.status["reason"], "pressure")
+        self.assertEqual(gate.active, 0)
+
+    def test_invalid_config(self):
+        for workers, mib in [(True, 512), (8, 1024), (2, False), (1, -100)]:
+            with self.assertRaises(ValueError):
+                Admission({"small": 192}, workers, mib, lambda: self.host)
+
+    def test_growth_and_stale_holder_never_auto_released(self):
+        with self.reserve():
+            self.gate.observe("small", 225)
+            self.assertEqual(self.gate.used, 289)
+            self.t = 11
+            status = self.gate.status("small")
+            self.assertEqual((status["stale_reservations"], status["reserved_mib"]), (1, 289))
+            self.assertEqual(status["available_slots"], 0)
+        self.assertEqual(self.gate.used, 0)
+        self.assertEqual(self.gate.status("small")["stale_reservations"], 0)
+
+    def test_two_bypasses_then_drain(self):
+        holder = self.reserve()
+        with holder:
+            def during(_):
+                for i in range(2):
+                    with self.reserve():
+                        self.assertEqual(self.gate.active, 2)
+                with self.assertRaises(Busy) as caught, self.reserve():
+                    self.fail()
+                self.assertEqual(caught.exception.status["reason"], "turn")
+                holder.__exit__(None, None, None)
+                self.assertEqual(self.gate.status("small")["available_slots"], 0)
+            self.cancel.wait = Mock(side_effect=during)
+            with self.reserve("big", wait=True):
+                self.assertEqual(self.gate.used, 448)
+        self.assertEqual(self.gate.status("small")["waiting"], 0)
+
+    def test_infeasible_waiter_and_cancellation(self):
+        self.host = replace(self.host, disk_free_mib=2050)
+        def during(_):
+            for _ in range(4):
+                with self.reserve():
+                    self.assertEqual(self.gate.active, 1)
+            self.cancel.set()
+        self.cancel.wait = Mock(side_effect=during)
+        with self.assertRaises(CancelledError), self.reserve("big", wait=True):
+            self.fail()
+        self.assertEqual(self.gate.status("small")["waiting"], 0)
+
+    def test_wait_limit_and_exception_release(self):
+        self.host = replace(self.host, swap_free_mib=1)
+        def nested(_):
+            with self.reserve(wait=True):
+                self.fail()
+        self.cancel.wait = Mock(side_effect=nested)
+        with self.assertRaises(Busy) as caught, self.reserve(wait=True):
+            self.fail()
+        self.assertEqual(caught.exception.status["reason"], "wait_limit")
+        self.assertEqual(caught.exception.status["waiting"], 4)
+        self.assertEqual(self.gate.status("small")["waiting"], 0)
+        with self.assertRaises(ValueError), self.gate.reserve("small", float("nan"), self.cancel):
+            self.fail()
+
+    def test_deadline_during_second_host_sample(self):
+        self.host = replace(self.host, disk_free_mib=1800)
+        def slow():
+            self.t = 11
+            return self.host
+        self.cancel.wait = Mock(side_effect=lambda _: setattr(self.gate, "read", slow))
+        with self.assertRaises(Busy) as error, self.reserve(wait=True):
+            self.fail()
+        self.assertEqual(error.exception.status["reason"], "disk")
+        self.assertFalse(self.gate.waiters)
+
+    def test_holder_uses_execution_deadline(self):
+        with self.gate.reserve("small", 5, self.cancel, job_deadline=30):
+            self.t = 6
+            self.assertEqual(self.gate.status("big")["stale_reservations"], 0)
+            self.t = 30
+            self.assertEqual(self.gate.status("big")["stale_reservations"], 1)
+
+    def test_expired_after_quota_wait(self):
+        fleet = Fleet(None, SimpleNamespace(gate=self.gate), 3)
+        fleet.snapshots["go"] = 1
+        fleet.admit = Mock()
+        with self.assertRaises(TimeoutError):
+            fleet.invoke(dict(template="go"), 1, 0, self.cancel)
+        fleet.admit.assert_called_once()

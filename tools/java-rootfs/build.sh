@@ -33,6 +33,9 @@
 #   SKIP_EXT4=1         Skip the ext4 pack (needs root for the loopback
 #                       mount); useful in CI or non-root environments.
 #                       initramfs.cpio.gz always builds — no root needed.
+#   SKIP_AGENT_BUILD=1  Skip the `cargo build -p guest-agent` step (step 1b).
+#                       Only honour this when `cache/nanovm-agent` is
+#                       pre-placed — the script fails loudly otherwise.
 #   TARGET_PLATFORM     Docker platform for the build (default
 #                       linux/amd64). Oracle JDK ships x86-64 binaries;
 #                       on Apple Silicon (M-series) hosts the buildx
@@ -71,6 +74,71 @@ mkdir -p "${CACHE_DIR}"
 
 # ---- 1. fetch Oracle JDK --------------------------------------------
 "${SCRIPT_DIR}/fetch.sh" "${CACHE_DIR}"
+
+# ---- 1b. build nanovm-agent (static musl) ---------------------------
+# The agent drives the host-side post-fork reseed over AF_VSOCK. The
+# engine's `require_fork_entropy_seal` default refuses a restore
+# without an agent on the other end, so the Java rootfs must carry
+# one. We build on the host rather than inside the Docker context so
+# the Dockerfile stays small and so the workspace doesn't need to be
+# copied into the image.
+AGENT_TARGET="x86_64-unknown-linux-musl"
+WORKSPACE_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
+# Honour CARGO_TARGET_DIR if the caller set it; otherwise assume the
+# workspace's default target/ layout.
+AGENT_TARGET_DIR="${CARGO_TARGET_DIR:-${WORKSPACE_ROOT}/target}"
+AGENT_SRC_BIN="${AGENT_TARGET_DIR}/${AGENT_TARGET}/release/nanovm-agent"
+# SKIP_AGENT_BUILD=1 means "the caller has already pre-placed
+# cache/nanovm-agent": skip the cargo build AND the install from
+# AGENT_SRC_BIN. This path is used by the entropy-probe wrapper
+# which cannot resolve WORKSPACE_ROOT from inside its temp staging
+# dir — it builds the agent against the real workspace root and
+# stages the binary directly in cache/nanovm-agent before calling
+# this script.
+if [[ "${SKIP_AGENT_BUILD:-0}" == "1" ]]; then
+    if [[ ! -x "${CACHE_DIR}/nanovm-agent" ]]; then
+        echo "✗ SKIP_AGENT_BUILD=1 but ${CACHE_DIR}/nanovm-agent is missing" >&2
+        echo "  pre-place the binary there, or unset SKIP_AGENT_BUILD" >&2
+        exit 2
+    fi
+    echo "✓ reusing pre-placed ${CACHE_DIR}/nanovm-agent (SKIP_AGENT_BUILD=1)"
+else
+    echo "➜ building nanovm-agent (${AGENT_TARGET}, release)"
+    (
+        cd "${WORKSPACE_ROOT}"
+        # `rustup target add` writes under $CARGO_HOME / $RUSTUP_HOME
+        # and does not need sudo. A failure here is non-fatal because
+        # the target may already be installed; cargo will surface a
+        # real "target not found" below anyway.
+        rustup target add "${AGENT_TARGET}" >/dev/null 2>&1 || true
+        cargo build --manifest-path "${WORKSPACE_ROOT}/Cargo.toml" \
+              --release -p guest-agent --target "${AGENT_TARGET}"
+    )
+    if [[ ! -x "${AGENT_SRC_BIN}" ]]; then
+        echo "✗ nanovm-agent binary not found at ${AGENT_SRC_BIN}" >&2
+        echo "  cargo build should have produced it. Check the build log above." >&2
+        exit 2
+    fi
+    install -m 0755 "${AGENT_SRC_BIN}" "${CACHE_DIR}/nanovm-agent"
+    echo "✓ ${CACHE_DIR}/nanovm-agent ($(du -h "${CACHE_DIR}/nanovm-agent" | awk '{print $1}'))"
+fi
+
+# ---- 1c. build java-fork-hook + Spring Boot starter JARs ------------
+# These are loaded into the Petclinic JVM at launch through Spring
+# Boot's PropertiesLauncher (`-Dloader.path`). The two JARs are
+# tiny; all heavy deps (Spring Boot autoconfigure, SLF4J, …) live
+# inside the Petclinic fat jar already. Built with the host's Maven
+# when there is a working one, otherwise in a Maven container, so the
+# demo needs no Java toolchain on the host.
+#
+# SKIP_JAVA_LIBS_BUILD=1 reuses whatever is already in
+# cache/nanovm-libs/ (mirrors SKIP_AGENT_BUILD=1).
+source "$SCRIPT_DIR/hook-jars.sh"
+if [[ "${SKIP_JAVA_LIBS_BUILD:-0}" == "1" ]]; then
+    check_hook_jars "$CACHE_DIR/nanovm-libs"
+else
+    build_hook_jars "$WORKSPACE_ROOT" "$CACHE_DIR"
+fi
 
 # ---- 2. multi-stage build -------------------------------------------
 BUILD_ARGS=()

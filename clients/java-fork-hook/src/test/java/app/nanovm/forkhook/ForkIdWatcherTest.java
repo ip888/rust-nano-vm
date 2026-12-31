@@ -9,6 +9,7 @@ import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
+import java.security.SecureRandom;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
@@ -53,8 +54,7 @@ final class ForkIdWatcherTest {
     }
 
     @Test
-    void absentFileIsNotAnErrorAndFirstSightDoesNotFireListener(@TempDir Path tmp)
-            throws Exception {
+    void absentFileIsNotAnErrorAndFirstSightFiresListener(@TempDir Path tmp) throws Exception {
         Path target = tmp.resolve("fork_id");
         List<String> seen = new CopyOnWriteArrayList<>();
         CountDownLatch firstFire = new CountDownLatch(1);
@@ -68,17 +68,15 @@ final class ForkIdWatcherTest {
             w.start();
             assertNull(w.currentForkId());
 
-            // The first time the file appears is the pre-fork read — no fire.
+            // Pre-2026-12-26 this transition was treated as "pre-fork state"
+            // and did NOT fire, which meant the first fork of every snapshot
+            // never reseeded (the guest-agent writes fork_id only in
+            // response to NotifyFork; the golden VM never writes it, so
+            // every fork starts with last == null and sees the NotifyFork
+            // write as a null -> value transition). Fire on this transition.
             atomicRewrite(target, "fork-0");
-            assertTrue(
-                    !firstFire.await(300, TimeUnit.MILLISECONDS) || !seen.contains("fork-0"),
-                    "the first observed id is the pre-fork state and must not fire");
-            seen.clear();
-
-            // A subsequent change does fire.
-            atomicRewrite(target, "fork-1");
-            assertTrue(firstFire.await(5, TimeUnit.SECONDS), "fork-1 must fire");
-            assertEquals(List.of("fork-1"), new ArrayList<>(seen));
+            assertTrue(firstFire.await(5, TimeUnit.SECONDS), "fork-0 must fire");
+            assertEquals(List.of("fork-0"), new ArrayList<>(seen));
         }
     }
 
@@ -101,6 +99,68 @@ final class ForkIdWatcherTest {
     }
 
     @Test
+    void includesExistingIdOnceThenObservesReplacements(@TempDir Path tmp) throws Exception {
+        Path target = tmp.resolve("fork_id");
+        atomicRewrite(target, "early");
+        List<String> seen = new CopyOnWriteArrayList<>();
+        try (ForkIdWatcher w = ForkIdWatcher.forTest(target, Duration.ofMillis(5))) {
+            w.addListener(event -> seen.add(event.forkId()));
+            w.startIncludingCurrent();
+            waitUntil(() -> seen.contains("early"), Duration.ofSeconds(2));
+            w.startIncludingCurrent();
+            atomicRewrite(target, "next");
+            waitUntil(() -> seen.contains("next"), Duration.ofSeconds(2));
+        }
+        assertEquals(List.of("early", "next"), seen);
+    }
+
+    @Test
+    void failedRecoveryCannotAcknowledgeButLaterForksCan(@TempDir Path tmp) throws Exception {
+        Path target = tmp.resolve("fork_id");
+        Path ack = tmp.resolve("fork_hook_done");
+        CountDownLatch first = new CountDownLatch(1);
+        CountDownLatch second = new CountDownLatch(1);
+        List<Boolean> previousAck = new CopyOnWriteArrayList<>();
+        SecureRandom rng =
+                new SecureRandom() {
+                    private boolean reject = true;
+
+                    @Override
+                    public void setSeed(byte[] seed) {
+                        if (reject) {
+                            reject = false;
+                            throw new IllegalStateException("provider rejected fresh seed");
+                        }
+                        super.setSeed(seed);
+                    }
+                };
+        try (ForkIdWatcher w = ForkIdWatcher.forTest(target, Duration.ofMillis(5))) {
+            w.addListener(new SecureRandomReseeder().register(rng));
+            w.addListener(
+                    event -> {
+                        // At this point the previous event has finished all callbacks.
+                        previousAck.add(Files.exists(ack));
+                        if (event.forkId().equals("provider-failure")) {
+                            first.countDown();
+                        } else if (event.forkId().equals("application-failure")) {
+                            second.countDown();
+                            throw new IllegalStateException("reconnect failed");
+                        }
+                    });
+            w.addListener(new ForkHookDoneWriter(ack));
+            w.start();
+            atomicRewrite(target, "provider-failure");
+            assertTrue(first.await(2, TimeUnit.SECONDS));
+            atomicRewrite(target, "application-failure");
+            assertTrue(second.await(2, TimeUnit.SECONDS));
+            atomicRewrite(target, "recovered");
+            waitUntil(() -> previousAck.size() == 3 && Files.exists(ack), Duration.ofSeconds(2));
+            assertEquals(List.of(false, false, false), previousAck);
+            assertEquals("recovered", Files.readString(ack));
+        }
+    }
+
+    @Test
     void doubleStartIsHarmless(@TempDir Path tmp) throws Exception {
         Path target = tmp.resolve("fork_id");
         Files.writeString(target, "fork-0\n");
@@ -119,6 +179,7 @@ final class ForkIdWatcherTest {
             if (cond.getAsBoolean()) return;
             Thread.sleep(5);
         }
+        assertTrue(cond.getAsBoolean(), "watcher did not complete before timeout");
     }
 
     private static void atomicRewrite(Path target, String content) throws IOException {

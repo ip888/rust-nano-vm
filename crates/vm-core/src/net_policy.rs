@@ -211,9 +211,9 @@ pub struct GuestNetworkPolicy {
     pub bandwidth_bytes_per_sec: Option<u64>,
 
     /// Maximum concurrent outbound TCP connections per sandbox,
-    /// enforced through `ct count` on conntrack entries. `None` =
-    /// no cap. (Not yet wired into the nftables generator — the
-    /// in-chain enforcement lives alongside the TAP datapath.)
+    /// enforced in the per-sandbox nftables chain through
+    /// `ct state new ct count over N drop`. `None` = no cap.
+    /// Needs nftables ≥ 0.9.6 on the host.
     #[cfg_attr(feature = "serde", serde(default))]
     pub max_connections: Option<u32>,
 

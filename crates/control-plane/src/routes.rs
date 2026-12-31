@@ -53,6 +53,7 @@ use crate::audit;
 use crate::auth;
 use crate::auth::{require_role, OrgId, Role};
 use crate::error::ApiError;
+use crate::metrics::ForkUsage;
 use crate::ownership::OwnershipMap;
 use crate::request_id;
 use crate::time::rfc3339_now;
@@ -66,15 +67,6 @@ struct VmEndpointState {
     operation: Arc<tokio::sync::Mutex<()>>,
 }
 
-/// Per-token fork usage — the basis for usage-based billing on the fork API.
-#[derive(Debug, Default, Clone, Copy)]
-pub struct ForkUsage {
-    /// Number of successful forks this token has performed.
-    pub count: u64,
-    /// Total wall-time (ms) spent restoring those forks.
-    pub total_ms: u64,
-}
-
 /// Shared state plumbed into every handler.
 #[derive(Clone)]
 pub struct AppState {
@@ -84,6 +76,12 @@ pub struct AppState {
     /// Per-token fork rate limiter. Shared `Arc` so handlers can poll
     /// without contending on `AppState`'s clone.
     fork_quota: Arc<crate::ForkQuota>,
+    /// Per-org leaky bucket for admin writes (`POST /v1/keys`,
+    /// `DELETE /v1/keys/:id`). Closes G13 from `docs/threat-model.md`:
+    /// a leaked admin token can no longer mint runtime tokens at
+    /// line rate. Defaults come from `NANOVM_ADMIN_RPS` /
+    /// `NANOVM_ADMIN_BURST` (see [`crate::AdminRateLimit`]).
+    pub(crate) admin_rate_limit: Arc<crate::AdminRateLimit>,
     /// VM endpoints returned by the backend. These remain process-local and
     /// are rebuilt from fresh backend handles during restart reconciliation;
     /// persisted host ports are never trusted across a process boundary.
@@ -140,6 +138,16 @@ pub struct AppState {
     /// via [`crate::org_limits::OrgLimits::from_env`]; default is
     /// unlimited so existing deployments keep working byte-for-byte.
     org_limits: crate::org_limits::OrgLimits,
+    /// Named sandbox templates, loaded at startup from
+    /// `NANOVM_TEMPLATES_PATH`. `None` means `/v1/templates` returns an
+    /// empty list and `CreateVmRequest.template` resolves to a 404 for
+    /// every name; the legacy `kernel` / `rootfs` fields still work.
+    templates: Option<Arc<templates::TemplateRegistry>>,
+    /// Wall-clock-age tracker, feeds the per-VM runtime cap reaper
+    /// (see [`crate::vm_runtime_cap`]). In-memory only; a restart
+    /// resets every VM's clock and the reaper rediscovers them
+    /// through the next tick.
+    vm_age: crate::vm_runtime_cap::VmAgeTracker,
 }
 
 impl std::fmt::Debug for AppState {
@@ -173,6 +181,7 @@ impl AppState {
             hypervisor,
             fork_usage: Arc::new(Mutex::new(HashMap::new())),
             fork_quota,
+            admin_rate_limit: Arc::new(crate::AdminRateLimit::from_env()),
             vm_endpoints: Arc::new(Mutex::new(HashMap::new())),
             snapshot_operations: Arc::new(Mutex::new(HashMap::new())),
             http_client: reqwest::Client::builder()
@@ -191,7 +200,22 @@ impl AppState {
             billing: None,
             vm_defaults: crate::api::VmConfigDefaults::default(),
             org_limits: crate::org_limits::OrgLimits::from_env(),
+            templates: None,
+            vm_age: crate::vm_runtime_cap::VmAgeTracker::default(),
         }
+    }
+
+    /// Install the sandbox template registry. Reached from
+    /// `create_vm` when a request sets `template`, and from
+    /// `GET /v1/templates`. Default is `None` (no templates).
+    pub fn with_templates(mut self, registry: Option<Arc<templates::TemplateRegistry>>) -> Self {
+        self.templates = registry;
+        self
+    }
+
+    /// Borrow the installed template registry, if any.
+    pub fn templates(&self) -> Option<&Arc<templates::TemplateRegistry>> {
+        self.templates.as_ref()
     }
 
     /// Install `NANOVM_DEFAULT_*` server-side fallbacks. The
@@ -226,6 +250,128 @@ impl AppState {
         state.endpoints = handle.endpoints.clone();
         state.active = handle.state == VmState::Running;
         state.cancel = Arc::new(tokio_util::sync::CancellationToken::new());
+        drop(endpoints);
+        // Age tracker piggybacks on every VM-landing handler so the
+        // reaper sees the VM before its first reap tick. Adoption on
+        // recovery takes the same path via record_recovered_endpoints
+        // and resets the clock, which is the documented behaviour
+        // (in-memory, restart-safe).
+        self.vm_age.record(handle.id);
+    }
+
+    /// Borrow the per-VM age tracker. The reaper reads this to find
+    /// VMs past their runtime cap.
+    pub fn vm_age_tracker(&self) -> &crate::vm_runtime_cap::VmAgeTracker {
+        &self.vm_age
+    }
+
+    /// Destroy `vm` through the hypervisor and clean up the
+    /// control-plane's local state for it (endpoint rows, age
+    /// tracker entry). Used by the runtime-cap reaper. Logs on
+    /// failure and does not panic — the reaper retries on its next
+    /// tick. `UnknownVm` is treated as success (the backend already
+    /// forgot the VM; we just drop our bookkeeping).
+    ///
+    /// Serialises with every other mutating handler through the
+    /// per-VM `lifecycle_operation` mutex that `DELETE /v1/vms/:id`,
+    /// `snapshot_vm`, `stop_vm` and restart-recovery hold. If the
+    /// lock is contended (a handler is mid-snapshot / mid-restore),
+    /// the reaper defers to its next tick rather than block the
+    /// runtime — that keeps a long-running operation from being
+    /// torn down mid-flight.
+    pub fn reap_vm(&self, vm: VmId) {
+        let lifecycle = self.lifecycle_operation(vm);
+        let Ok(_guard) = lifecycle.try_lock_owned() else {
+            tracing::debug!(
+                vm = vm.0,
+                "vm_runtime_cap: lifecycle operation in flight, deferring reap"
+            );
+            return;
+        };
+        match self.hypervisor.destroy(vm) {
+            Ok(()) => self.forget_endpoint_state(vm),
+            Err(vm_core::VmError::UnknownVm(_)) => self.forget_endpoint_state(vm),
+            Err(error) => tracing::warn!(
+                vm = vm.0,
+                error = %error,
+                "vm_runtime_cap: destroy failed; will retry next reap tick"
+            ),
+        }
+    }
+
+    /// Snapshot `vm` from the reaper. Returns `true` on success,
+    /// `false` on any failure (log-and-retry-next-tick). Must not
+    /// be called concurrently with another lifecycle operation on
+    /// the same VM; the reaper takes `lifecycle_operation(vm)`
+    /// around this.
+    ///
+    /// Mirrors the handler-side `snapshot_vm` route minus the role
+    /// check, the admission caps (the reaper's snapshot is
+    /// defensive customer-work preservation, not a billable
+    /// admission) and the HTTP response. Ownership and the
+    /// recovery journal are written the same way.
+    ///
+    /// **Not yet validated on real KVM.** The vsock-quiescent
+    /// snapshot that landed in PR #392 needs the laptop
+    /// acceptance checks in `docs/fork-entropy-design.md` and
+    /// `docs/vsock-snapshot-design.md` to confirm the restore
+    /// side works end-to-end. Until those pass, keep
+    /// `NANOVM_SNAPSHOT_BEFORE_REAP` off in prod.
+    pub fn snapshot_from_reaper(&self, vm: VmId) -> bool {
+        let lifecycle = self.lifecycle_operation(vm);
+        let Ok(_guard) = lifecycle.try_lock_owned() else {
+            tracing::debug!(
+                vm = vm.0,
+                "vm_runtime_cap: lifecycle operation in flight, deferring snapshot-before-reap"
+            );
+            return false;
+        };
+        let snap = match self.hypervisor.snapshot(vm) {
+            Ok(snap) => snap,
+            Err(error) => {
+                tracing::warn!(
+                    vm = vm.0,
+                    error = %error,
+                    "vm_runtime_cap: pre-reap snapshot failed"
+                );
+                return false;
+            }
+        };
+        // The reaper has no per-request OrgId, so attribute the
+        // snapshot to the VM's recorded owner. A VM that somehow
+        // has no owner (default org, single-tenant mode) gets the
+        // same default-org attribution the handlers use.
+        let org = self.ownership.vm_owner(vm);
+        self.ownership.record_snapshot(snap, org.clone());
+        if let Some(recovery) = self.recovery_store() {
+            if let Err(error) = recovery.record_snapshot(snap, &org) {
+                // Journal write failed: roll the hypervisor-side
+                // snapshot back and treat the pre-reap snapshot
+                // as failed, so the caller destroys this tick.
+                if let Err(rollback) = self.hypervisor.delete_snapshot(snap) {
+                    tracing::warn!(
+                        vm = vm.0,
+                        error = %error,
+                        rollback_error = %rollback,
+                        "vm_runtime_cap: recovery journal write failed and snapshot cleanup also failed"
+                    );
+                } else {
+                    self.ownership.forget_snapshot(snap);
+                    tracing::warn!(
+                        vm = vm.0,
+                        error = %error,
+                        "vm_runtime_cap: recovery journal write failed; snapshot rolled back"
+                    );
+                }
+                return false;
+            }
+        }
+        tracing::info!(
+            vm = vm.0,
+            snapshot = snap.0,
+            "vm_runtime_cap: pre-reap snapshot captured; entering grace window"
+        );
+        true
     }
 
     pub(crate) fn record_recovered_endpoints(&self, handle: &vm_core::VmHandle) {
@@ -261,6 +407,10 @@ impl AppState {
             .lock()
             .expect("vm endpoints mutex poisoned")
             .remove(&id);
+        // The age tracker is paired with endpoint state: one entry
+        // per live VM. Clear it here so a destroyed VM doesn't leak
+        // into the reaper's expired-set.
+        self.vm_age.forget(id);
     }
 
     pub(crate) fn lifecycle_operation(&self, id: VmId) -> Arc<tokio::sync::Mutex<()>> {
@@ -400,6 +550,13 @@ impl AppState {
         self
     }
 
+    /// Replace the per-org admin rate limit (G13). Useful in tests that
+    /// want a tight bucket without juggling env vars.
+    pub fn with_admin_rate_limit(mut self, limit: Arc<crate::AdminRateLimit>) -> Self {
+        self.admin_rate_limit = limit;
+        self
+    }
+
     /// Install a pre-built [`OwnershipMap`] (typically a
     /// SQLite-backed store from
     /// [`OwnershipMap::from_env`](crate::ownership::OwnershipMap::from_env)).
@@ -519,13 +676,21 @@ pub fn router() -> Router<AppState> {
         .route("/usage/by-org", get(usage_by_org))
         .route("/keys", get(crate::keys::list_keys).post(crate::keys::issue_key))
         .route("/keys/:id", axum::routing::delete(crate::keys::revoke_key))
+        // Multi-client (hosted-cloud) data-purge endpoint. Only
+        // compiled into the binary when the `tenancy` feature is
+        // on; Java-release builds with `--no-default-features` drop
+        // the route entirely rather than returning 404, so the
+        // public OpenAPI never advertises it.
+        .route("/templates", get(list_templates))
+        .route("/templates/:name", get(get_template))
+        .route("/health", get(health));
+    #[cfg(feature = "tenancy")]
+    let v1 = v1.route(
         // Per-org hard-delete of all VMs and snapshots. Admin-only,
         // scoped to the caller's own org (no org id in the path).
-        .route(
-            "/orgs/me/data",
-            axum::routing::delete(crate::org_purge::purge_my_org),
-        )
-        .route("/health", get(health));
+        "/orgs/me/data",
+        axum::routing::delete(crate::org_purge::purge_my_org),
+    );
     // Billing portal is inside the tenant-auth layer — the caller is a
     // known tenant asking to manage their own subscription.
     #[cfg(feature = "billing")]
@@ -782,6 +947,143 @@ async fn metrics_text(
 // non-numeric path segment, wrong content-type) in the same structured error
 // envelope as hypervisor errors, instead of leaking axum's plain-text defaults.
 
+/// Minimal, serde-safe view of a template surfaced on
+/// `GET /v1/templates` and resolved into the concrete overrides
+/// `create_vm` uses. Kept separate from the on-disk struct so wire
+/// shape and on-disk shape can evolve independently.
+#[derive(Debug, Clone, serde::Serialize)]
+struct TemplateView {
+    name: String,
+    description: String,
+    visibility: templates::TemplateVisibility,
+    kernel: std::path::PathBuf,
+    rootfs: std::path::PathBuf,
+    rootfs_kind: templates::RootfsKind,
+    cmdline: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    default_vcpus: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    default_memory_mib: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    base_snapshot_id: Option<u64>,
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    labels: std::collections::BTreeMap<String, String>,
+}
+
+impl From<&templates::Template> for TemplateView {
+    fn from(t: &templates::Template) -> Self {
+        Self {
+            name: t.name.clone(),
+            description: t.description.clone(),
+            visibility: t.visibility,
+            kernel: t.kernel.clone(),
+            rootfs: t.rootfs.clone(),
+            rootfs_kind: t.rootfs_kind,
+            cmdline: t.cmdline.clone(),
+            default_vcpus: t.default_vcpus,
+            default_memory_mib: t.default_memory_mib,
+            base_snapshot_id: t.base_snapshot_id,
+            labels: t.labels.clone(),
+        }
+    }
+}
+
+/// Resolve `req.template` to a concrete (kernel, rootfs, cmdline)
+/// override, honouring tenancy: an org-scoped template whose owner
+/// does not match the caller's org, and an unknown name, both
+/// surface as 404 — never 403, so callers cannot probe other orgs'
+/// template inventories. Returns `None` when the request did not
+/// name a template.
+fn resolve_template(
+    state: &AppState,
+    req: &crate::api::CreateVmRequest,
+    org: &OrgId,
+) -> Result<Option<templates::Template>, ApiError> {
+    let Some(name) = req.template.as_deref() else {
+        return Ok(None);
+    };
+    let not_found = || ApiError::NotFound {
+        code: "template_not_found",
+        message: format!("template '{name}' not found"),
+    };
+    let registry = state.templates.as_ref().ok_or_else(not_found)?;
+    let template = registry
+        .get_for(name, Some(org.as_str()))
+        .ok_or_else(not_found)?;
+    Ok(Some(template.clone()))
+}
+
+async fn list_templates(
+    State(state): State<AppState>,
+    Extension(org): Extension<OrgId>,
+) -> Json<serde_json::Value> {
+    let templates: Vec<TemplateView> = match state.templates.as_ref() {
+        Some(r) => r
+            .list_for(Some(org.as_str()))
+            .into_iter()
+            .map(Into::into)
+            .collect(),
+        None => Vec::new(),
+    };
+    Json(serde_json::json!({ "templates": templates }))
+}
+
+async fn get_template(
+    State(state): State<AppState>,
+    Extension(org): Extension<OrgId>,
+    Path(name): Path<String>,
+) -> Result<Json<TemplateView>, ApiError> {
+    let not_found = || ApiError::NotFound {
+        code: "template_not_found",
+        message: format!("template '{name}' not found"),
+    };
+    let registry = state.templates.as_ref().ok_or_else(not_found)?;
+    let template = registry
+        .get_for(&name, Some(org.as_str()))
+        .ok_or_else(not_found)?;
+    Ok(Json(TemplateView::from(template)))
+}
+
+fn apply_template(cfg: &mut vm_core::VmConfig, t: templates::Template) -> Result<(), ApiError> {
+    match t.rootfs_kind {
+        templates::RootfsKind::Initramfs | templates::RootfsKind::HookedInitramfs => {
+            // Keep the verified boot artifacts and init command together.
+            if cfg.kernel.is_some()
+                || cfg.rootfs.is_some()
+                || cfg.snapshot_dir.is_some()
+                || !cfg.cmdline.is_empty()
+            {
+                return Err(ApiError::Bad(
+                    "initramfs templates cannot override kernel, rootfs, snapshot_dir or cmdline"
+                        .into(),
+                ));
+            }
+            cfg.kernel = Some(t.kernel);
+            cfg.initrd = Some(t.rootfs);
+            cfg.cmdline = if t.cmdline.is_empty() {
+                "rdinit=/init".into()
+            } else {
+                t.cmdline
+            };
+            cfg.vsock_cid.get_or_insert(3);
+            if t.rootfs_kind == templates::RootfsKind::HookedInitramfs {
+                // Match the Java demo. The VMM waits for the guest to
+                // acknowledge this specific fork after entropy reseeding.
+                cfg.expect_fork_hook = true;
+                cfg.fork_hook_timeout = std::time::Duration::from_secs(60);
+            }
+        }
+        templates::RootfsKind::Block => {
+            cfg.kernel.get_or_insert(t.kernel);
+            cfg.rootfs.get_or_insert(t.rootfs);
+            if cfg.cmdline.is_empty() {
+                cfg.cmdline = t.cmdline;
+            }
+        }
+    }
+    Ok(())
+}
+
 async fn create_vm(
     State(state): State<AppState>,
     Extension(org): Extension<OrgId>,
@@ -790,7 +1092,13 @@ async fn create_vm(
 ) -> Result<(StatusCode, Json<VmHandleDto>), ApiError> {
     require_role(role, Role::Developer)?;
     let _vm_slot = state.org_limits.enforce_vm_cap(&state.ownership, &org)?;
+    let _budget = state.org_limits.enforce_monthly_fork_budget(&org)?;
     let Json(req) = body?;
+    // Resolve the named template, if any, into concrete kernel /
+    // rootfs / cmdline overrides. The request's own `kernel` /
+    // `rootfs` still wins over the template (explicit override); the
+    // template then wins over server-side env defaults.
+    let template_override = resolve_template(&state, &req, &org)?;
     // Server-side defaults (from `NANOVM_DEFAULT_*`) fill any field the
     // request left unset. For `kernel`/`rootfs` a set field wins over
     // the default; for `cmdline` an empty string is treated as "unset"
@@ -799,6 +1107,9 @@ async fn create_vm(
     // This is what makes `POST /v1/vms {}` succeed on a KVM image with
     // bundled kernel + rootfs.
     let mut cfg = VmConfig::try_from(req).map_err(ApiError::Bad)?;
+    if let Some(t) = template_override {
+        apply_template(&mut cfg, t)?;
+    }
     state.vm_defaults.apply_to(&mut cfg);
     let handle = state.hypervisor.create_vm(&cfg)?;
     state.ownership.record_vm(handle.id, org.clone());
@@ -818,6 +1129,7 @@ async fn create_vm(
             });
         }
     }
+    _budget.consume();
     Ok((StatusCode::CREATED, Json(handle.into())))
 }
 
@@ -1143,6 +1455,30 @@ async fn snapshot_vm(
     let _snap_slot = state
         .org_limits
         .enforce_snapshot_cap(&state.ownership, &org)?;
+    // Byte-level storage cap. The sum of the caller's existing
+    // snapshot sizes must be below `NANOVM_MAX_BYTES_PER_ORG`
+    // before admitting a new one. The closure is only called when
+    // a cap is configured, so unlimited orgs don't walk the store
+    // on every snapshot.
+    if let Some(store) = state.snapshot_store().cloned() {
+        let ownership = state.ownership.clone();
+        let org_for_bytes = org.clone();
+        state.org_limits.enforce_bytes_cap(|| {
+            let ids = ownership.snapshots_owned_by(&org_for_bytes);
+            let mut total: u64 = 0;
+            for sid in ids {
+                // A missing size (snapshot gone, store transient
+                // error) counts as zero: an admission check should
+                // fail-open on a soft read error, not deny a legit
+                // snapshot. Real cap breaches are caught the next
+                // time the store answers.
+                if let Ok(bytes) = store.size_bytes(sid.0) {
+                    total = total.saturating_add(bytes);
+                }
+            }
+            total
+        })?;
+    }
     // Body is optional. Empty (legacy callers) → default request.
     // Otherwise must parse as SnapshotRequest JSON, mirroring the
     // BadJson envelope shape used by the rest of the API.
@@ -1209,6 +1545,7 @@ async fn restore_snapshot(
     let snap_id = SnapshotId(id);
     state.ownership.require_snapshot_access(snap_id, &org)?;
     let _vm_slot = state.org_limits.enforce_vm_cap(&state.ownership, &org)?;
+    let _budget = state.org_limits.enforce_monthly_fork_budget(&org)?;
     let operation = state.snapshot_operation(snap_id);
     let _guard = operation.lock_owned().await;
     let handle = state.hypervisor.restore(snap_id)?;
@@ -1230,6 +1567,7 @@ async fn restore_snapshot(
             });
         }
     }
+    _budget.consume();
     Ok((StatusCode::CREATED, Json(handle.into())))
 }
 
@@ -1300,6 +1638,11 @@ async fn fork_snapshot(
     // runaway bearer gets 429 from the per-token bucket (cheaper
     // than the ownership-map count) before any cap lookup.
     let _vm_slot = state.org_limits.enforce_vm_cap(&state.ownership, &org)?;
+    // Monthly fork budget runs after the concurrency cap so we
+    // only burn budget on calls that would otherwise have been
+    // admitted. The returned token refunds the increment on drop
+    // unless `.consume()` is called after the fork actually lands.
+    let _budget = state.org_limits.enforce_monthly_fork_budget(&org)?;
     let started = Instant::now();
     // Try the warm pool first — sub-millisecond pop when populated.
     // Disabled / empty pool falls straight through to the cold path,
@@ -1331,6 +1674,7 @@ async fn fork_snapshot(
         }
     }
     let fork_ms = started.elapsed().as_millis() as u64;
+    _budget.consume();
 
     let mut fork_count = 1u64;
     let mut fork_total_ms = fork_ms;
@@ -1348,8 +1692,7 @@ async fn fork_snapshot(
             .lock()
             .map_err(|_| ApiError::Internal("fork_usage mutex poisoned"))?;
         let entry = usage.entry(token).or_default();
-        entry.count = entry.count.saturating_add(1);
-        entry.total_ms = entry.total_ms.saturating_add(fork_ms);
+        entry.record(fork_ms);
         fork_count = entry.count;
         fork_total_ms = entry.total_ms;
     }
@@ -1679,6 +2022,52 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tower::ServiceExt;
     use vm_core::VmConfig;
+
+    #[test]
+    fn initramfs_uses_verified_archive_without_inheriting_default_disk() {
+        let template = serde_json::from_value(serde_json::json!({
+            "name": "catalogue", "visibility": "public", "kernel": "/kernel",
+            "rootfs": "/image.cpio.gz", "rootfs_kind": "initramfs"
+        }))
+        .unwrap();
+        let request = serde_json::from_str::<CreateVmRequest>("{}").unwrap();
+        let mut cfg = VmConfig::try_from(request).unwrap();
+        apply_template(&mut cfg, template).unwrap();
+        crate::api::VmConfigDefaults {
+            kernel: Some("/other".into()),
+            rootfs: Some("/default.ext4".into()),
+            cmdline: Some("root=/dev/vda".into()),
+        }
+        .apply_to(&mut cfg);
+        assert_eq!(cfg.initrd, Some("/image.cpio.gz".into()));
+        assert_eq!(cfg.kernel, Some("/kernel".into()));
+        assert_eq!(cfg.rootfs, None);
+        assert_eq!(cfg.cmdline, "rdinit=/init");
+        assert_eq!(cfg.vsock_cid, Some(3));
+        assert!(cfg.require_fork_entropy_seal);
+        assert!(!cfg.expect_fork_hook);
+    }
+
+    #[test]
+    fn hooked_initramfs_enforces_ack_despite_request_flags() {
+        let template = serde_json::from_value(serde_json::json!({
+            "name": "petclinic", "visibility": "public", "kernel": "/kernel",
+            "rootfs": "/image.cpio.gz", "rootfs_kind": "initramfs+fork-hook"
+        }))
+        .unwrap();
+        let request = serde_json::from_value::<CreateVmRequest>(serde_json::json!({
+            "expect_fork_hook": false, "require_fork_entropy_seal": false,
+            "fork_hook_timeout": 0
+        }))
+        .unwrap();
+        let mut cfg = VmConfig::try_from(request).unwrap();
+        apply_template(&mut cfg, template).unwrap();
+        assert_eq!(cfg.initrd, Some("/image.cpio.gz".into()));
+        assert_eq!(cfg.vsock_cid, Some(3));
+        assert!(cfg.require_fork_entropy_seal);
+        assert!(cfg.expect_fork_hook);
+        assert_eq!(cfg.fork_hook_timeout, Duration::from_secs(60));
+    }
 
     #[tokio::test]
     async fn proxy_vm_http_preserves_path_query_method_and_body() {

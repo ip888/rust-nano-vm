@@ -38,6 +38,7 @@ mod tests {
 
 #[cfg(feature = "kvm")]
 mod inner {
+    use std::collections::HashSet;
     use std::io::{Read, Write};
     use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
     use std::path::{Path, PathBuf};
@@ -81,6 +82,9 @@ mod inner {
         pub memory_mib: u64,
         #[arg(long, default_value_t = 3)]
         pub forks: usize,
+        /// Exercise the pinned Petclinic fixture. Writes only to its disposable H2 database.
+        #[arg(long)]
+        pub verify_state: bool,
         #[arg(long, default_value_t = 240)]
         pub warmup_timeout_secs: u64,
         #[arg(long, default_value_t = 20)]
@@ -92,7 +96,7 @@ mod inner {
     #[derive(Debug)]
     struct TimedHttp {
         status: u16,
-        elapsed: Duration,
+        first_byte_at: Instant,
         endpoint: SocketAddr,
     }
 
@@ -106,6 +110,7 @@ mod inner {
     struct Sample {
         restore: Duration,
         time_to_ready: Duration,
+        ready_status: u16,
         http_first_byte: Duration,
     }
 
@@ -187,19 +192,30 @@ mod inner {
         fn track_vm(&mut self, vm: VmId) {
             self.vms.push(vm);
         }
-    }
 
-    impl Drop for Cleanup {
-        fn drop(&mut self) {
+        fn finish(&mut self) -> Result<()> {
+            let mut failures = Vec::new();
             if let Some(snapshot) = self.snapshot.take() {
                 if let Err(error) = self.fleet.delete_snapshot(snapshot) {
-                    eprintln!("nanovm-java-demo: snapshot cleanup failed: {error}");
+                    failures.push(format!("snapshot cleanup failed: {error}"));
                 }
             }
             for vm in self.vms.drain(..).rev() {
                 if let Err(error) = self.fleet.destroy(vm) {
-                    eprintln!("nanovm-java-demo: VM {vm} cleanup failed: {error}");
+                    failures.push(format!("VM {vm} cleanup failed: {error}"));
                 }
+            }
+            if !failures.is_empty() {
+                bail!("{}", failures.join(", "));
+            }
+            Ok(())
+        }
+    }
+
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            if let Err(error) = self.finish() {
+                eprintln!("nanovm-java-demo: {error:#}");
             }
         }
     }
@@ -256,6 +272,16 @@ mod inner {
                     host_port: 0,
                 },
             ],
+            // The Java rootfs now carries `nanovm-agent`; set
+            // `vsock_cid` so the engine delivers `ReseedEntropy` +
+            // `NotifyFork` to it on every fork (PR #429 refuses
+            // without it when the seal is required).
+            vsock_cid: Some(3),
+            // Match the JVM benchmark. Each fleet worker must receive a fresh
+            // acknowledgment before the port proxies can accept traffic.
+            require_fork_entropy_seal: true,
+            expect_fork_hook: true,
+            fork_hook_timeout: Duration::from_secs(60),
             ..VmConfig::default()
         };
 
@@ -281,14 +307,36 @@ mod inner {
         )
         .context("exercise Petclinic HTTP endpoint on golden VM")?;
         println!(
-            "golden: warmed in {:?}; HTTP {} in {:?} (readiness HTTP first byte {:?}, {})",
-            golden_boot.elapsed(),
+            "golden: ready={:?} ready_status={} http_first_byte={:?} status={} endpoint={}",
+            golden_ready.first_byte_at.duration_since(golden_boot),
+            golden_ready.status,
+            golden_http.first_byte_at.duration_since(golden_boot),
             golden_http.status,
-            golden_http.elapsed,
-            golden_ready.elapsed,
             golden_http.endpoint
         );
 
+        // The reference fixture is opt-in for direct binary users. Put a
+        // marker in H2 before capture so a restarted app cannot pass.
+        let fixture = if args.verify_state {
+            let client = reqwest::blocking::Client::builder()
+                .no_proxy()
+                .redirect(reqwest::redirect::Policy::none())
+                .timeout(Duration::from_secs(args.http_timeout_secs))
+                .build()?;
+            check_city(&client, golden_http.endpoint, "Madison")?;
+            set_city(&client, golden_http.endpoint, "NanoSeed")?;
+            check_city(&client, golden_http.endpoint, "NanoSeed")?;
+            println!("golden: H2 owner 1 changed from Madison to NanoSeed before capture");
+            Some(client)
+        } else {
+            None
+        };
+        println!(
+            "golden: elapsed before snapshot={:?}",
+            golden_boot.elapsed()
+        );
+
+        let timing = matches!(std::env::var("NANOVM_TIMING").as_deref(), Ok("1"));
         let snapshot_started = Instant::now();
         cancellation.check()?;
         let snapshot = fleet
@@ -301,50 +349,171 @@ mod inner {
         );
 
         let mut samples = Vec::with_capacity(args.forks);
+        let mut fork_ids = HashSet::new();
+        let mut cities = Vec::new();
         for index in 0..args.forks {
             cancellation.check()?;
             let fork_started = Instant::now();
-            let fork = fleet
-                .restore(snapshot)
-                .with_context(|| format!("restore fork #{}", index + 1))?;
+            let fork = fleet.restore(snapshot).with_context(|| {
+                format!(
+                    "restore fork #{} after {:?}",
+                    index + 1,
+                    fork_started.elapsed()
+                )
+            })?;
             cleanup.track_vm(fork.id);
             let restore = fork_started.elapsed();
             cancellation.check()?;
 
-            let ready = wait_for_http(
-                endpoint_for(&fork, READINESS_PORT)?,
-                READINESS_PATH,
-                Duration::from_secs(args.http_timeout_secs),
-                &cancellation,
-            )
-            .with_context(|| format!("verify readiness of fork #{}", index + 1))?;
-            let time_to_ready = fork_started.elapsed();
-            let first_byte = wait_for_http(
-                endpoint_for(&fork, PETCLINIC_PORT)?,
-                PETCLINIC_PATH,
-                Duration::from_secs(args.http_timeout_secs),
-                &cancellation,
-            )
-            .with_context(|| format!("verify Petclinic HTTP on fork #{}", index + 1))?;
-            let sample = Sample {
+            let (sample, first_byte) = probe_fork(
+                index + 1,
+                fork_started,
                 restore,
-                time_to_ready,
-                http_first_byte: fork_started.elapsed(),
-            };
+                endpoint_for(&fork, READINESS_PORT)?,
+                endpoint_for(&fork, PETCLINIC_PORT)?,
+                Duration::from_secs(args.http_timeout_secs),
+                &cancellation,
+            )?;
             println!(
-                "fork {:02}: restore={:?} ready={:?} http_first_byte={:?} status={} endpoint={}",
+                "fork {:02}: restore={:?} ready={:?} ready_status={} http_first_byte={:?} status={} endpoint={}",
                 index + 1,
                 sample.restore,
                 sample.time_to_ready,
+                sample.ready_status,
                 sample.http_first_byte,
                 first_byte.status,
                 first_byte.endpoint
             );
+            if timing {
+                println!(
+                    "timing: fork={:02} snapshot_to_http={:?}",
+                    index + 1,
+                    first_byte.first_byte_at.duration_since(snapshot_started)
+                );
+            }
             samples.push(sample);
-            debug_assert_eq!(ready.status, 200);
+            // Verify the delivered token independently of the restore RPC,
+            // outside the HTTP timers. A stale or reused ack is a failure.
+            let id = String::from_utf8(fleet.read_file(fork.id, "/run/nanovm/fork_id".into())?)?;
+            let ack =
+                String::from_utf8(fleet.read_file(fork.id, "/run/nanovm/fork_hook_done".into())?)?;
+            verify_ack(&mut fork_ids, &id, &ack)?;
+            println!(
+                "fork {:02}: matching Java acknowledgment, distinct id",
+                index + 1
+            );
+            if let Some(client) = &fixture {
+                check_city(client, first_byte.endpoint, "NanoSeed")?;
+                let city = format!("NanoFork{}", index + 1);
+                set_city(client, first_byte.endpoint, &city)?;
+                cities.push((first_byte.endpoint, city));
+            }
         }
 
+        if let Some(client) = &fixture {
+            // Only verify after every fork has written the same row.
+            for (endpoint, city) in cities {
+                cancellation.check()?;
+                check_city(client, endpoint, &city)?;
+                println!("H2 owner 1: {endpoint} retained {city}");
+            }
+            check_city(client, golden_http.endpoint, "NanoSeed")?;
+            println!("H2 owner 1: golden retained NanoSeed");
+        }
+
+        let verified = snapshot_started.elapsed();
+        cleanup.finish()?;
+        if timing {
+            println!(
+                "timing: snapshot_to_verified={verified:?} snapshot_to_cleanup={:?} boot_to_cleanup={:?}",
+                snapshot_started.elapsed(),
+                golden_boot.elapsed()
+            );
+        }
+        println!(
+            "cleanup: deleted snapshot and destroyed {} VMs",
+            args.forks + 1
+        );
         print_report(&samples);
+        Ok(())
+    }
+
+    fn probe_fork(
+        fork: usize,
+        fork_started: Instant,
+        restore: Duration,
+        readiness: SocketAddr,
+        app: SocketAddr,
+        timeout: Duration,
+        cancellation: &Cancellation,
+    ) -> Result<(Sample, TimedHttp)> {
+        let ready =
+            wait_for_http(readiness, READINESS_PATH, timeout, cancellation).with_context(|| {
+                format!(
+                    "verify readiness of fork #{} (restore={restore:?} elapsed={:?})",
+                    fork,
+                    fork_started.elapsed()
+                )
+            })?;
+        let time_to_ready = ready.first_byte_at.duration_since(fork_started);
+        let probe_started = Instant::now();
+        let first_byte =
+            wait_for_http(app, PETCLINIC_PATH, timeout, cancellation).with_context(|| {
+                format!(
+                    "verify Petclinic HTTP on fork #{fork} (restore={restore:?} \
+                     ready={time_to_ready:?} ready_status={} app_probe={:?})",
+                    ready.status,
+                    probe_started.elapsed()
+                )
+            })?;
+        let sample = Sample {
+            restore,
+            time_to_ready,
+            ready_status: ready.status,
+            http_first_byte: first_byte.first_byte_at.duration_since(fork_started),
+        };
+        Ok((sample, first_byte))
+    }
+
+    fn verify_ack(ids: &mut HashSet<String>, id: &str, ack: &str) -> Result<()> {
+        let id = id.trim();
+        if id.is_empty() || id != ack.trim() || !ids.insert(id.to_owned()) {
+            bail!("missing, mismatched or repeated Java fork acknowledgment");
+        }
+        Ok(())
+    }
+
+    fn check_city(client: &reqwest::blocking::Client, addr: SocketAddr, city: &str) -> Result<()> {
+        let response = client.get(format!("http://{addr}/owners/1")).send()?;
+        let status = response.status();
+        let mut body = String::new();
+        response.take(256 * 1024).read_to_string(&mut body)?;
+        if status != 200
+            || !body.contains("George Franklin")
+            || !body.contains(&format!(">{city}<"))
+        {
+            bail!("GET {addr}/owners/1: expected George Franklin in {city}, got HTTP {status}");
+        }
+        Ok(())
+    }
+
+    fn set_city(client: &reqwest::blocking::Client, addr: SocketAddr, city: &str) -> Result<()> {
+        let response = client
+            .post(format!("http://{addr}/owners/1/edit"))
+            .form(&[
+                ("firstName", "George"),
+                ("lastName", "Franklin"),
+                ("address", "110 W. Liberty St."),
+                ("city", city),
+                ("telephone", "6085551023"),
+            ])
+            .send()?;
+        if !matches!(response.status().as_u16(), 302 | 303) {
+            bail!(
+                "POST {addr}/owners/1/edit: expected redirect, got {}",
+                response.status()
+            );
+        }
         Ok(())
     }
 
@@ -409,7 +578,7 @@ mod inner {
                     }
                     return Ok(TimedHttp {
                         status: response.status,
-                        elapsed: response.first_byte_at.saturating_duration_since(started),
+                        first_byte_at: response.first_byte_at,
                         endpoint: address,
                     });
                 }
@@ -491,21 +660,21 @@ mod inner {
         let restore = summary(samples.iter().map(|s| s.restore).collect());
         let ready = summary(samples.iter().map(|s| s.time_to_ready).collect());
         let first_byte = summary(samples.iter().map(|s| s.http_first_byte).collect());
-        println!("\n=== production fleet Java demo ===");
+        println!("\n=== ProcessFleet Java demo ===");
         println!("forks verified: {}", samples.len());
         println!("fork/restore p50:      {:?}", restore.0);
-        println!("fork/restore p99:      {:?}", restore.1);
+        println!("fork/restore max:      {:?}", restore.1);
         println!("time-to-ready p50:      {:?}", ready.0);
-        println!("time-to-ready p99:      {:?}", ready.1);
+        println!("time-to-ready max:      {:?}", ready.1);
         println!("HTTP first-byte p50:    {:?}", first_byte.0);
-        println!("HTTP first-byte p99:    {:?}", first_byte.1);
+        println!("HTTP first-byte max:    {:?}", first_byte.1);
     }
 
     fn summary(mut samples: Vec<Duration>) -> (Duration, Duration) {
         samples.sort_unstable();
         let p50 = percentile(&samples, 0.50);
-        let p99 = percentile(&samples, 0.99);
-        (p50, p99)
+        let max = samples.last().copied().unwrap_or_default();
+        (p50, max)
     }
 
     fn percentile(sorted: &[Duration], percentile: f64) -> Duration {
@@ -523,6 +692,55 @@ mod inner {
         use std::net::TcpListener;
         use std::sync::Arc;
         use std::time::{Duration, Instant};
+
+        #[test]
+        fn failed_app_probe_retains_completed_fork_phases() {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let address = listener.local_addr().unwrap();
+            let server = std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                // Only the readiness endpoint will answer.
+                drop(listener);
+                let mut request = [0; 512];
+                let _ = std::io::Read::read(&mut stream, &mut request);
+                stream
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+                    .unwrap();
+            });
+            let cancellation = Cancellation {
+                cancelled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                signal: Arc::new(std::sync::atomic::AtomicI32::new(0)),
+            };
+            let error = super::probe_fork(
+                3,
+                Instant::now() - Duration::from_secs(1),
+                Duration::from_secs(1),
+                address,
+                address,
+                Duration::from_millis(300),
+                &cancellation,
+            )
+            .unwrap_err();
+            server.join().unwrap();
+            let message = format!("{error:#}");
+            assert!(message.contains("fork #3 (restore=1s ready="), "{message}");
+            assert!(message.contains("ready_status=200 app_probe="), "{message}");
+            assert!(
+                message.contains("/vets.html did not return HTTP 200"),
+                "{message}"
+            );
+        }
+
+        #[test]
+        fn requires_a_distinct_matching_ack_per_fork() {
+            let mut ids = std::collections::HashSet::new();
+            for (id, ack) in [("", ""), ("a", "stale"), ("b", " ")] {
+                assert!(super::verify_ack(&mut ids, id, ack).is_err());
+            }
+            super::verify_ack(&mut ids, "a", "a\n").unwrap();
+            assert!(super::verify_ack(&mut ids, "a", "a").is_err());
+            super::verify_ack(&mut ids, "b", "b").unwrap();
+        }
 
         #[test]
         fn http_once_rejects_response_after_absolute_deadline() {

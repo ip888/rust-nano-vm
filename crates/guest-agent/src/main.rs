@@ -58,7 +58,7 @@
 
 use std::collections::HashMap;
 use std::io::{self, BufRead, Read, Write};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use proto::{ErrorCode, Request, RequestId, Response, ResponseBody, RpcError, PROTOCOL_VERSION};
 
@@ -73,16 +73,20 @@ struct ExitInfo {
     duration_ms: u64,
 }
 
+type ClockSetter = fn(u64) -> Result<(), RpcError>;
+
 /// Mutable state shared across request handlers.
 struct AgentState {
     /// pid → exit info for processes that already finished.
     exited: HashMap<u32, ExitInfo>,
+    fork_clock: Option<ClockSetter>,
 }
 
 impl AgentState {
     fn new() -> Self {
         Self {
             exited: HashMap::new(),
+            fork_clock: None,
         }
     }
 }
@@ -99,6 +103,24 @@ const VMADDR_CID_HOST: u32 = 2;
 const DEFAULT_VSOCK_PORT: u32 = 1024;
 
 fn main() {
+    // Route panics to /dev/kmsg so a crash of PID 1 shows up on the
+    // host serial console instead of only as the kernel's
+    // "Attempted to kill init!" line with no cause. Without this, a
+    // `panic!` (including the one `eprintln!` raises when stderr is
+    // not wired to a tty, which is the common minimal-initramfs
+    // case) kills init silently from the host's point of view.
+    std::panic::set_hook(Box::new(|info| {
+        kmsg_log(&format!("nanovm-agent: PANIC: {info}\n"));
+    }));
+
+    // Defence in depth: the post-fork reseed path opens /dev/urandom
+    // and /dev/random. A minimal initramfs may ship without those
+    // nodes — build-initramfs.sh now creates them, but other rootfs
+    // builders (tenant images, demo scripts) can miss them. Create
+    // them best-effort at startup; a real open-failure on reseed
+    // still aborts the restore (fail-closed) as before.
+    ensure_random_dev_nodes();
+
     // Tick mode: a busy-spin loop that periodically logs a monotonically
     // increasing counter. Used by the snapshot/restore test as a guest that
     // (a) stays runnable (never HLT-idles, so the VM doesn't stop) and
@@ -116,7 +138,6 @@ fn main() {
     // that make the agent testable without a guest.
     if let Some(port) = vsock_port_from_env() {
         run_vsock_session(port);
-        return;
     }
 
     let framed = std::env::var_os("NANOVM_AGENT_FRAMED").is_some();
@@ -125,15 +146,17 @@ fn main() {
     let stdin = io::stdin();
     let stdout = io::stdout();
     if framed {
-        run_length_prefixed_session(stdin.lock(), stdout.lock());
+        run_length_prefixed_session(stdin.lock(), stdout.lock(), None);
     } else {
         run_line_delimited_session(stdin.lock(), stdout.lock());
     }
 }
 
 /// Parse the host port from `NANOVM_AGENT_VSOCK`. `None` disables vsock
-/// mode. A bare/`1`/non-numeric value selects [`DEFAULT_VSOCK_PORT`]; a
-/// numeric value sets the port explicitly.
+/// mode. A non-numeric value falls back to [`DEFAULT_VSOCK_PORT`]; a
+/// numeric value is used as-is (including small values such as `1`
+/// — callers must set this to the real host listener port, which is
+/// 1024 for the vm-kvm engine today).
 fn vsock_port_from_env() -> Option<u32> {
     let val = std::env::var("NANOVM_AGENT_VSOCK").ok()?;
     Some(val.trim().parse::<u32>().unwrap_or(DEFAULT_VSOCK_PORT))
@@ -147,24 +170,50 @@ fn vsock_port_from_env() -> Option<u32> {
 /// `docs/vsock-snapshot-design.md`) — without a reboot.
 ///
 /// As the guest's PID 1 the agent must not exit (that panics the
-/// kernel), so a connect budget that drains without a success, and
-/// a session end followed by a drained reconnect budget, both fall
-/// through to a parked halt loop rather than returning.
-fn run_vsock_session(port: u32) {
+/// kernel), so the function is divergent (`-> !`): a drained
+/// connect budget sleeps and retries forever rather than returning
+/// or parking, so a snapshot taken while the host listener was
+/// briefly unreachable still answers `post_fork_reseed` once the
+/// fork's `TRANSPORT_RESET` lands and the retry wakes.
+fn run_vsock_session(port: u32) -> ! {
     kmsg_log(&format!(
         "nanovm-agent: vsock mode (proto v{PROTOCOL_VERSION}, host_cid={VMADDR_CID_HOST}, port={port}, pid={})\n",
         std::process::id(),
     ));
 
     loop {
-        let Some(stream) = connect_with_budget(port, /* label */ "connect") else {
-            kmsg_log("nanovm-agent: vsock connect gave up; parking\n");
-            park_forever();
+        let stream = match connect_with_budget(port, /* label */ "connect") {
+            Some(s) => s,
+            None => {
+                // Pre-PR 432 the agent parked here forever, which was
+                // fatal in a snapshot/restore flow: a guest whose
+                // boot-time connects all failed (e.g. because the
+                // host listener wasn't up yet, or the port was wrong)
+                // was snapshotted parked, and the restored fork's
+                // `TRANSPORT_RESET` had no reconnect loop to deliver
+                // into — `post_fork_reseed` then timed out and the
+                // fail-closed seal killed every fork. Keep retrying
+                // forever at a longer cadence; PID 1 still never
+                // exits, and the host listener persists across
+                // TRANSPORT_RESET events so a later retry can
+                // succeed.
+                kmsg_log(
+                    "nanovm-agent: vsock connect budget drained; \
+                     sleeping 5 s and retrying\n",
+                );
+                std::thread::sleep(std::time::Duration::from_secs(5));
+                continue;
+            }
         };
 
         kmsg_log("nanovm-agent: vsock connected; serving requests\n");
         match stream.try_clone() {
-            Ok(reader) => run_length_prefixed_session(reader, stream),
+            Ok(reader) => run_length_prefixed_session(
+                reader,
+                stream,
+                (std::env::var("NANOVM_AGENT_FORK_CLOCK").as_deref() == Ok("1"))
+                    .then_some(set_guest_clock),
+            ),
             Err(e) => kmsg_log(&format!("nanovm-agent: vsock try_clone failed: {e}\n")),
         }
         // The session ended — either the host closed, or
@@ -224,15 +273,6 @@ fn run_tick_loop() -> ! {
     }
 }
 
-/// Sleep indefinitely. Used after the agent's work is done so PID 1
-/// never returns (which would panic the guest kernel); the host tears
-/// the VM down when it's finished.
-fn park_forever() -> ! {
-    loop {
-        std::thread::sleep(std::time::Duration::from_secs(3600));
-    }
-}
-
 /// Best-effort log line to the kernel ring buffer (reaches the host
 /// serial console) and stderr. Never panics — see [`log_banner`].
 fn kmsg_log(line: &str) {
@@ -270,7 +310,7 @@ fn run_line_delimited_session(input: impl BufRead, mut out: impl Write) {
             Ok(l) if l.trim().is_empty() => continue,
             Ok(l) => l,
             Err(e) => {
-                eprintln!("nanovm-agent: stdin read error: {e}");
+                kmsg_log(&format!("nanovm-agent: stdin read error: {e}\n"));
                 break;
             }
         };
@@ -296,14 +336,27 @@ fn run_line_delimited_session(input: impl BufRead, mut out: impl Write) {
     }
 }
 
-fn run_length_prefixed_session(mut input: impl Read, mut out: impl Write) {
+fn run_length_prefixed_session(
+    mut input: impl Read,
+    mut out: impl Write,
+    fork_clock: Option<ClockSetter>,
+) {
     let mut state = AgentState::new();
+    state.fork_clock = fork_clock;
     loop {
         let frame = match read_frame(&mut input) {
             Ok(Some(frame)) => frame,
             Ok(None) => break,
             Err(e) => {
-                eprintln!("nanovm-agent: framed read error: {e}");
+                // `eprintln!` would PANIC here when stderr is not
+                // wired to a tty (common in a minimal initramfs
+                // where PID 1 is the agent), killing init. Route
+                // through `/dev/kmsg` instead. The commonest cause
+                // of this path is the host tearing the socket down
+                // via `VIRTIO_VSOCK_EVENT_TRANSPORT_RESET` — in
+                // which case `run_vsock_session`'s outer loop
+                // reconnects immediately after we break.
+                kmsg_log(&format!("nanovm-agent: framed read error: {e}\n"));
                 break;
             }
         };
@@ -335,7 +388,9 @@ fn run_length_prefixed_session(mut input: impl Read, mut out: impl Write) {
             let resp: Response = match serde_json::from_slice(frame) {
                 Ok(resp) => resp,
                 Err(e) => {
-                    eprintln!("nanovm-agent: internal framed decode error: {e}");
+                    kmsg_log(&format!(
+                        "nanovm-agent: internal framed decode error: {e}\n"
+                    ));
                     return;
                 }
             };
@@ -406,7 +461,7 @@ fn handle_request(req: Request, out: &mut impl Write, state: &mut AgentState) ->
         }
         body => {
             // One-shot handlers: one request → one response.
-            let result = dispatch_oneshot(body);
+            let result = dispatch_oneshot(body, state.fork_clock);
             let resp = Response {
                 version: PROTOCOL_VERSION,
                 id: req.id,
@@ -588,12 +643,29 @@ fn handle_exec_wait(
 
 /// Route a one-shot request body to the appropriate handler. Every variant
 /// here produces exactly one `Response`.
-fn dispatch_oneshot(body: proto::RequestBody) -> Result<ResponseBody, RpcError> {
+fn dispatch_oneshot(
+    body: proto::RequestBody,
+    fork_clock: Option<ClockSetter>,
+) -> Result<ResponseBody, RpcError> {
     use proto::RequestBody;
     match body {
         RequestBody::Ping => Ok(ResponseBody::Pong),
-        RequestBody::ReseedEntropy { seed } => handle_reseed_entropy(seed),
-        RequestBody::NotifyFork { fork_id } => handle_notify_fork(fork_id),
+        RequestBody::ReseedEntropy { seed } => match handle_reseed_entropy(seed)? {
+            ResponseBody::EntropyMixed { bytes } if fork_clock.is_some() => {
+                Ok(ResponseBody::EntropyMixedNeedsClock { bytes })
+            }
+            result => Ok(result),
+        },
+        RequestBody::NotifyFork { fork_id } => {
+            notify_fork_at(&fork_id_path(), fork_id, fork_clock, None)
+        }
+        RequestBody::NotifyForkAt { fork_id, unix_ms } => {
+            notify_fork_at(&fork_id_path(), fork_id, fork_clock, Some(unix_ms))
+        }
+        RequestBody::WaitForForkHookDone {
+            fork_id,
+            timeout_ms,
+        } => handle_wait_for_fork_hook_done(fork_id, timeout_ms),
         RequestBody::Exec {
             program,
             args,
@@ -714,8 +786,74 @@ fn fork_id_path() -> String {
     std::env::var("NANOVM_AGENT_FORK_ID_PATH").unwrap_or_else(|_| "/run/nanovm/fork_id".to_string())
 }
 
+/// Path the fork hook writes its "reseed done" ack file to.
+/// Overridable for tests via `NANOVM_AGENT_FORK_HOOK_DONE_PATH`.
+fn fork_hook_done_path() -> String {
+    std::env::var("NANOVM_AGENT_FORK_HOOK_DONE_PATH")
+        .unwrap_or_else(|_| "/run/nanovm/fork_hook_done".to_string())
+}
+
 fn handle_reseed_entropy(seed: Vec<u8>) -> Result<ResponseBody, RpcError> {
     reseed_entropy_at(&urandom_path(), seed)
+}
+
+/// Best-effort creation of `/dev/random` and `/dev/urandom` as
+/// character device nodes (major 1, minors 8 and 9). Called from
+/// `main` before any reseed can fire. Does nothing when the nodes
+/// already exist, when the agent lacks `CAP_MKNOD`, or when `mknod`
+/// otherwise fails: the post-fork reseed path will then surface the
+/// real reason on its own as an `Err` and the G4 seal aborts the
+/// restore, which is the correct fail-closed behaviour.
+fn ensure_random_dev_nodes() {
+    // (path, major, minor)
+    for (path, major, minor) in [
+        ("/dev/random\0", 1u32, 8u32),
+        ("/dev/urandom\0", 1u32, 9u32),
+    ] {
+        let path_str = path.trim_end_matches('\0');
+        // If a path is already there, only accept the *correct* char
+        // device. Anything else — a regular file, a symlink, a char
+        // device with the wrong major/minor — would silently bypass
+        // the kernel CRNG when the reseed path later `open(2)`s this
+        // path. Leave such a file in place and let the reseed `open`
+        // + `write` either hit the right node (if we `continue`) or
+        // surface the error (if we re-mknod and fail with EEXIST).
+        if let Ok(meta) = std::fs::symlink_metadata(path_str) {
+            use std::os::unix::fs::FileTypeExt;
+            use std::os::unix::fs::MetadataExt;
+            let want = libc::makedev(major, minor);
+            let is_right_char = meta.file_type().is_char_device() && meta.rdev() == want;
+            if is_right_char {
+                continue;
+            }
+            // Wrong kind of file sitting at /dev/urandom — do NOT
+            // mknod over it (we can't) and do NOT silently accept it.
+            // Logging to /dev/kmsg is the strongest action we can
+            // take from here; the fail-closed seal catches the real
+            // failure when `reseed_entropy_at` opens this path and
+            // the kernel declines our ioctl on a non-CRNG fd.
+            kmsg_log(&format!(
+                "nanovm-agent: {} exists but is not char {}:{} — \
+                 refusing to replace; the reseed step will fail \
+                 closed if this path is not a CRNG device\n",
+                path_str, major, minor
+            ));
+            continue;
+        }
+        let mode = libc::S_IFCHR | 0o666;
+        let dev = libc::makedev(major, minor);
+        // SAFETY: path is a NUL-terminated C string literal; `mode`
+        // and `dev` are POD. `mknod` returns 0 on success and sets
+        // errno otherwise; we discard the return because this is
+        // best-effort and the reseed path will fail loudly if the
+        // node truly cannot be opened.
+        #[allow(unsafe_code)]
+        let ret = unsafe { libc::mknod(path.as_ptr() as *const _, mode, dev) };
+        if ret != 0 {
+            let err = std::io::Error::last_os_error();
+            kmsg_log(&format!("nanovm-agent: ensure {path_str} skipped: {err}\n"));
+        }
+    }
 }
 
 /// Linux RNDRESEEDCRNG ioctl: `_IO('R', 7)`. Forces the kernel
@@ -739,7 +877,7 @@ fn reseed_crng_now(fd: std::os::unix::io::RawFd) -> std::io::Result<bool> {
     // null pointer (via no vararg) is the kernel's expected calling
     // convention. The call does not read or write user memory.
     #[allow(unsafe_code)]
-    let ret = unsafe { libc::ioctl(fd, RNDRESEEDCRNG) };
+    let ret = unsafe { libc::ioctl(fd, RNDRESEEDCRNG as _) };
     if ret == 0 {
         return Ok(true);
     }
@@ -786,9 +924,15 @@ fn reseed_entropy_at(path: &str, seed: Vec<u8>) -> Result<ResponseBody, RpcError
         code: ErrorCode::Io,
         message: format!("reseed_entropy: write {path}: {e}"),
     })?;
-    // Best-effort fsync — not required for the pool mix to take
-    // effect, but it flushes the file-backed test path.
-    let _ = file.sync_all();
+    // No `sync_all` here: the pool mix takes effect the moment the
+    // write returns (the kernel copies the bytes into its input pool
+    // from the write syscall itself), and the `RNDRESEEDCRNG` ioctl
+    // below is what actually makes the new seed show up on reads
+    // from `/dev/urandom`. Flushing to a backing device would only
+    // matter for a file-backed test target, and even there the
+    // in-process reader sees the bytes without a fsync. Dropping
+    // this call shaves several ms off the post-fork reseed hot path
+    // on guests with a large dirty page cache.
     // Force the ChaCha20 CRNG to reseed from the input pool now.
     // Without this, writes to /dev/urandom only update the input
     // pool; the output stream of /dev/urandom keeps running on the
@@ -800,11 +944,29 @@ fn reseed_entropy_at(path: &str, seed: Vec<u8>) -> Result<ResponseBody, RpcError
     Ok(ResponseBody::EntropyMixed { bytes })
 }
 
-fn handle_notify_fork(fork_id: String) -> Result<ResponseBody, RpcError> {
-    notify_fork_at(&fork_id_path(), fork_id)
+// Installed only in explicitly opted-in vsock sessions. Local stdio and
+// framed-stdio sessions cannot set the clock, even with the flag present.
+fn set_guest_clock(unix_ms: u64) -> Result<(), RpcError> {
+    use rustix::time::{clock_settime, ClockId, Timespec};
+    let time = Timespec {
+        tv_sec: (unix_ms / 1000).try_into().map_err(|_| RpcError {
+            code: ErrorCode::BadRequest,
+            message: "fork clock out of range".into(),
+        })?,
+        tv_nsec: ((unix_ms % 1000) * 1_000_000) as _,
+    };
+    clock_settime(ClockId::Realtime, time).map_err(|e| RpcError {
+        code: ErrorCode::Io,
+        message: format!("set guest realtime clock: {e}"),
+    })
 }
 
-fn notify_fork_at(path: &str, fork_id: String) -> Result<ResponseBody, RpcError> {
+fn notify_fork_at(
+    path: &str,
+    fork_id: String,
+    fork_clock: Option<ClockSetter>,
+    unix_ms: Option<u64>,
+) -> Result<ResponseBody, RpcError> {
     // Sanity-bound the identifier: reject a payload that is obviously
     // not a fork id to keep /run/nanovm small. UUID-length strings are
     // the expected shape, but applications may use their own tokens;
@@ -825,6 +987,16 @@ fn notify_fork_at(path: &str, fork_id: String) -> Result<ResponseBody, RpcError>
                 MAX_FORK_ID_BYTES
             ),
         });
+    }
+    match (fork_clock, unix_ms) {
+        (Some(set), Some(ms)) => set(ms)?,
+        (None, None) => {}
+        _ => {
+            return Err(RpcError {
+                code: ErrorCode::BadRequest,
+                message: "notify_fork: clock negotiation mismatch".into(),
+            })
+        }
     }
     // Atomic replace: write to a sibling temp file, then rename.
     // `rename(2)` on the same filesystem is atomic — watchers get the
@@ -863,16 +1035,22 @@ fn notify_fork_at(path: &str, fork_id: String) -> Result<ResponseBody, RpcError>
             }
         }
     };
-    if let Err(e) = file
-        .write_all(fork_id.as_bytes())
-        .and_then(|_| file.sync_all())
-    {
+    if let Err(e) = file.write_all(fork_id.as_bytes()) {
         let _ = std::fs::remove_file(&tmp);
         return Err(RpcError {
             code: ErrorCode::Io,
             message: format!("notify_fork: write {tmp}: {e}"),
         });
     }
+    // No `sync_all` before `rename`: `rename(2)` within a single
+    // filesystem is an atomic metadata operation, and `/run` is a
+    // tmpfs in every guest we ship, so the write is already visible
+    // to any reader on this filesystem. A crash is a non-issue
+    // because the reader (`ForkIdWatcher` in the Java hook, the
+    // host's own port-proxy readiness probe) lives in the same VM:
+    // if we crash, the reader is gone too. Dropping the pre-rename
+    // fsync shaves several ms off the hot path on guests with a
+    // large dirty page cache.
     if let Err(e) = std::fs::rename(&tmp, path) {
         let _ = std::fs::remove_file(&tmp);
         return Err(RpcError {
@@ -885,6 +1063,106 @@ fn notify_fork_at(path: &str, fork_id: String) -> Result<ResponseBody, RpcError>
     // /dev/kmsg is readable to any process with CAP_SYSLOG.
     kmsg_log("nanovm-agent: fork_id updated\n");
     Ok(ResponseBody::ForkNotified)
+}
+
+fn handle_wait_for_fork_hook_done(
+    fork_id: String,
+    timeout_ms: u64,
+) -> Result<ResponseBody, RpcError> {
+    wait_for_fork_hook_done_at(&fork_hook_done_path(), fork_id, timeout_ms)
+}
+
+/// Poll `path` until its trimmed content equals `fork_id`, or until
+/// `timeout_ms` has elapsed. Returns [`ResponseBody::ForkHookDone`]
+/// on match. Returns [`ErrorCode::Timeout`] on deadline reached.
+/// A pre-existing file whose content does NOT match the requested
+/// `fork_id` is ignored (it is a stale ack from the parent snapshot),
+/// and the poll continues; the `java-fork-hook` library is expected
+/// to rewrite the file with the new fork's id after its own
+/// `SecureRandomReseeder.onFork` has returned.
+///
+/// Splitting this out from the public handler lets the tests drive
+/// a synthetic path without root or a real `/run/nanovm` tmpfs.
+fn wait_for_fork_hook_done_at(
+    path: &str,
+    fork_id: String,
+    timeout_ms: u64,
+) -> Result<ResponseBody, RpcError> {
+    const MAX_FORK_ID_BYTES: usize = 256;
+    // Cap the deadline at a minute to keep a client bug from pinning
+    // an agent thread on a `u64::MAX` timeout, and to make
+    // `Instant::now().checked_add` on supported platforms return a
+    // value instead of saturating. Real phase-4 timeouts sit around
+    // a couple of seconds, well under this bound.
+    const MAX_TIMEOUT_MS: u64 = 60_000;
+    if fork_id.is_empty() {
+        return Err(RpcError {
+            code: ErrorCode::BadRequest,
+            message: "wait_for_fork_hook_done: fork_id must be non-empty".into(),
+        });
+    }
+    if fork_id.len() > MAX_FORK_ID_BYTES {
+        return Err(RpcError {
+            code: ErrorCode::BadRequest,
+            message: format!(
+                "wait_for_fork_hook_done: fork_id length {} exceeds max {}",
+                fork_id.len(),
+                MAX_FORK_ID_BYTES
+            ),
+        });
+    }
+    if timeout_ms > MAX_TIMEOUT_MS {
+        return Err(RpcError {
+            code: ErrorCode::BadRequest,
+            message: format!(
+                "wait_for_fork_hook_done: timeout_ms {timeout_ms} exceeds max {MAX_TIMEOUT_MS}"
+            ),
+        });
+    }
+    // 10 ms poll: cheap, bounds the host-visible gap, and the
+    // `nanovm-fork-hook` library's own poll of `/run/nanovm/fork_id`
+    // already sets the minimum round-trip at 50 ms by default.
+    // TODO(phase-2b): switch to inotify once the engine wait loop
+    // lands, so a fast hook does not pay the poll interval.
+    const POLL_INTERVAL: Duration = Duration::from_millis(10);
+    let deadline = Instant::now()
+        .checked_add(Duration::from_millis(timeout_ms))
+        .ok_or_else(|| RpcError {
+            code: ErrorCode::BadRequest,
+            message: format!(
+                "wait_for_fork_hook_done: timeout_ms {timeout_ms} overflows monotonic clock"
+            ),
+        })?;
+    loop {
+        match std::fs::read_to_string(path) {
+            Ok(content) if content.trim() == fork_id => {
+                return Ok(ResponseBody::ForkHookDone);
+            }
+            Ok(_) => {
+                // Stale ack (parent's fork_id in a snapshot's tmpfs),
+                // or a half-written file. Keep polling.
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                // Hook has not written the ack yet.
+            }
+            Err(e) => {
+                return Err(RpcError {
+                    code: ErrorCode::Io,
+                    message: format!("wait_for_fork_hook_done: read {path}: {e}"),
+                });
+            }
+        }
+        if Instant::now() >= deadline {
+            return Err(RpcError {
+                code: ErrorCode::Timeout,
+                message: format!(
+                    "wait_for_fork_hook_done: no matching ack for fork_id={fork_id} \
+                     within {timeout_ms} ms (path={path})"
+                ),
+            });
+        }
+        std::thread::sleep(POLL_INTERVAL);
+    }
 }
 
 fn handle_stat(path: String) -> Result<ResponseBody, RpcError> {
@@ -927,6 +1205,7 @@ fn handle_stat(path: String) -> Result<ResponseBody, RpcError> {
 /// host, which is never what the caller wants.
 fn strip_agent_transport_env(cmd: &mut std::process::Command) {
     cmd.env_remove("NANOVM_AGENT_VSOCK");
+    cmd.env_remove("NANOVM_AGENT_FORK_CLOCK");
     cmd.env_remove("NANOVM_AGENT_FRAMED");
 }
 
@@ -942,7 +1221,7 @@ fn write_response(out: &mut impl Write, resp: &Response) -> Result<(), ()> {
     let json = match serde_json::to_string(resp) {
         Ok(s) => s,
         Err(e) => {
-            eprintln!("nanovm-agent: serialize error: {e}");
+            kmsg_log(&format!("nanovm-agent: serialize error: {e}\n"));
             return Err(());
         }
     };
@@ -977,7 +1256,7 @@ fn write_frame(out: &mut impl Write, resp: &Response) -> Result<(), ()> {
     let json = match serde_json::to_vec(resp) {
         Ok(buf) => buf,
         Err(e) => {
-            eprintln!("nanovm-agent: serialize error: {e}");
+            kmsg_log(&format!("nanovm-agent: serialize error: {e}\n"));
             return Err(());
         }
     };
@@ -997,7 +1276,7 @@ mod tests {
     use proto::RequestBody;
 
     fn run_oneshot(body: RequestBody) -> Result<ResponseBody, RpcError> {
-        dispatch_oneshot(body)
+        dispatch_oneshot(body, None)
     }
 
     #[test]
@@ -1115,6 +1394,42 @@ mod tests {
     }
 
     #[test]
+    fn fork_clock_is_required_only_after_opt_in_and_errors_prevent_publication() {
+        fn fail(_: u64) -> Result<(), RpcError> {
+            Err(RpcError {
+                code: ErrorCode::Io,
+                message: "clock refused".into(),
+            })
+        }
+        fn accept(value: u64) -> Result<(), RpcError> {
+            assert_eq!(value, 1234);
+            Ok(())
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("fork_id");
+        let path = file.to_str().unwrap();
+        std::fs::write(&file, "old").unwrap();
+        assert!(notify_fork_at(path, "new".into(), Some(accept), None).is_err());
+        assert!(notify_fork_at(path, "new".into(), None, Some(1234)).is_err());
+        assert!(notify_fork_at(path, String::new(), Some(accept), Some(0)).is_err());
+        let err = notify_fork_at(path, "new".into(), Some(fail), Some(1234)).unwrap_err();
+        assert_eq!(err.code, ErrorCode::Io);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "old");
+        notify_fork_at(path, "new".into(), Some(accept), Some(1234)).unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "new");
+    }
+
+    #[test]
+    fn stdio_cannot_set_realtime() {
+        let err = run_oneshot(RequestBody::NotifyForkAt {
+            fork_id: "stdio".into(),
+            unix_ms: 1234,
+        })
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::BadRequest);
+    }
+
+    #[test]
     fn notify_fork_writes_id_atomically_and_creates_parent() {
         let dir = format!(
             "/tmp/nanovm-agent-fork-{}-{}",
@@ -1126,12 +1441,12 @@ mod tests {
         );
         let path = format!("{dir}/fork_id");
         let id = "11111111-2222-3333-4444-555555555555".to_string();
-        let result = notify_fork_at(&path, id.clone()).unwrap();
+        let result = notify_fork_at(&path, id.clone(), None, None).unwrap();
         assert!(matches!(result, ResponseBody::ForkNotified));
         assert_eq!(std::fs::read_to_string(&path).unwrap(), id);
         // Second write should atomically replace.
         let id2 = "66666666-7777-8888-9999-000000000000".to_string();
-        notify_fork_at(&path, id2.clone()).unwrap();
+        notify_fork_at(&path, id2.clone(), None, None).unwrap();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), id2);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1139,14 +1454,14 @@ mod tests {
     #[test]
     fn notify_fork_rejects_empty_id() {
         let path = format!("/tmp/nanovm-agent-fork-empty-{}", std::process::id());
-        let err = notify_fork_at(&path, String::new()).unwrap_err();
+        let err = notify_fork_at(&path, String::new(), None, None).unwrap_err();
         assert_eq!(err.code, ErrorCode::BadRequest);
     }
 
     #[test]
     fn notify_fork_rejects_oversize_id() {
         let path = format!("/tmp/nanovm-agent-fork-big-{}", std::process::id());
-        let err = notify_fork_at(&path, "x".repeat(257)).unwrap_err();
+        let err = notify_fork_at(&path, "x".repeat(257), None, None).unwrap_err();
         assert_eq!(err.code, ErrorCode::BadRequest);
     }
 
@@ -1186,7 +1501,7 @@ mod tests {
                     message: "version mismatch".to_string(),
                 })
             } else {
-                dispatch_oneshot(req.body)
+                dispatch_oneshot(req.body, None)
             };
             let resp = Response {
                 version: PROTOCOL_VERSION,
@@ -1218,7 +1533,7 @@ mod tests {
         input.extend_from_slice(&payload);
 
         let mut out = Vec::new();
-        run_length_prefixed_session(io::Cursor::new(input), &mut out);
+        run_length_prefixed_session(io::Cursor::new(input), &mut out, None);
 
         let mut cursor = io::Cursor::new(out);
         let frame = read_frame(&mut cursor).unwrap().unwrap();
@@ -1235,7 +1550,7 @@ mod tests {
         input.extend_from_slice(&bad);
 
         let mut out = Vec::new();
-        run_length_prefixed_session(io::Cursor::new(input), &mut out);
+        run_length_prefixed_session(io::Cursor::new(input), &mut out, None);
 
         let mut cursor = io::Cursor::new(out);
         let frame = read_frame(&mut cursor).unwrap().unwrap();
@@ -1369,5 +1684,102 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn wait_for_fork_hook_done_matches_when_file_has_expected_fork_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("fork_hook_done");
+        std::fs::write(&path, "abc-123\n").unwrap();
+        let resp =
+            wait_for_fork_hook_done_at(path.to_str().unwrap(), "abc-123".to_string(), 200).unwrap();
+        assert!(matches!(resp, ResponseBody::ForkHookDone));
+    }
+
+    #[test]
+    fn wait_for_fork_hook_done_matches_after_delayed_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("fork_hook_done");
+        let writer_path = path.clone();
+        let handle = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(60));
+            std::fs::write(&writer_path, "late-id").unwrap();
+        });
+        let resp = wait_for_fork_hook_done_at(path.to_str().unwrap(), "late-id".to_string(), 1_000)
+            .unwrap();
+        handle.join().unwrap();
+        assert!(matches!(resp, ResponseBody::ForkHookDone));
+    }
+
+    #[test]
+    fn wait_for_fork_hook_done_ignores_stale_fork_id_and_times_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("fork_hook_done");
+        // Simulate a stale ack left in a parent's snapshot tmpfs.
+        std::fs::write(&path, "parent-fork-id").unwrap();
+        let err =
+            wait_for_fork_hook_done_at(path.to_str().unwrap(), "child-fork-id".to_string(), 80)
+                .expect_err("stale ack must not satisfy the wait");
+        assert_eq!(err.code, ErrorCode::Timeout);
+    }
+
+    #[test]
+    fn wait_for_fork_hook_done_times_out_when_file_never_appears() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("fork_hook_done");
+        let err = wait_for_fork_hook_done_at(path.to_str().unwrap(), "anything".to_string(), 50)
+            .expect_err("missing file must time out, not succeed");
+        assert_eq!(err.code, ErrorCode::Timeout);
+    }
+
+    #[test]
+    fn wait_for_fork_hook_done_rejects_empty_fork_id() {
+        let err = wait_for_fork_hook_done_at("/tmp/ignored", String::new(), 10)
+            .expect_err("empty fork_id is a client bug");
+        assert_eq!(err.code, ErrorCode::BadRequest);
+    }
+
+    #[test]
+    fn wait_for_fork_hook_done_rejects_oversized_fork_id() {
+        let huge = "x".repeat(257);
+        let err = wait_for_fork_hook_done_at("/tmp/ignored", huge, 10)
+            .expect_err("oversized fork_id is a client bug");
+        assert_eq!(err.code, ErrorCode::BadRequest);
+    }
+
+    #[test]
+    fn wait_for_fork_hook_done_rejects_oversized_timeout() {
+        let err = wait_for_fork_hook_done_at("/tmp/ignored", "ok".to_string(), u64::MAX)
+            .expect_err("a huge timeout would otherwise panic on Instant arithmetic");
+        assert_eq!(err.code, ErrorCode::BadRequest);
+    }
+
+    #[test]
+    fn wait_for_fork_hook_done_matches_after_stale_is_rewritten() {
+        // Core production scenario: parent's snapshot carries a
+        // stale ack in its tmpfs; the Java hook overwrites it with
+        // the child's fork_id after `onFork` finishes.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("fork_hook_done");
+        std::fs::write(&path, "parent-id").unwrap();
+        let writer_path = path.clone();
+        let handle = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            std::fs::write(&writer_path, "child-id").unwrap();
+        });
+        let resp =
+            wait_for_fork_hook_done_at(path.to_str().unwrap(), "child-id".to_string(), 1_000)
+                .unwrap();
+        handle.join().unwrap();
+        assert!(matches!(resp, ResponseBody::ForkHookDone));
+    }
+
+    #[test]
+    fn wait_for_fork_hook_done_zero_timeout_times_out_after_one_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("fork_hook_done");
+        let err = wait_for_fork_hook_done_at(path.to_str().unwrap(), "x".to_string(), 0)
+            .expect_err("timeout_ms = 0 means one probe then fail closed");
+        assert_eq!(err.code, ErrorCode::Timeout);
     }
 }

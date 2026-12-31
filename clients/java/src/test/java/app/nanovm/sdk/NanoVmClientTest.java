@@ -37,6 +37,18 @@ final class NanoVmClientTest {
     }
 
     @Test
+    void serializesTemplateAndRetainsLegacyConstructor() throws Exception {
+        var mapper = new com.fasterxml.jackson.databind.ObjectMapper();
+        var legacy = new CreateVmRequest(null, null, null, null, null, null, null, null, null);
+        assertEquals("{}", mapper.writeValueAsString(legacy));
+        var template = CreateVmRequest.builder().template("python").build();
+        assertEquals("{\"template\":\"python\"}", mapper.writeValueAsString(template));
+        assertThrows(
+                IllegalArgumentException.class,
+                () -> CreateVmRequest.builder().template(" ").build());
+    }
+
+    @Test
     void exercisesVmSnapshotForkAndEndpointLifecycle() throws Exception {
         List<String> requests = new ArrayList<>();
         server =
@@ -72,6 +84,8 @@ final class NanoVmClientTest {
                         {"vm":{"id":8,"display":"vm-0000000000000008","state":"running","endpoints":[]},
                          "fork_ms":3,"fork_count":1,"fork_total_ms":3}
                         """);
+                                case "GET /v1/vms/7/ports/8080", "GET /v1/vms/7/ports/8080?q=1" ->
+                                        respond(exchange, 200, "ok");
                                 case "POST /v1/vms/7/ports/8080/hello?x=1" -> {
                                     assertEquals("endpoint-body", body(exchange));
                                     respond(exchange, 201, "{\"ok\":true}");
@@ -99,6 +113,11 @@ final class NanoVmClientTest {
                                 .build());
         assertEquals(VmState.RUNNING, vm.state());
         assertEquals(8080, vm.endpoint(8080).guestPort());
+        for (String root : List.of("/", "", "/?q=1", "?q=1")) {
+            assertEquals(
+                    200,
+                    client.endpoint(vm.id(), 8080).request("GET", root, null, null).statusCode());
+        }
 
         Snapshot snapshot = client.snapshotVm(vm.id(), "/snapshots/9");
         ForkResult fork = client.forkSnapshot(snapshot.id());

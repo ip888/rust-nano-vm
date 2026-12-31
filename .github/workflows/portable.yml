@@ -1,0 +1,64 @@
+name: portable
+on:
+  pull_request:
+    branches: [main]
+    paths: &sources
+      - ".github/workflows/portable.yml"
+      - "scripts/demo-package.py"
+      - "crates/portable/**"
+      - "crates/vm-mock/**"
+      - "crates/vm-core/**"
+      - "crates/snapshot/**"
+      - "Cargo.*"
+      - "rust-toolchain.toml"
+  push:
+    branches: [main]
+    paths: *sources
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Demo ${{ matrix.target }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {runner: ubuntu-24.04, target: x86_64-unknown-linux-gnu, arch: X64}
+          - {runner: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu, arch: ARM64}
+          - {runner: macos-15-intel, target: x86_64-apple-darwin, arch: X64}
+          - {runner: macos-15, target: aarch64-apple-darwin, arch: ARM64}
+          - {runner: windows-2025, target: x86_64-pc-windows-msvc, arch: X64}
+          - {runner: windows-11-arm, target: aarch64-pc-windows-msvc, arch: ARM64}
+    env:
+      TARGET: ${{ matrix.target }}
+      EXPECT_ARCH: ${{ matrix.arch }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.13"
+      - name: Build and run the packaged native executable
+        shell: bash
+        run: |
+          set -eu
+          test "$RUNNER_ARCH" = "$EXPECT_ARCH"
+          rustup target add "$TARGET"
+          # Do not depend on a separately installed Visual C++ runtime.
+          if [[ "$TARGET" == *-windows-msvc ]]; then
+            export RUSTFLAGS="-C target-feature=+crt-static"
+          fi
+          cargo test --locked --target "$TARGET" -p nanovm-demo
+          cargo build --locked --release --target "$TARGET" -p nanovm-demo
+          python -IB scripts/demo-package.py build "$TARGET"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: demo-${{ matrix.target }}
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 7

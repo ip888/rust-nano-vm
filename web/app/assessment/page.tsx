@@ -110,7 +110,7 @@ export default function AssessmentPage() {
           <div className="mt-8 flex flex-wrap gap-3">
             <a
               href="mailto:support@nanovm.app?subject=JVM%20Cold-Start%20Feasibility%20Assessment"
-              className="rounded-md bg-[var(--color-accent)] px-5 py-3 font-medium text-black transition hover:bg-[#6aaaff] focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-[var(--color-accent)]"
+              className="rounded-md bg-[var(--color-accent)] px-5 py-3 font-medium text-white transition hover:bg-[var(--color-hover)] focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-[var(--color-accent)]"
             >
               Discuss your workload
             </a>
@@ -158,7 +158,7 @@ export default function AssessmentPage() {
 
         <section
           aria-labelledby="boundaries-heading"
-          className="mb-16 rounded-lg border border-amber-900/60 bg-amber-950/20 p-7 md:p-8"
+          className="mb-16 rounded-lg border border-[var(--color-highlight)] bg-[var(--color-notice)] p-7 md:p-8"
         >
           <h2 id="boundaries-heading" className="mb-5 text-2xl font-semibold tracking-tight">
             Explicit boundaries
@@ -168,7 +168,7 @@ export default function AssessmentPage() {
               <li key={item}>{item}</li>
             ))}
           </ul>
-          <p className="mt-6 border-t border-amber-900/60 pt-6 text-sm text-[var(--color-fg-dim)]">
+          <p className="mt-6 border-t border-[var(--color-highlight)] pt-6 text-sm text-[var(--color-fg-dim)]">
             Existing public measurements are evidence from specific prototype
             runs, not service commitments. The assessment does not include an
             SLA; any production support would require a separate agreement.
@@ -183,24 +183,24 @@ export default function AssessmentPage() {
             Current public evidence
           </h2>
           <p className="max-w-3xl leading-relaxed text-[var(--color-fg-dim)]">
-            The current JVM prototype is Spring Boot 3.x Spring Petclinic with
-            JDK 21 on Linux x86_64 with KVM. A warmed snapshot restored 20 forks
-            with 3.37 ms p50 and zero failures in that measurement run. These
-            results establish a starting hypothesis, not universal compatibility
-            or a latency guarantee for another workload.
+            On an Intel KVM laptop, three Spring Petclinic copies on JDK 21
+            returned HTTP 200 and kept independent H2 edits. Earlier attempts
+            hit a server timeout and memory pressure. The{" "}
+            <Link className="underline" href="/#results">Intel run record</Link>{" "}
+            separates restore duration from readiness and application response.
           </p>
           <div className="mt-6 flex flex-wrap gap-x-6 gap-y-3">
             <a
-              href="https://github.com/ip888/rust-nano-vm/blob/main/BENCHMARKS.md#4-spring-petclinic-end-to-end--warm-restore-nanovm-jvm-bench---forks-20"
-              className="text-[var(--color-accent)] underline underline-offset-4 hover:text-[#6aaaff] focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-[var(--color-accent)]"
+              href="https://github.com/ip888/rust-nano-vm/blob/main/BENCHMARKS.md"
+              className="text-[var(--color-accent)] underline underline-offset-4 hover:text-[var(--color-hover)] focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-[var(--color-accent)]"
             >
               Benchmark methodology
             </a>
             <a
-              href="https://github.com/ip888/rust-nano-vm/blob/main/docs/prototypes/petclinic.md"
-              className="text-[var(--color-accent)] underline underline-offset-4 hover:text-[#6aaaff] focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-[var(--color-accent)]"
+              href="https://github.com/ip888/rust-nano-vm/blob/main/docs/java-cold-start-quickstart.md"
+              className="text-[var(--color-accent)] underline underline-offset-4 hover:text-[var(--color-hover)] focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-[var(--color-accent)]"
             >
-              Prototype guide
+              Java quickstart
             </a>
           </div>
         </section>

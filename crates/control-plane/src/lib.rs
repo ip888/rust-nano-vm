@@ -43,6 +43,7 @@
 // budget once the schema has a couple-dozen entries.
 #![recursion_limit = "256"]
 
+pub mod admin_rate_limit;
 mod api;
 mod audit;
 #[cfg(feature = "audit-sink")]
@@ -56,6 +57,7 @@ pub mod fork_quota;
 mod keys;
 pub mod metrics;
 pub(crate) mod org_limits;
+#[cfg(feature = "tenancy")]
 mod org_purge;
 mod ownership;
 mod readiness;
@@ -66,8 +68,10 @@ mod sandbox;
 mod snapshot_export;
 pub mod snapshot_store;
 mod time;
+pub mod vm_runtime_cap;
 pub mod warm_pool;
 
+pub use admin_rate_limit::AdminRateLimit;
 pub use api::{openapi_spec, VmConfigDefaults};
 pub use audit::{verify_chain as verify_audit_chain, AuditLog, ChainVerifyOutcome};
 pub use auth::{ApiTokens, IssuedToken, OrgId, Role, RuntimeTokenInfo, TokenId};

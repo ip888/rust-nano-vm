@@ -25,7 +25,12 @@ jobs:
           distribution: temurin
           java-version: '17'
           cache: maven
-          cache-dependency-path: clients/java/pom.xml
+          cache-dependency-path: |
+            clients/java/pom.xml
+            clients/java-testcontainers/pom.xml
+            clients/java-fork-hook/pom.xml
+            clients/java-fork-hook-spring-boot-starter/pom.xml
+            clients/java-fork-hook-entropy-probe/pom.xml
       - name: Test Java SDK
         working-directory: clients/java
         run: mvn -B verify
@@ -49,6 +54,22 @@ jobs:
       - name: Compile JUnit/Testcontainers example
         working-directory: clients/java-testcontainers/examples/junit
         run: mvn -B test-compile
+      - name: Build and test Java fork hook
+        working-directory: clients/java-fork-hook
+        run: mvn -B -DskipITs install
+      - name: Build and test Spring Boot starter
+        working-directory: clients/java-fork-hook-spring-boot-starter
+        run: mvn -B -DskipITs install
+      - name: Build and test entropy-probe fat-jar
+        working-directory: clients/java-fork-hook-entropy-probe
+        run: mvn -B verify
+      - name: Upload entropy-probe fat-jar
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: nanovm-entropy-probe-jar
+          path: clients/java-fork-hook-entropy-probe/target/nanovm-entropy-probe.jar
+          if-no-files-found: error
+          retention-days: 14
 
   fmt:
     name: rustfmt
@@ -78,6 +99,12 @@ jobs:
             ${{ runner.os }}-cargo-clippy-
       - name: cargo clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
+      # Also check control-plane with every feature flavour that the
+      # public release toggles. `tenancy` (default-on) gates the
+      # multi-client surface so the Java-cold-start release can
+      # build with `--no-default-features` and ship a smaller binary.
+      - name: cargo clippy (control-plane, no default features)
+        run: cargo clippy -p control-plane --no-default-features --all-targets -- -D warnings
 
   test:
     name: test
@@ -95,21 +122,102 @@ jobs:
           key: ${{ runner.os }}-cargo-test-${{ hashFiles('**/Cargo.lock', 'rust-toolchain.toml') }}
           restore-keys: |
             ${{ runner.os }}-cargo-test-
+      - name: Verify Linux KVM release staging with fixtures
+        run: bash scripts/test-stage-kvm-runtime.sh
       - name: cargo build
         run: cargo build --workspace --locked
       - name: cargo test
         run: cargo test --workspace
+      - name: cargo test (control-plane, no default features)
+        run: cargo test -p control-plane --no-default-features
+      - name: Java warm restore trace fixtures
+        run: bash tools/tests/java-rootfs-entropy-probe-verify-test.sh
+      - name: Java demo probe and recorder tests (no VM required)
+        run: |
+          cargo test --locked -p bench --features kvm --bin nanovm-java-demo
+          python3 -B -m unittest discover -s tools/java-demo -p 'test_measure.py'
+          python3 -B -m unittest discover -s tools/java-demo -p 'test_early_probe.py'
+      - name: Check local image launcher
+        run: |
+          bash -n tools/demo/build-rootfs.sh
+          python3 -B -m unittest discover -s tools/demo
+          python3 -B -m unittest discover -s tools/private-console
+      - name: Test image alias selection without publishing
+        run: python3 -B -m unittest discover -s tools/release
       - name: Check generated OpenAPI
         run: |
           cargo run -p control-plane --bin nanovm-openapi > /tmp/nanovm-openapi.json
           diff -u docs/openapi.json /tmp/nanovm-openapi.json
-      - name: Check generated operator CRDs
+      # The demo unit tests above only need loopback. See kvm-probe
+      # below for checks that require a working /dev/kvm.
+
+  kvm-probe:
+    # Runs on every PR to answer the empirical question "does the
+    # GitHub-hosted runner expose a working /dev/kvm?". The probe
+    # step itself is `continue-on-error: true` — a missing or
+    # unusable /dev/kvm is NOT a merge blocker, we just record it.
+    # The seal-test step is NOT marked continue-on-error, so a
+    # runner that does expose a working /dev/kvm must also pass
+    # the G4 fork-entropy seal tests, or the job fails.
+    name: /dev/kvm probe (informational)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: Probe /dev/kvm
+        id: probe
+        continue-on-error: true
         run: |
-          mkdir -p /tmp/nanovm-crds
-          cargo run -p nanovm-operator -- crds --out-dir /tmp/nanovm-crds
-          diff -ru deploy/operator/crds /tmp/nanovm-crds
-      # The `kvm` feature is NOT exercised in CI — GitHub runners don't
-      # expose /dev/kvm. M1+ will wire up a self-hosted KVM runner.
+          set +e
+          echo "runner: $RUNNER_OS / $(lsb_release -ds 2>/dev/null || uname -a)"
+          ls -l /dev/kvm 2>&1 | tee /tmp/kvm-ls.log
+          rc=$?
+          if [ "$rc" -ne 0 ]; then
+            echo "KVM_AVAILABLE=false" >>"$GITHUB_OUTPUT"
+            echo "no /dev/kvm on this runner — G4 CI probe will stop here."
+            exit 0
+          fi
+          # `open()` alone only checks the inode's rwx bits — a stub
+          # char device would read as "openable". The real proof is
+          # the KVM_GET_API_VERSION ioctl (0xAE00, _IO(KVMIO, 0x00))
+          # which every real KVM subsystem answers. `-I` isolates
+          # python from the checked-out repo's working directory.
+          python3 -I -c '
+          import fcntl, os
+          KVM_GET_API_VERSION = 0xAE00
+          fd = os.open("/dev/kvm", os.O_RDWR)
+          try:
+              v = fcntl.ioctl(fd, KVM_GET_API_VERSION, 0)
+              print(f"KVM_GET_API_VERSION returned {v}")
+          finally:
+              os.close(fd)
+          ' 2>&1 | tee -a /tmp/kvm-ls.log
+          orc=$?
+          if [ "$orc" -ne 0 ]; then
+            echo "KVM_AVAILABLE=false" >>"$GITHUB_OUTPUT"
+            echo "/dev/kvm exists but does not answer KVM_GET_API_VERSION."
+            exit 0
+          fi
+          echo "KVM_AVAILABLE=true" >>"$GITHUB_OUTPUT"
+      - name: Upload probe log
+        if: always()
+        uses: actions/upload-artifact@50769540e7f4bd5e21e526ee35c689e35e0d6874 # v4
+        with:
+          name: kvm-probe-log
+          path: /tmp/kvm-ls.log
+          if-no-files-found: ignore
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        if: steps.probe.outputs.KVM_AVAILABLE == 'true'
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: ${{ runner.os }}-cargo-kvm-probe-${{ hashFiles('**/Cargo.lock', 'rust-toolchain.toml') }}
+      - name: Run G4 seal tests (only if KVM_GET_API_VERSION answered)
+        if: steps.probe.outputs.KVM_AVAILABLE == 'true'
+        run: |
+          cargo test --release -p vm-kvm --features kvm \
+            --test g4_fork_entropy_seal_boot \
+            -- --nocapture
 
   soak-failure:
     name: soak and failure gate

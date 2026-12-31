@@ -65,8 +65,12 @@ public final class SecureRandomReseeder implements ForkListener {
             try {
                 r.reseed();
                 return;
-            } catch (UnsupportedOperationException ex) {
-                // Provider does not support reseed — fall through to setSeed.
+            } catch (RuntimeException ex) {
+                // Provider does not support reseed, or rejected a reseed request — fall
+                // through to setSeed and keep going so other registered instances still get
+                // re-seeded. We intentionally catch RuntimeException rather than only
+                // UnsupportedOperationException because non-default DRBG providers have been
+                // seen to throw IllegalStateException and ProviderException here.
             }
         }
         r.setSeed(fresh);

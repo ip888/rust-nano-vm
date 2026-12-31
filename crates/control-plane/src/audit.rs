@@ -10,11 +10,9 @@
 //!
 //! Properties:
 //!
-//! - **The raw bearer never appears.** The `token` field carries the
-//!   non-cryptographic fingerprint `tok-<first4>-<len>` — enough to
-//!   correlate "all these were the same caller" in a leak investigation,
-//!   but reveals nothing useful about the secret. Read calls are logged
-//!   under the same fingerprint they would be charged under in `/v1/usage`.
+//! - **The raw bearer never appears.** The `token` field carries
+//!   a short label for correlation. Treat audit records as sensitive.
+//!   Labels can collide and do not establish identity.
 //! - **Only mutating verbs are recorded.** `GET` requests are skipped: in a
 //!   regulated deployment, the high-value audit trail is "who changed what",
 //!   not "who looked". (Add request-id correlation if you also need access
@@ -164,8 +162,8 @@ impl AuditLog {
     /// Build from the `NANOVM_AUDIT_LOG` environment variable. When unset
     /// or empty, returns a disabled appender. When the path can't be
     /// opened for append, logs an `ERROR` and returns a disabled appender
-    /// (the binary still boots — preferable to refusing service over a
-    /// log-config mistake).
+    /// for library callers. The server separately rejects startup with
+    /// a configured file that could not be opened.
     pub fn from_env() -> Self {
         let raw = std::env::var("NANOVM_AUDIT_LOG").unwrap_or_default();
         let trimmed = raw.trim();
@@ -188,6 +186,10 @@ impl AuditLog {
 
     /// `true` when no audit destination is configured.
     pub fn is_disabled(&self) -> bool {
+        #[cfg(feature = "audit-sink")]
+        if self.sink_tx.is_some() {
+            return false;
+        }
         self.inner.is_none()
     }
 
@@ -461,6 +463,14 @@ pub fn verify_chain(path: impl AsRef<Path>) -> std::io::Result<ChainVerifyOutcom
     Ok(ChainVerifyOutcome::Ok { records })
 }
 
+fn audit_label(token: &str) -> String {
+    // The normal four-character prefix would disclose a short token in full.
+    if token.chars().nth(4).is_none() {
+        return "redacted".to_owned();
+    }
+    token_fingerprint(token)
+}
+
 /// axum middleware: append one JSONL record per mutating `/v1/*` call.
 ///
 /// Layer ordering — the call site MUST register this middleware *inside*
@@ -496,7 +506,7 @@ pub async fn require_audit(
         .and_then(|h| h.to_str().ok())
         .and_then(|s| s.strip_prefix("Bearer "));
     let token_label = bearer
-        .map(token_fingerprint)
+        .map(audit_label)
         .unwrap_or_else(|| "anonymous".to_owned());
     // request-id is installed by the outermost middleware. If it's missing
     // (e.g. library consumer composed router differently) we still log,
@@ -544,6 +554,68 @@ mod tests {
         let log = AuditLog::disabled();
         log.append(&json!({"hello": "world"}));
         assert!(log.is_disabled());
+    }
+
+    #[cfg(feature = "audit-sink")]
+    #[tokio::test]
+    async fn middleware_delivers_without_a_file() {
+        use tower::ServiceExt;
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        let app = axum::Router::new()
+            .route("/v1/example", axum::routing::post(|| async { "ok" }))
+            .route_layer(axum::middleware::from_fn(require_audit))
+            .layer(Extension(AuditLog::disabled().with_sink(tx)));
+        let request = Request::post("/v1/example")
+            .header("authorization", "Bearer abcd")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let response = app.oneshot(request).await.unwrap();
+        assert!(response.status().is_success());
+        let event = rx.try_recv().unwrap();
+        assert_eq!(event["path"], "/v1/example");
+        assert_eq!(event["token"], "redacted");
+        assert_eq!(event["status"], 200);
+    }
+
+    #[test]
+    fn short_audit_credentials_are_redacted() {
+        assert_eq!(audit_label("abcd"), "redacted");
+        assert_eq!(audit_label("éééé"), "redacted");
+        assert_eq!(audit_label("sample-value"), "tok-samp-12");
+    }
+
+    #[cfg(feature = "audit-sink")]
+    #[test]
+    fn sink_works_alone_and_survives_a_local_write_error() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        let mut log = AuditLog::disabled().with_sink(tx);
+        assert!(!log.is_disabled());
+        let first = json!({"status": 201});
+        log.append(&first);
+        assert_eq!(rx.try_recv().unwrap(), first);
+
+        let tmp = NamedTempFile::new().unwrap();
+        log.inner = Some(Arc::new(Mutex::new(File::open(tmp.path()).unwrap())));
+        let second = json!({"status": 204});
+        log.append(&second);
+        assert_eq!(rx.try_recv().unwrap(), second);
+        assert_eq!(tmp.as_file().metadata().unwrap().len(), 0);
+    }
+
+    #[cfg(feature = "audit-sink")]
+    #[test]
+    fn saturated_sink_does_not_drop_local_records() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        let tmp = NamedTempFile::new().unwrap();
+        let log = AuditLog::open(tmp.path()).unwrap().with_sink(tx);
+        log.append(&json!({"i": 1}));
+        log.append(&json!({"i": 2}));
+        assert_eq!(rx.try_recv().unwrap(), json!({"i": 1}));
+        assert!(rx.try_recv().is_err());
+        assert_eq!(
+            std::fs::read_to_string(tmp.path()).unwrap().lines().count(),
+            2
+        );
     }
 
     #[test]

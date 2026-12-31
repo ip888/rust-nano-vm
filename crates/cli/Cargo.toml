@@ -23,6 +23,18 @@ serde_json.workspace = true
 # default-features = false drops the default TLS backend so the binary stays
 # small; plain HTTP (localhost) is sufficient for local dev.
 reqwest.workspace = true
+regex-lite = "0.1"
+
+[target.'cfg(all(target_os = "linux", target_arch = "x86_64"))'.dependencies]
+kvm-ioctls = "0.25.0"
+kvm-bindings = "0.14.0"
+rustix = { version = "1.1.6", features = ["fs"] }
 
 [lints]
 workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+tempfile = "3"

@@ -75,6 +75,10 @@
           "snapshot_dir": {
             "type": "string"
           },
+          "template": {
+            "$ref": "#/components/schemas/TemplateName",
+            "description": "Block templates allow explicit kernel and rootfs overrides. For initramfs and initramfs+fork-hook, omit kernel, rootfs, snapshot_dir and cmdline."
+          },
           "vcpus": {
             "default": 1,
             "minimum": 1,
@@ -614,6 +618,88 @@
         },
         "type": "object"
       },
+      "TemplateListResponse": {
+        "properties": {
+          "templates": {
+            "items": {
+              "$ref": "#/components/schemas/TemplateView"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "templates"
+        ],
+        "type": "object"
+      },
+      "TemplateName": {
+        "pattern": "^[a-z0-9][a-z0-9-]{0,62}$",
+        "type": "string"
+      },
+      "TemplateView": {
+        "properties": {
+          "base_snapshot_id": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "cmdline": {
+            "type": "string"
+          },
+          "default_memory_mib": {
+            "description": "Advisory memory in MiB. Pass memory_mib explicitly when creating a VM.",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "default_vcpus": {
+            "description": "Advisory vCPU count. Pass vcpus explicitly when creating a VM.",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "description": {
+            "type": "string"
+          },
+          "kernel": {
+            "type": "string"
+          },
+          "labels": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "type": "object"
+          },
+          "name": {
+            "$ref": "#/components/schemas/TemplateName"
+          },
+          "rootfs": {
+            "type": "string"
+          },
+          "rootfs_kind": {
+            "enum": [
+              "block",
+              "initramfs",
+              "initramfs+fork-hook"
+            ],
+            "type": "string"
+          },
+          "visibility": {
+            "enum": [
+              "public",
+              "org"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "description",
+          "visibility",
+          "kernel",
+          "rootfs",
+          "rootfs_kind",
+          "cmdline"
+        ],
+        "type": "object"
+      },
       "UsageResponse": {
         "properties": {
           "fork_count": {
@@ -855,6 +941,18 @@
               }
             },
             "description": "New bearer token plus public id"
+          },
+          "429": {
+            "description": "Organization key write budget exhausted (admin_rate_limited)",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds before another attempt",
+                "schema": {
+                  "minimum": 1,
+                  "type": "integer"
+                }
+              }
+            }
           }
         },
         "summary": "Issue a new runtime API key for the caller's org"
@@ -879,6 +977,18 @@
           },
           "404": {
             "description": "Key id not found or not owned by caller"
+          },
+          "429": {
+            "description": "Organization key write budget exhausted (admin_rate_limited)",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds before another attempt",
+                "schema": {
+                  "minimum": 1,
+                  "type": "integer"
+                }
+              }
+            }
           }
         },
         "summary": "Revoke a runtime API key"
@@ -1012,6 +1122,71 @@
         "summary": "Restore snapshot into VM"
       }
     },
+    "/v1/templates": {
+      "get": {
+        "operationId": "listTemplates",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TemplateListResponse"
+                }
+              }
+            },
+            "description": "Visible templates, empty when no registry is configured"
+          },
+          "401": {
+            "description": "Missing or invalid credentials"
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "summary": "List public templates and those owned by the caller's organization"
+      }
+    },
+    "/v1/templates/{name}": {
+      "get": {
+        "operationId": "getTemplate",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "name",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/TemplateName"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TemplateView"
+                }
+              }
+            },
+            "description": "Template details"
+          },
+          "401": {
+            "description": "Missing or invalid credentials"
+          },
+          "404": {
+            "description": "Template is unknown or outside the caller's organization"
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "summary": "Get a visible template by name"
+      }
+    },
     "/v1/usage": {
       "get": {
         "responses": {
@@ -1077,8 +1252,25 @@
               }
             },
             "description": "Created VM"
+          },
+          "400": {
+            "description": "Invalid VM configuration or disallowed boot override"
+          },
+          "401": {
+            "description": "Missing or invalid credentials"
+          },
+          "403": {
+            "description": "Developer or administrator role required"
+          },
+          "404": {
+            "description": "Template is unknown or outside the caller's organization"
           }
         },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
         "summary": "Create VM"
       }
     },

@@ -50,13 +50,24 @@
 //!   already retains that many snapshots. This is the **count**
 //!   half of production-readiness.md §6.2; a byte-level cap will
 //!   come when the snapshot store exposes per-snapshot sizes.
+//! - `NANOVM_MAX_FORKS_PER_ORG_PER_MONTH` — positive integer. A
+//!   **monthly usage budget**: hard cap on the number of
+//!   fork-equivalent VM starts (`create_vm`, `restore_snapshot`,
+//!   `fork_snapshot`) an org may initiate in a UTC calendar month.
+//!   This is the operator-level spend-cap shape: in abstract
+//!   fork-units today, 1:1 convertible to dollars once pricing is
+//!   set. Over the cap → `429` with `code:
+//!   "monthly_fork_budget_exceeded"` and `Retry-After` = seconds
+//!   until the start of the next UTC month. **Known limitation**:
+//!   the counter is in-memory and resets on control-plane restart;
+//!   persistence lands in a follow-up tied to the billing store.
 //!
-//! Both caps fail CLOSED on a set-but-unparseable env value
+//! All three caps fail CLOSED on a set-but-unparseable env value
 //! (operator typo) and fail OPEN on unset / empty / `0`.
 //!
-//! This is the admission half of production-readiness.md §6.2 and
-//! §6.3. The egress cap (§6.4 — owned by the network thread) ships
-//! separately.
+//! This is the admission half of production-readiness.md §6.2, §6.3
+//! and §7.7 (customer spend cap). The egress cap (§6.4 — owned by
+//! the network thread) ships separately.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -75,10 +86,21 @@ pub struct OrgLimits {
     /// `None` = unlimited.
     max_vms_per_org: Option<u32>,
     /// Maximum snapshots any one org is allowed to retain. `None`
-    /// = unlimited. This is the count half of a storage cap; a
-    /// byte-level cap (§6.2 of production-readiness.md) will come
-    /// when the snapshot store exposes per-snapshot sizes.
+    /// = unlimited. This is the count half of a storage cap; the
+    /// byte-level cap below is the other half.
     max_snapshots_per_org: Option<u32>,
+    /// Maximum total snapshot bytes any one org is allowed to
+    /// retain. `None` = unlimited. Enforced on admission to
+    /// `POST /v1/vms/:id/snapshot`: if the sum of the caller's
+    /// already-retained snapshot sizes is at or over the cap, the
+    /// new snapshot is refused with 429
+    /// `snapshot_bytes_cap_exceeded`. Covers the byte half of
+    /// production-readiness.md §6.2.
+    max_bytes_per_org: Option<u64>,
+    /// Maximum fork-equivalent VM starts an org may initiate per
+    /// UTC calendar month. `None` = unlimited. In-memory counter
+    /// resets on restart; see the module doc.
+    max_forks_per_org_per_month: Option<u64>,
     /// Reservations outstanding per org for the VM cap. Decremented
     /// when the [`OrgReservation`] guard is dropped; consumed when
     /// the handler calls [`OrgReservation::consume`] after
@@ -86,6 +108,36 @@ pub struct OrgLimits {
     vm_in_flight: Arc<Mutex<HashMap<String, u32>>>,
     /// Reservations outstanding per org for the snapshot cap.
     snapshot_in_flight: Arc<Mutex<HashMap<String, u32>>>,
+    /// Per-org monthly fork counter. Keyed by org id; value is
+    /// `(year_month_key, count_so_far)`. Reset on month change.
+    monthly_fork_usage: Arc<Mutex<HashMap<String, MonthlyFork>>>,
+    /// Optional on-disk path to persist `monthly_fork_usage`
+    /// across control-plane restarts. `None` = in-memory only
+    /// (counter resets on restart; documented launch gap). When
+    /// set via `NANOVM_MONTHLY_USAGE_PATH`, every successful
+    /// increment is written through as an atomic JSON dump
+    /// (tempfile + rename). Cross-replica coordination is still a
+    /// gap: two replicas pointing at the same file will stomp
+    /// each other; use a shared SQLite / Postgres backing once
+    /// multiple replicas run.
+    monthly_fork_usage_path: Option<std::path::PathBuf>,
+    /// Serialises on-disk write-through so two concurrent
+    /// admissions can't race: without it, admission A (view
+    /// `{org: N+1}`) could rename-after admission B (view
+    /// `{org: N+2}`), silently losing B's increment on disk.
+    /// Each holder re-snapshots the counter inside this
+    /// critical section, so the disk always converges to the
+    /// most recent state at the time of its serialization slot.
+    monthly_fork_persist_lock: Arc<Mutex<()>>,
+}
+
+#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
+struct MonthlyFork {
+    /// `year * 100 + month` (e.g. 2027_01). Reset trigger: the key
+    /// changes.
+    year_month: u32,
+    /// Fork-equivalent operations in this calendar month so far.
+    count: u64,
 }
 
 /// RAII guard returned by [`OrgLimits::enforce_vm_cap`] or
@@ -130,6 +182,47 @@ fn decrement(map: &Arc<Mutex<HashMap<String, u32>>>, key: &str) {
     }
 }
 
+/// RAII guard returned by [`OrgLimits::enforce_monthly_fork_budget`].
+/// The monthly counter has already been incremented when this value
+/// is handed out; dropping without [`Self::consume`] refunds the
+/// increment so a fork that is admitted but then fails (hypervisor
+/// error, backing-store lookup, OOM) does not permanently charge the
+/// org's monthly spend cap.
+#[must_use = "a budget token that isn't consumed is treated as a failed fork and refunded"]
+#[derive(Debug)]
+pub struct BudgetToken {
+    usage: Arc<Mutex<HashMap<String, MonthlyFork>>>,
+    org_key: Option<String>,
+    year_month: u32,
+}
+
+impl BudgetToken {
+    /// Mark the fork as successfully admitted. Keeps the increment.
+    pub fn consume(mut self) {
+        self.org_key.take();
+    }
+}
+
+impl Drop for BudgetToken {
+    fn drop(&mut self) {
+        let Some(key) = self.org_key.take() else {
+            return;
+        };
+        let Ok(mut inner) = self.usage.lock() else {
+            return;
+        };
+        if let Some(entry) = inner.get_mut(&key) {
+            // Only refund if we're still in the same month window:
+            // a month rollover between charge and drop would have
+            // reset the counter, and refunding then would underflow
+            // the new month's budget.
+            if entry.year_month == self.year_month {
+                entry.count = entry.count.saturating_sub(1);
+            }
+        }
+    }
+}
+
 impl OrgLimits {
     /// Construct with an explicit VM cap. Mostly for tests;
     /// production uses [`OrgLimits::from_env`].
@@ -148,6 +241,22 @@ impl OrgLimits {
         }
     }
 
+    /// Construct with an explicit monthly fork budget.
+    pub fn with_max_forks_per_org_per_month(max: Option<u64>) -> Self {
+        Self {
+            max_forks_per_org_per_month: max.filter(|n| *n > 0),
+            ..Self::default()
+        }
+    }
+
+    /// Construct with an explicit byte-level snapshot cap.
+    pub fn with_max_bytes_per_org(max: Option<u64>) -> Self {
+        Self {
+            max_bytes_per_org: max.filter(|n| *n > 0),
+            ..Self::default()
+        }
+    }
+
     /// Read [`OrgLimits`] from the environment.
     ///
     /// - Unset → `None` (unlimited).
@@ -158,11 +267,25 @@ impl OrgLimits {
     ///   silently falling back to "unlimited" would turn a tightened
     ///   deployment into an unlimited one without any visible signal.
     pub fn from_env() -> Self {
+        let monthly_fork_usage_path = std::env::var("NANOVM_MONTHLY_USAGE_PATH")
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .map(std::path::PathBuf::from);
+        let monthly_fork_usage = match &monthly_fork_usage_path {
+            Some(path) => load_monthly_fork_usage(path),
+            None => HashMap::new(),
+        };
         Self {
             max_vms_per_org: parse_env_cap("NANOVM_MAX_VMS_PER_ORG"),
             max_snapshots_per_org: parse_env_cap("NANOVM_MAX_SNAPSHOTS_PER_ORG"),
+            max_forks_per_org_per_month: parse_env_cap_u64("NANOVM_MAX_FORKS_PER_ORG_PER_MONTH"),
+            max_bytes_per_org: parse_env_cap_u64("NANOVM_MAX_BYTES_PER_ORG"),
             vm_in_flight: Arc::default(),
             snapshot_in_flight: Arc::default(),
+            monthly_fork_usage: Arc::new(Mutex::new(monthly_fork_usage)),
+            monthly_fork_usage_path,
+            monthly_fork_persist_lock: Arc::default(),
         }
     }
 
@@ -174,6 +297,129 @@ impl OrgLimits {
     /// Return the configured snapshot cap, if any.
     pub fn max_snapshots_per_org(&self) -> Option<u32> {
         self.max_snapshots_per_org
+    }
+
+    /// Return the configured monthly fork budget, if any.
+    pub fn max_forks_per_org_per_month(&self) -> Option<u64> {
+        self.max_forks_per_org_per_month
+    }
+
+    /// Return the configured byte-level snapshot cap, if any.
+    pub fn max_bytes_per_org(&self) -> Option<u64> {
+        self.max_bytes_per_org
+    }
+
+    /// Admission check for `POST /v1/vms/:id/snapshot` on the byte
+    /// axis. Refuses when the caller's already-retained snapshot
+    /// bytes meet or exceed `max_bytes_per_org`. `current_bytes` is
+    /// computed lazily via the supplied closure so unlimited orgs
+    /// don't walk the snapshot store on every admission.
+    pub(crate) fn enforce_bytes_cap<F>(&self, current_bytes: F) -> Result<(), ApiError>
+    where
+        F: FnOnce() -> u64,
+    {
+        let Some(cap) = self.max_bytes_per_org else {
+            return Ok(());
+        };
+        let used = current_bytes();
+        if used >= cap {
+            return Err(ApiError::TooManyRequests {
+                code: "snapshot_bytes_cap_exceeded",
+                message: format!(
+                    "org has reached its snapshot byte cap ({used}/{cap}); delete an existing \
+                     snapshot and retry"
+                ),
+                retry_after_secs: 10,
+            });
+        }
+        Ok(())
+    }
+
+    /// Record one fork-equivalent VM start for `org`. If the org is
+    /// already at its monthly budget, return `Err(TooManyRequests)`
+    /// WITHOUT incrementing. On the first call of a new UTC month
+    /// the per-org counter resets automatically.
+    ///
+    /// Called from the three VM-start handlers (`create_vm`,
+    /// `restore_snapshot`, `fork_snapshot`) after the other caps so
+    /// a user's monthly budget is only consumed on forks that would
+    /// otherwise have been admitted.
+    pub(crate) fn enforce_monthly_fork_budget(&self, org: &OrgId) -> Result<BudgetToken, ApiError> {
+        let Some(cap) = self.max_forks_per_org_per_month else {
+            return Ok(BudgetToken {
+                usage: Arc::clone(&self.monthly_fork_usage),
+                org_key: None,
+                year_month: 0,
+            });
+        };
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default();
+        let secs = now.as_secs();
+        let (y, m, _) = crate::time::civil_from_days((secs / 86_400) as i64);
+        let year_month = (y.max(0) as u32) * 100 + m;
+        let key = org.as_str().to_string();
+        let mut map = match self.monthly_fork_usage.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let entry = map.entry(key.clone()).or_insert(MonthlyFork {
+            year_month,
+            count: 0,
+        });
+        if entry.year_month != year_month {
+            entry.year_month = year_month;
+            entry.count = 0;
+        }
+        if entry.count >= cap {
+            let used = entry.count;
+            drop(map);
+            let retry_after_secs = seconds_until_next_utc_month(secs);
+            return Err(ApiError::TooManyRequests {
+                code: "monthly_fork_budget_exceeded",
+                message: format!(
+                    "org has reached its monthly fork budget ({used}/{cap}); budget resets at \
+                     the start of the next UTC month"
+                ),
+                retry_after_secs,
+            });
+        }
+        entry.count += 1;
+        drop(map);
+        // Persist each admission on its own serialization slot so
+        // two concurrent writers don't race rename-after-rename
+        // and lose a count. Inside the persist critical section
+        // we re-read the counter map: that way whichever writer
+        // reaches the disk second dumps the strictly-more-recent
+        // state, so the file always converges to the latest view.
+        //
+        // The persist lock does NOT guard admission itself — only
+        // disk I/O. A disk stall slows the write-through queue
+        // but never refuses a legitimate fork.
+        if let Some(path) = self.monthly_fork_usage_path.clone() {
+            let persist_lock = Arc::clone(&self.monthly_fork_persist_lock);
+            let usage = Arc::clone(&self.monthly_fork_usage);
+            let _persist_guard = match persist_lock.lock() {
+                Ok(guard) => guard,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            let snapshot = match usage.lock() {
+                Ok(guard) => guard.clone(),
+                Err(poisoned) => poisoned.into_inner().clone(),
+            };
+            if let Err(error) = persist_monthly_fork_usage(&path, &snapshot) {
+                tracing::warn!(
+                    path = %path.display(),
+                    error = %error,
+                    "monthly_fork_usage: write-through failed; counter remains in memory"
+                );
+            }
+        }
+        Ok(BudgetToken {
+            usage: Arc::clone(&self.monthly_fork_usage),
+            org_key: Some(key),
+            year_month,
+        })
     }
 
     /// Check-and-reserve an admission slot for a new VM for `org`.
@@ -212,6 +458,84 @@ impl OrgLimits {
     }
 }
 
+fn load_monthly_fork_usage(path: &std::path::Path) -> HashMap<String, MonthlyFork> {
+    match std::fs::read(path) {
+        Ok(bytes) => match serde_json::from_slice::<HashMap<String, MonthlyFork>>(&bytes) {
+            Ok(map) => {
+                tracing::info!(
+                    path = %path.display(),
+                    orgs = map.len(),
+                    "monthly_fork_usage: loaded from disk"
+                );
+                map
+            }
+            Err(error) => {
+                // Corrupt file. Start fresh rather than refuse to
+                // boot — the file is a convenience, not a source
+                // of truth. A rename-aside keeps the old bytes
+                // around for forensics.
+                let aside = path.with_extension("corrupt");
+                let _ = std::fs::rename(path, &aside);
+                tracing::warn!(
+                    path = %path.display(),
+                    aside = %aside.display(),
+                    error = %error,
+                    "monthly_fork_usage: file was unparseable; renamed aside and starting empty"
+                );
+                HashMap::new()
+            }
+        },
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => HashMap::new(),
+        Err(error) => {
+            tracing::warn!(
+                path = %path.display(),
+                error = %error,
+                "monthly_fork_usage: read failed; starting empty"
+            );
+            HashMap::new()
+        }
+    }
+}
+
+fn persist_monthly_fork_usage(
+    path: &std::path::Path,
+    snapshot: &HashMap<String, MonthlyFork>,
+) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    let bytes = serde_json::to_vec(snapshot)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    // Atomic replace: write to a sibling tempfile then rename.
+    // A crash between write and rename leaves the old file
+    // intact.
+    let tmp = path.with_extension("tmp");
+    std::fs::write(&tmp, &bytes)?;
+    std::fs::rename(&tmp, path)
+}
+
+fn seconds_until_next_utc_month(now_secs: u64) -> u64 {
+    let days = (now_secs / 86_400) as i64;
+    let (y, m, _) = crate::time::civil_from_days(days);
+    let (ny, nm) = if m == 12 { (y + 1, 1) } else { (y, m + 1) };
+    // Days from epoch to the first of the next month. Scan forward
+    // day-by-day from `days` until the (year, month) key changes to
+    // (ny, nm). Bounded by ~31 iterations, cheaper than a
+    // closed-form inverse.
+    let mut probe = days;
+    loop {
+        probe += 1;
+        let (py, pm, _) = crate::time::civil_from_days(probe);
+        if py == ny && pm == nm {
+            break;
+        }
+    }
+    let next_month_start_secs = probe as u64 * 86_400;
+    next_month_start_secs.saturating_sub(now_secs)
+}
+
 fn parse_env_cap(name: &str) -> Option<u32> {
     match std::env::var(name) {
         Err(_) => None,
@@ -226,6 +550,28 @@ fn parse_env_cap(name: &str) -> Option<u32> {
                 Err(error) => {
                     panic!(
                         "{name}={trimmed:?} is not a valid u32: {error}; refuse to boot \
+                         rather than silently fall back to unlimited"
+                    );
+                }
+            }
+        }
+    }
+}
+
+fn parse_env_cap_u64(name: &str) -> Option<u64> {
+    match std::env::var(name) {
+        Err(_) => None,
+        Ok(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return None;
+            }
+            match trimmed.parse::<u64>() {
+                Ok(0) => None,
+                Ok(n) => Some(n),
+                Err(error) => {
+                    panic!(
+                        "{name}={trimmed:?} is not a valid u64: {error}; refuse to boot \
                          rather than silently fall back to unlimited"
                     );
                 }
@@ -420,6 +766,207 @@ mod tests {
             .expect("snapshot slot");
         vm_g.consume();
         snap_g.consume();
+    }
+
+    #[test]
+    fn monthly_fork_budget_blocks_once_reached() {
+        let limits = OrgLimits::with_max_forks_per_org_per_month(Some(3));
+        let org = OrgId::new("acme");
+        limits
+            .enforce_monthly_fork_budget(&org)
+            .expect("1st")
+            .consume();
+        limits
+            .enforce_monthly_fork_budget(&org)
+            .expect("2nd")
+            .consume();
+        limits
+            .enforce_monthly_fork_budget(&org)
+            .expect("3rd")
+            .consume();
+        let err = limits
+            .enforce_monthly_fork_budget(&org)
+            .expect_err("4th blocked");
+        match err {
+            ApiError::TooManyRequests {
+                code,
+                retry_after_secs,
+                ..
+            } => {
+                assert_eq!(code, "monthly_fork_budget_exceeded");
+                let _ = retry_after_secs;
+            }
+            other => panic!("expected TooManyRequests, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn bytes_cap_unlimited_is_noop() {
+        let limits = OrgLimits::default();
+        limits
+            .enforce_bytes_cap(|| panic!("closure must not run when no cap is set"))
+            .expect("no cap → ok");
+    }
+
+    #[test]
+    fn bytes_cap_allows_below_and_refuses_at_cap() {
+        let limits = OrgLimits::with_max_bytes_per_org(Some(1024));
+        limits.enforce_bytes_cap(|| 512).expect("below cap");
+        limits.enforce_bytes_cap(|| 1023).expect("just below cap");
+        let err = limits
+            .enforce_bytes_cap(|| 1024)
+            .expect_err("at cap refuses");
+        match err {
+            ApiError::TooManyRequests {
+                code,
+                retry_after_secs,
+                ..
+            } => {
+                assert_eq!(code, "snapshot_bytes_cap_exceeded");
+                assert_eq!(retry_after_secs, 10);
+            }
+            other => panic!("expected TooManyRequests, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn monthly_fork_usage_concurrent_writes_converge_to_latest() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let n = SEQ.fetch_add(1, Ordering::SeqCst);
+        let path = std::env::temp_dir().join(format!(
+            "rust-nano-vm-monthly-fork-concurrent-{}-{n}.json",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+
+        let limits = OrgLimits {
+            max_forks_per_org_per_month: Some(1000),
+            monthly_fork_usage_path: Some(path.clone()),
+            ..OrgLimits::default()
+        };
+        let limits = Arc::new(limits);
+
+        // 8 threads each firing 25 admissions concurrently.
+        // Without the persist lock, two write-throughs can rename
+        // out of order and leave an older view on disk; with the
+        // fix the on-disk count must match the in-memory count.
+        let mut handles = Vec::new();
+        for t in 0..8 {
+            let limits = Arc::clone(&limits);
+            let org = OrgId::new(format!("race-org-{t}"));
+            handles.push(std::thread::spawn(move || {
+                for _ in 0..25 {
+                    limits
+                        .enforce_monthly_fork_budget(&org)
+                        .expect("under cap")
+                        .consume();
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+
+        // Read back from disk; sum must equal 8 * 25 = 200.
+        let on_disk = load_monthly_fork_usage(&path);
+        let on_disk_sum: u64 = on_disk.values().map(|m| m.count).sum();
+        assert_eq!(on_disk_sum, 200, "on-disk sum lost admissions: {on_disk:?}");
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn monthly_fork_usage_persists_across_restart() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let n = SEQ.fetch_add(1, Ordering::SeqCst);
+        let path = std::env::temp_dir().join(format!(
+            "rust-nano-vm-monthly-fork-{}-{n}.json",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+
+        // First "process lifetime": record two forks against cap=3.
+        let limits = OrgLimits {
+            max_forks_per_org_per_month: Some(3),
+            monthly_fork_usage_path: Some(path.clone()),
+            ..OrgLimits::default()
+        };
+        let org = OrgId::new("persist-acme");
+        limits
+            .enforce_monthly_fork_budget(&org)
+            .expect("1st")
+            .consume();
+        limits
+            .enforce_monthly_fork_budget(&org)
+            .expect("2nd")
+            .consume();
+
+        // Second "process lifetime": construct a fresh OrgLimits
+        // and have it load the on-disk counter. The third fork
+        // succeeds, the fourth is blocked — proves the counter
+        // survived restart.
+        let loaded = HashMap::from([(
+            "preserved".to_string(),
+            MonthlyFork {
+                year_month: 0,
+                count: 0,
+            },
+        )]);
+        let _ = loaded; // silence unused-var when the assertion below fires
+        let rebooted = OrgLimits {
+            max_forks_per_org_per_month: Some(3),
+            monthly_fork_usage: Arc::new(Mutex::new(load_monthly_fork_usage(&path))),
+            monthly_fork_usage_path: Some(path.clone()),
+            ..OrgLimits::default()
+        };
+        rebooted
+            .enforce_monthly_fork_budget(&org)
+            .expect("3rd after restart")
+            .consume();
+        rebooted
+            .enforce_monthly_fork_budget(&org)
+            .expect_err("4th blocked after restart");
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn monthly_fork_budget_refunds_on_drop_without_consume() {
+        let limits = OrgLimits::with_max_forks_per_org_per_month(Some(2));
+        let org = OrgId::new("acme");
+        // Simulate two forks that fail after admission (tokens dropped
+        // without consume). The budget should refund both.
+        drop(limits.enforce_monthly_fork_budget(&org).expect("1st"));
+        drop(limits.enforce_monthly_fork_budget(&org).expect("2nd"));
+        // Cap is 2 but both were refunded, so two more must succeed.
+        limits
+            .enforce_monthly_fork_budget(&org)
+            .expect("3rd")
+            .consume();
+        limits
+            .enforce_monthly_fork_budget(&org)
+            .expect("4th")
+            .consume();
+        // Now at 2/2 for real; the next call must be blocked.
+        limits
+            .enforce_monthly_fork_budget(&org)
+            .expect_err("5th blocked");
+    }
+
+    #[test]
+    fn seconds_until_next_utc_month_is_in_range() {
+        // Known epoch seconds: 2027-01-15T12:00:00Z = 1800175200
+        //   = 20833.5 days * 86400 = check with civil_from_days
+        let (y, m, d) = crate::time::civil_from_days(20833);
+        // Sanity: the anchor is somewhere in January 2027.
+        assert_eq!((y, m, d), (2027, 1, 15));
+        let now = 20833 * 86_400u64 + 43_200; // noon on day 20833
+        let secs = seconds_until_next_utc_month(now);
+        // January has 31 days; from the 15th at noon, next month
+        // starts in 16.5 days = 1_425_600 seconds.
+        assert_eq!(secs, 1_425_600);
     }
 
     #[test]
