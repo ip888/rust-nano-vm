@@ -58,11 +58,11 @@ actual remote KVM execution. No claim of remote acceptance until proven.
 The [capability probe](https://github.com/ip888/rust-nano-vm/pull/524)
 is merged. Linux ARM64 KVM is in active development and is not yet
 supported. Follow the [ARM64 acceptance plan](arm64-kvm.md).
-A0 can proceed without hardware. A1 requires a qualified host. Each
+A0 passed native non-KVM CI and userspace emulation. A1 requires a qualified host. Each
 later stage depends on the previous one. Continue the x86-64 work below
 in parallel and prioritize urgent release or security fixes.
 
-- **A0 (now):** separate architecture-specific KVM boot and machine-state
+- **A0 (merged):** separate architecture-specific KVM boot and machine-state
   paths behind the existing Rust Hypervisor contract; pin AArch64 fixtures,
   build native ARM64 artifacts, add pure boot-layout/device-tree and
   manifest compatibility tests on CI, keep x86 regression tests green.
@@ -93,6 +93,15 @@ in parallel and prioritize urgent release or security fixes.
   compilation checks are never represented as boot/restore success.
 
 ### Independent x86-64 product checklist
+
+At main `4a854ea`, the [Petclinic pressure check](petclinic-pressure.md)
+blocked during capture. The source-only dynamic ELF and local OCI work
+(#533 and #536) still needs broader X1 qualification. The
+[366-result check](mixed-intel-rc2/README.md) and
+[private console](../tools/private-console/README.md) exercise pinned
+examples. The released Linux x86-64 v0.0.4-rc2 bundle is the engine used
+for these trials. Use the checkout for the newer tools. Portable packages
+simulate the lifecycle. Two-host acceptance of #520 is still open.
 
 Use the [real Linux Quick Start](../README.md#quick-start-from-the-linux-download)
 as the regression baseline for each change. X1, X2 and X3 can proceed
