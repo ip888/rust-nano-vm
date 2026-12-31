@@ -156,3 +156,26 @@ class LocalTests(unittest.TestCase):
 
     def test_session_capacity_respects_cpu_affinity(self):
         self.assertEqual([session.admission_width(n) for n in (1, 2, 3, 4, 8)], [1, 2, 2, 4, 4])
+
+    def test_preflight_never_starts_server(self):
+        for extra, minimum, slots in [([], 512, 2), (["--budget-mib", "256"], 512, 1)]:
+            args = session.parser().parse_args(["run", "--workers", "2", "--check", *extra])
+            with patch("session.oom_count", return_value=0), patch("session.doctor", return_value=2), \
+                    patch("session.prepare", return_value={"memory_mib": 192}) as prepare, \
+                    patch("session.Host.read", return_value=session.Host(4096, 8192, 4096, 0, 0)), \
+                    patch("session.emit") as emit, patch("session.run_private") as start:
+                if extra:
+                    with self.assertRaises(session.Busy) as refusal:
+                        session.run(args, Path("/unused"))
+                    status = refusal.exception.status
+                    self.assertFalse(status["retryable"])
+                    self.assertEqual(status["reason"], "budget")
+                else:
+                    session.run(args, Path("/unused"))
+                    status = emit.call_args.kwargs
+                    self.assertEqual(status["status"], "READY")
+                self.assertEqual(status["minimum_budget_mib"], minimum)
+                self.assertEqual(status["available_slots"], slots)
+                self.assertEqual(status["reserved_mib"], 0)
+                prepare.assert_called_once()
+                start.assert_not_called()

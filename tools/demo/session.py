@@ -51,6 +51,8 @@ def parser():
         p.add_argument("--oci-digest", help="expected sha256:... OCI manifest digest")
         p.add_argument("--budget-mib", type=int, help="enable aggregate memory admission (MiB)")
         if action == "run":
+            p.add_argument("--check", action="store_true",
+                           help="validate the input and requested capacity without starting a VM")
             p.add_argument("--workers", type=int, choices=(1, 2, 4), default=1)
     return cli
 
@@ -270,10 +272,25 @@ def run(args, root):
     memory = cfg["memory_mib"]
     cpus = doctor(root, memory, getattr(args, "workers", 1))
     gate = None
-    if args.budget_mib is not None:
-        gate = Admission({"local": memory}, getattr(args, "workers", admission_width(cpus)), args.budget_mib,
+    check = getattr(args, "check", False)
+    if args.budget_mib is not None or check:
+        width = getattr(args, "workers", admission_width(cpus))
+        budget = args.budget_mib if args.budget_mib is not None else width * (memory + 64)
+        gate = Admission({"local": memory}, width, budget,
                          lambda: Host.read(root))
         require(gate.initial == initial, "host OOM during preparation")
+        if args.action == "run":
+            capacity = gate.status("local")
+            minimum = width * capacity["next_mib"]
+            capacity.update(memory_mib=memory, requested_workers=width, minimum_budget_mib=minimum,
+                            preflight=True)
+            if capacity["available_slots"] < width:
+                reason = "budget" if budget < minimum else capacity["reason"] or "insufficient_slots"
+                raise Busy(dict(capacity, status="BUSY", reason=reason, retryable=reason != "budget",
+                                retry_after_ms=0 if reason == "budget" else 500))
+            if check:
+                emit("capacity", **capacity)
+                return
     config = SimpleNamespace(app="local", output=root, fork_clock=True, kernel=ROOT / "guest/kernel",
                              archive=root / "image/guest.cpio.gz", server=ROOT / "nanovm-control-plane",
                              worker=ROOT / "nanovm-vmm-child", jailer=ROOT / "nanovm-jailer")
@@ -317,7 +334,8 @@ if __name__ == "__main__":
         emit("capacity", **exc.status)
         sys.exit(75)
     except KeyboardInterrupt:
-        sys.exit("Session interrupted")
+        emit("cancelled", message="Session interrupted")
+        sys.exit(130)
     except Exception as exc:
         emit("error", message=str(exc))
         sys.exit(f"Local session failed: {exc}")
