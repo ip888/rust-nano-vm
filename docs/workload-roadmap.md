@@ -19,6 +19,82 @@ four templates in sequence, plus two-template batches with up to four
 running guests. A synthetic invoice analysis stage used a deterministic
 model stub and a host ledger. Live model integration remains future work.
 
+## Real cross-platform demonstrations (owner priority, 2026-12-30)
+
+**Product rule:** a public Quick Start must exercise real, observable NanoVM
+functionality, even if only a small, controlled workload is supported. The
+portable mock lifecycle remains useful for development, protocol tests and
+offline education, but is not evidence of guest execution, VM isolation,
+snapshot restore or acceleration. Clearly label it as simulation and move it
+out of the primary Quick Start once a verified real alternative is available.
+Keep the existing verified Linux x86-64 KVM Quick Start available throughout.
+
+### P0 — Remote Quick Start (bring your own or organization-provided KVM host)
+
+Continue [PR #520](https://github.com/ip888/rust-nano-vm/pull/520) rather than
+duplicating the existing remote client. Its initial transport is explicit
+OpenSSH to an already configured, authorized Linux x86-64 KVM host, not a
+hosted service or a public REST endpoint. Support macOS and Windows clients
+and document Linux clients where applicable. A remote host can be a spare
+Linux PC on the same private network, a company server or a compatible cloud
+instance chosen and administered by the user. The host operator installs
+the verified NanoVM runtime and enables authorized access; the client does
+not silently provision infrastructure. Docker, WSL or a generic VM alone
+does not prove KVM is available.
+
+Acceptance: on two distinct authorized computers, from a clean client
+installation, verify host identity and actual KVM access; prepare a trusted
+sample, create a real warm snapshot, restore at least two real guests with
+distinct identities and independent results, record readiness and correct
+output, and clean up guests and snapshots. Test timeouts, cancel/disconnect,
+wrong platform, denied access and host-key mismatch. Keep the control plane
+private; do not expose an unauthenticated API. Document exact versions and
+commands and publish sanitized evidence distinguishing client tests from
+actual remote KVM execution. No claim of remote acceptance until proven.
+
+### P1 — Project-operated public interactive demo (no user server required)
+
+Plan a browser-based trial on a separately operated, isolated Linux x86-64
+KVM runner. The visitor selects an approved preset workload, requests a
+bounded real snapshot/restore trial, sees real fork identities, correct
+sample results, cleanup and run-specific timings (including preparation).
+No requirement to install software, provide Linux hardware or enter SSH
+credentials. This is a distinct deployment from the public static website;
+no demo host, endpoint, budget, availability or cloud purchase is implied
+by this roadmap. Evaluate viable KVM-capable hosting, capacity, running
+costs and operational responsibility, and get owner approval before
+provisioning paid infrastructure or exposing a service.
+
+Start with synthetic inputs and a fixed allowlist of signed/pinned sample
+artifacts; no arbitrary executable uploads, secrets, personal data, shell
+access or outbound Internet in guests. Require authenticated internal
+transport, scoped per-session access, rate limits, strict VM/time/storage
+caps, bounded admission and queueing, no cross-session reads, cancellation,
+automatic cleanup and a kill switch. Require threat-model review, isolation
+and abuse tests, controlled real KVM acceptance and measured capacity before
+public exposure. Display actual measured results and limits, never mock
+output as proof; when no runner is configured or available, show that state
+and link to the verified Linux guide and measured evidence.
+
+### P2 — Native hypervisor support
+
+Research and stage independent backend implementations for Apple Silicon
+(macOS Virtualization.framework / Hypervisor.framework as applicable),
+Windows (Windows Hypervisor Platform / Hyper-V as applicable) and Linux
+ARM64 KVM. Confirm hardware, OS and API capabilities ahead of implementation;
+do not infer support from building an ARM binary or from nested virtualization
+alone. Define architecture-specific boot, CPU/device state, timers, memory
+and I/O restore contracts. Reuse the hypervisor interface without promising
+portable snapshots across architectures or hypervisors. Gate each platform
+on real hardware: boot a trusted guest, snapshot, restore independently at
+least twice, prove correct workload results and isolation/cleanup, reject
+incompatible snapshots, test failures and publish reproducible timings.
+Mocks remain CI aids, not acceptance. Enable each public download only when
+its verified capability is documented.
+
+These priorities do not replace existing workload compatibility and safety
+gates. Keep Document Pipeline development separate.
+
 ## Planned workload tests
 
 Use synthetic inputs and the [restore contract](workload-boundaries.md#restore-contract).
@@ -69,11 +145,12 @@ batches by wall clock. Use [`nanovm analyze`](analyze.md) for sequential pairs.
   manifests by platform and digest. Apply layer order, whiteouts and launch
   settings. Reject unsafe paths, links, devices and oversized layers. Require
   two distinct real KVM workloads and regression tests for all five examples.
-- **ARM64 design comes next.** Specify Linux boot, device tree, interrupt
+- **ARM64 design (P2).** Specify Linux boot, device tree, interrupt
   controller, registers and timers. Build a snapshot per platform from a
   compatible artifact. Require real ARM64 KVM for same-host restore and
   mismatch tests.
-- **Remote and Console design.** Prototype privately using the
-  [OpenAPI contract](openapi.json) and mock backend. Require a
-  [security review](threat-model.md) and controlled KVM tests before
-  exposure. Native Windows, macOS and browser execution remain deferred.
+- **Remote and Console design (P0/P1).** Keep the engine private and use the
+  [OpenAPI contract](openapi.json) where applicable. Require a
+  [security review](threat-model.md) and controlled real KVM tests before
+  exposure. Native Windows and macOS support are P2; no capability is
+  claimed until hardware acceptance passes.
