@@ -72,7 +72,8 @@ def profile(args, trace, record):
     require(gate.initial == initial, "host OOM during verification")
     capacity = gate.status(app)
     if capacity["available_slots"] < args.workers:
-        raise Busy(dict(capacity, status="BUSY", reason="requested_width", retryable=True))
+        raise Busy(dict(capacity, status="BUSY", reason="requested_width", retryable=True,
+                        retry_after_ms=500))
     cancel = threading.Event()
     ids, seen = set(), set()
     record.update(app=app, archive=args.sha256, engine=digest(args.worker), kernel=digest(args.kernel),

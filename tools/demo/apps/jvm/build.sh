@@ -5,6 +5,12 @@ umask 077
 here=$(cd "$(dirname "$0")" && pwd)
 src=$(cd "$here/../../../.." && pwd)
 out=$1; runtime=$2; jdk=$3
+compress=()
+case "${4-}" in
+    "") ;;
+    --compact) compress=(--compress=2) ;;
+    *) echo "optional fourth argument must be --compact" >&2; exit 2 ;;
+esac
 [[ "$out" = /* && "$runtime" = /* && "$jdk" = /* ]]
 mkdir -m 700 "$out"
 (cd "$runtime/bin"; sha256sum --strict --quiet -c SHA256SUMS)
@@ -17,7 +23,7 @@ jdk/bin/java -version
 jdk/bin/javac -J-Xmx192m -d root/classes "$here/Ledger.java" \
     "$src"/clients/java-fork-hook/src/main/java/app/nanovm/forkhook/*.java
 jdk/bin/jlink -J-Xmx256m -J-XX:ActiveProcessorCount=1 --add-modules java.base,java.management,jdk.httpserver \
-    --no-header-files --no-man-pages --strip-debug --output root/java
+    "${compress[@]}" --no-header-files --no-man-pages --strip-debug --output root/java
 cd root
 mkdir bin dev proc tmp run sys nanovm etc lib lib64
 cp "$runtime/bin/busybox" nanovm/busybox
