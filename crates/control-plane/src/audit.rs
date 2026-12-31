@@ -10,7 +10,7 @@
 //!
 //! Properties:
 //!
-//! - **The raw bearer never appears.** The `token` field carries the
+//! - **The raw bearer never appears.** The `token` field carries
 //!   a short label for correlation. Treat audit records as sensitive.
 //!   Labels can collide and do not establish identity.
 //! - **Only mutating verbs are recorded.** `GET` requests are skipped: in a
@@ -109,8 +109,8 @@ impl AuditLog {
     /// Build from the `NANOVM_AUDIT_LOG` environment variable. When unset
     /// or empty, returns a disabled appender. When the path can't be
     /// opened for append, logs an `ERROR` and returns a disabled appender
-    /// (the binary still boots — preferable to refusing service over a
-    /// log-config mistake).
+    /// for library callers. The server separately rejects startup with
+    /// a configured file that could not be opened.
     pub fn from_env() -> Self {
         let raw = std::env::var("NANOVM_AUDIT_LOG").unwrap_or_default();
         let trimmed = raw.trim();
@@ -269,6 +269,27 @@ mod tests {
         let log = AuditLog::disabled();
         log.append(&json!({"hello": "world"}));
         assert!(log.is_disabled());
+    }
+
+    #[cfg(feature = "audit-sink")]
+    #[tokio::test]
+    async fn middleware_delivers_without_a_file() {
+        use tower::ServiceExt;
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        let app = axum::Router::new()
+            .route("/v1/example", axum::routing::post(|| async { "ok" }))
+            .route_layer(axum::middleware::from_fn(require_audit))
+            .layer(Extension(AuditLog::disabled().with_sink(tx)));
+        let request = Request::post("/v1/example")
+            .header("authorization", "Bearer abcd")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let response = app.oneshot(request).await.unwrap();
+        assert!(response.status().is_success());
+        let event = rx.try_recv().unwrap();
+        assert_eq!(event["path"], "/v1/example");
+        assert_eq!(event["token"], "redacted");
+        assert_eq!(event["status"], 200);
     }
 
     #[test]

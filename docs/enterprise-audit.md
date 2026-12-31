@@ -46,10 +46,10 @@ export NANOVM_AUDIT_LOG=/var/lib/nanovm/audit.jsonl
 nanovm-control-plane
 ```
 
-Unset or empty → disabled (no file, no warning noise). Unwritable path
-→ startup logs an `ERROR` once and continues with the appender
-disabled (the binary boots so a log-config typo can't take down the
-service).
+An unset or empty path disables file output. The server refuses to
+start if a configured file cannot be opened. Check the directory,
+ownership and write permissions before starting the service. A runtime
+write failure is logged and the request can complete.
 
 ## Configuring the SIEM sink
 
@@ -76,30 +76,17 @@ nanovm-control-plane
 Only ONE extra header is supported today; add more via a reverse-proxy
 if a collector needs a multi-header handshake (rare).
 
-## Guarantees & non-guarantees
+## Delivery and failure behavior
 
-- **Guarantee**: every request the audit middleware sees produces one
-  best-effort attempt to append to each configured sink. There is no
-  "at-least-once" semantic — SIEM ingestion is observability, not the
-  source of truth.
-- **Guarantee**: neither sink ever stalls a request. File writes are
-  synchronous under a mutex (microsecond scale); sink pushes are
-  `try_send` into a bounded channel (nanoseconds, drop-on-full).
-- **Not guaranteed**: ordering across the two sinks. A record may
-  appear in the file before or after it appears at the SIEM
-  collector.
-- **Not guaranteed**: durability across process crash. Records
-  in-flight in the sink channel are lost on `kill -9`. The file
-  appender uses `std::fs::File::write_all` (no user-space buffer) but
-  does NOT `fsync` after each line, so the last record can be lost
-  in the OS page cache if the kernel dies before it flushes to disk.
-  Pair the append with a `NANOVM_AUDIT_LOG` path on a filesystem that
-  auto-flushes on close (most journalled FSes on a normal shutdown)
-  or add a supervisor that `fsync`s on rotation.
-- **Not guaranteed**: retry on sink failure. A single POST attempt per
-  record, no back-off. If the collector is down, the operator sees
-  `tracing::warn!` lines and the record is dropped. The next
-  successful POST resumes normal shipping.
+- The audit middleware attempts delivery for mutating operations that
+  reach it. Read-only requests are skipped.
+- SIEM queue admission uses a nonblocking bounded channel. File writes
+  are synchronous under a mutex and can delay requests on slow storage.
+- The outputs can arrive in different orders. Queued records can be
+  lost on shutdown. The file appender does not issue an fsync per line.
+- There is one POST attempt per queued record. A failure produces a
+  warning and drops the remote copy. Check local and remote retention
+  independently.
 
 ## Observability signals
 
