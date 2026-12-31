@@ -98,3 +98,5 @@ cleanup was 25.063 vs 25.288 s. Full wall including variable golden startup
 was 92.357 vs 89.903 s. Three pairs give no reliable evidence of a net
 benefit. Retest any revised approach against current source with separate
 guest hook and host wait timings and the same state checks.
+
+See [paired Go and Rust capture trials](capture-2026-12-31/README.md) for the smaller Intel workloads. The Java gate remains open.
