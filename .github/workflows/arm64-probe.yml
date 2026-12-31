@@ -4,8 +4,12 @@ on:
     branches: [main]
     paths: &sources
       - ".github/workflows/arm64-probe.yml"
-      - "crates/vm-kvm/Cargo.toml"
-      - "crates/vm-kvm/examples/arm64_probe.rs"
+      - "crates/vm-kvm/**"
+      - "crates/vm-core/**"
+      - "crates/proto/**"
+      - "crates/guest-agent/**"
+      - "crates/snapshot/**"
+      - "tools/arm64/**"
       - "Cargo.*"
       - "rust-toolchain.toml"
   push:
@@ -19,7 +23,7 @@ jobs:
   probe:
     name: ARM64 probe checks on ${{ matrix.cpu }}
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 10
+    timeout-minutes: 20
     strategy:
       matrix:
         include:
@@ -50,3 +54,31 @@ jobs:
             "$exe" --probe || rc=$?
             test "$rc" = 1
           fi
+      - name: Native contract tests and guest agent build
+        run: |
+          cargo test --locked -p snapshot -p vm-kvm --lib
+          cargo clippy --locked -p vm-kvm --example arm64_layout -- -D warnings
+          cargo build --locked -p vm-kvm --example arm64_layout
+          cargo build --locked -p guest-agent --bin nanovm-agent
+      - name: Reproduce ARM64 fixture on the reference cross builder
+        if: matrix.cpu == 'x86_64'
+        run: |
+          set -euo pipefail
+          rustup target add aarch64-unknown-linux-musl
+          # Extract pinned Debian tools into this ephemeral job without sudo.
+          tools=$(mktemp -d)
+          url=https://deb.debian.org/debian/pool/main/d/device-tree-compiler
+          for pkg in libfdt1 device-tree-compiler; do
+            curl --proto '=https' -fsSL --max-time 60 --max-filesize 1048576 \
+              "$url/${pkg}_1.7.2-2+b1_amd64.deb" -o "$tools/$pkg.deb"
+          done
+          (
+            cd "$tools"
+            echo "8e37034d7864807ae2063efcc82fc79aad59069546212e6e0908ed67f9f7e107  libfdt1.deb" | sha256sum -c -
+            echo "1d2ee77671eb76db21ad455a0e0211ece67f57c6d12b7501b92876bbcea390d6  device-tree-compiler.deb" | sha256sum -c -
+            dpkg-deb -x libfdt1.deb .
+            dpkg-deb -x device-tree-compiler.deb .
+          )
+          export PATH="$tools/usr/bin:$PATH"
+          export LD_LIBRARY_PATH="$tools/usr/lib/x86_64-linux-gnu${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+          bash tools/arm64/verify.sh
