@@ -309,7 +309,7 @@ impl OwnershipMap {
     /// of `docs/threat-model.md`: a 403 would prove the id exists, so
     /// cross-tenant accesses look the same on the wire as missing ids.
     /// The detailed `cross_org` reason stays in server logs via
-    /// `error.rs`'s `detail_code` / `detail_message` fields.
+    /// `error.rs`'s `detail_code` field.
     /// `pub(crate)` because `ApiError` is a crate-internal enum; route
     /// handlers are the only intended callers.
     pub(crate) fn require_vm_access(&self, vm: VmId, caller: &OrgId) -> Result<(), ApiError> {

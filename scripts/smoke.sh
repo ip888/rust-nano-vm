@@ -186,9 +186,9 @@ start_server NANOVM_API_TOKENS='acme:acme-tok,globex:gx-tok' || { fail "boot §4
 
 vm=$(curl -fsX POST "$P/v1/vms" "${A_HDR[@]}" "${JSON_HDR[@]}" -d '{}' | jq .id)
 code=$(curl -s -o "$TMP/cross.json" -w "%{http_code}" -X POST "$P/v1/vms/$vm/start" "${G_HDR[@]}")
-assert_eq "globex touching acme's VM → 403" "$code" "403"
+assert_eq "globex touching acme's VM → 404" "$code" "404"
 err_code=$(jq -r '.error.code' "$TMP/cross.json")
-assert_eq "cross-org error.code is 'cross_org'" "$err_code" "cross_org"
+assert_eq "cross-org error.code is 'not_found'" "$err_code" "not_found"
 
 len=$(curl -fs "$P/v1/vms" "${G_HDR[@]}" | jq '.vms | length')
 assert_eq "globex's vm list is empty" "$len" "0"

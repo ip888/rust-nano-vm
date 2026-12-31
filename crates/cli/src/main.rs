@@ -161,7 +161,7 @@ enum Command {
         id: String,
     },
     /// Destroy a sandbox. After this returns, the VM id is invalid and
-    /// any subsequent operation on it returns `unknown_vm`.
+    /// subsequent lookups return HTTP 404.
     RmVm {
         /// Target sandbox id (raw u64 or `vm-...` display form).
         id: String,
@@ -169,7 +169,7 @@ enum Command {
     /// List captured snapshots.
     Snapshots,
     /// Delete a snapshot. After this returns, `nanovm fork <id>` on it
-    /// fails with `unknown_snapshot`.
+    /// fails with HTTP 404.
     RmSnap {
         /// Snapshot id (raw u64 or `snap-...` display form).
         snapshot: String,

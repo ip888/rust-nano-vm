@@ -13,7 +13,7 @@
 //!
 //! # G12 — generic 404 body
 //!
-//! Every 404 response on the public API renders a single wire shape
+//! Control-plane resource lookup errors share a single response shape
 //! regardless of the underlying cause (unknown VM, unknown snapshot,
 //! snapshot missing from the durable store, API key id unknown,
 //! cross-org lookup against a resource owned by another tenant):
@@ -22,12 +22,8 @@
 //! { "error": { "code": "not_found", "message": "resource not found" } }
 //! ```
 //!
-//! The specific internal reason (e.g. `unknown_vm`, `unknown_snapshot`,
-//! `snapshot_not_in_store`) is logged at the call site so operators can
-//! still tell these apart in server logs. The wire never distinguishes
-//! them, so a caller fishing for ids on routes they don't own cannot
-//! use the 404 body as an existence oracle. Closes G12 from
-//! `docs/threat-model.md`.
+//! The server logs diagnostic codes at debug level. Guest HTTP
+//! responses and unmatched routes are outside this contract.
 
 use axum::{
     extract::rejection::{JsonRejection, PathRejection},
@@ -53,11 +49,10 @@ pub(crate) enum ApiError {
     /// (surfaced to the client in `message`).
     Unauthorized(String),
     /// The caller authenticated successfully but is forbidden from
-    /// touching the addressed resource. Used for cross-org access on
-    /// VMs / snapshots / etc. Renders as 403 with a caller-supplied
+    /// performing the requested operation. Renders as 403 with a
     /// stable code.
     Forbidden {
-        /// Stable machine-readable code (e.g. `"cross_org"`).
+        /// Stable machine-readable code (e.g. `"role_required"`).
         code: &'static str,
         /// Human-readable detail surfaced to the client.
         message: String,
@@ -126,7 +121,7 @@ pub(crate) enum ApiError {
     NotFound {
         /// Stable machine-readable code.
         code: &'static str,
-        /// Human-readable detail surfaced to the client.
+        /// Internal detail discarded at the public boundary.
         message: String,
     },
     /// The requested operation would overwrite immutable durable state.
@@ -234,7 +229,12 @@ impl IntoResponse for ApiError {
                     // the response body as an existence oracle.
                     // Keep the specific detail in logs only.
                     VmError::UnknownVm(_) | VmError::UnknownSnapshot(_) => {
-                        tracing::info!(reason = %detail, "rendering 404 as generic not_found (G12)");
+                        let detail_code = if matches!(e, VmError::UnknownVm(_)) {
+                            "unknown_vm"
+                        } else {
+                            "unknown_snapshot"
+                        };
+                        tracing::debug!(detail_code, "resource lookup failed");
                         (
                             StatusCode::NOT_FOUND,
                             "not_found",
@@ -263,11 +263,8 @@ impl IntoResponse for ApiError {
             // The `code` the caller supplied at the error site is
             // preserved as a `detail_reason` log field only.
             ApiError::NotFound { code, message } => {
-                tracing::info!(
-                    detail_code = code,
-                    detail_message = %message,
-                    "rendering 404 as generic not_found (G12)"
-                );
+                drop(message); // Do not log or return caller-provided identifiers.
+                tracing::debug!(detail_code = code, "resource lookup failed");
                 (
                     StatusCode::NOT_FOUND,
                     "not_found",

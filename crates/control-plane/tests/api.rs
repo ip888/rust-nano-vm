@@ -285,11 +285,11 @@ async fn restore_unknown_snapshot_is_not_found() {
     assert_eq!(body["error"]["code"], "not_found");
 }
 
-/// G12: every 404 renders exactly the same wire body across resource
+/// G12: resource lookups render the same error envelope across resource
 /// kinds, so a caller cannot use the error envelope as an existence
 /// oracle for ids on routes they don't own.
 #[tokio::test]
-async fn unknown_resource_404s_are_byte_identical_across_kinds() {
+async fn unknown_resource_404s_have_identical_json_across_kinds() {
     let (status_v, body_v) = send(app(), Method::GET, "/v1/vms/99999", None).await;
     let (status_s, body_s) = send(app(), Method::POST, "/v1/snapshots/99999/restore", None).await;
     let (status_d, body_d) = send(app(), Method::DELETE, "/v1/snapshots/99999", None).await;
@@ -347,7 +347,7 @@ async fn cross_org_access_404_is_identical_to_unknown_vm() {
     assert_eq!(status_unknown, StatusCode::NOT_FOUND);
     assert_eq!(
         body_cross, body_unknown,
-        "cross-org vs unknown-id 404 bodies MUST be byte-identical (G12)"
+        "cross-org vs unknown-id 404 bodies must contain identical JSON (G12)"
     );
 }
 

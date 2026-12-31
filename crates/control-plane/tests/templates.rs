@@ -135,7 +135,7 @@ async fn get_other_orgs_template_returns_404_not_403() {
     // cannot tell "exists but forbidden" from "does not exist".
     let (status, body) = send(app, Method::GET, "/v1/templates/secret-a", None, "tok-b").await;
     assert_eq!(status, StatusCode::NOT_FOUND);
-    assert_eq!(body["error"]["code"].as_str(), Some("template_not_found"));
+    assert_eq!(body["error"]["code"].as_str(), Some("not_found"));
 }
 
 #[tokio::test]
@@ -167,7 +167,7 @@ async fn create_vm_with_other_orgs_template_returns_404() {
     )
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
-    assert_eq!(body["error"]["code"].as_str(), Some("template_not_found"));
+    assert_eq!(body["error"]["code"].as_str(), Some("not_found"));
 }
 
 #[tokio::test]
@@ -185,7 +185,7 @@ async fn create_vm_with_unknown_template_returns_404() {
     )
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
-    assert_eq!(body["error"]["code"].as_str(), Some("template_not_found"));
+    assert_eq!(body["error"]["code"].as_str(), Some("not_found"));
 }
 
 #[tokio::test]
@@ -200,7 +200,7 @@ async fn create_vm_with_template_and_no_registry_returns_404() {
     )
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
-    assert_eq!(body["error"]["code"].as_str(), Some("template_not_found"));
+    assert_eq!(body["error"]["code"].as_str(), Some("not_found"));
 }
 
 #[tokio::test]
