@@ -112,8 +112,10 @@ seconds apart and adequate swap. A changed OOM counter aborts the trial.
 
 Inspect `capacity`, `peak_reserved_slots`, `deferrals` and per-result
 `admission_us` in the summary. Slot counts are estimates at that instant.
-The initial check fails fast. A worker can wait within its original deadline
-for capacity, then fails with a final JSON line containing `status=BUSY`,
+The initial check fails fast. The original host and cgroup preflight still checks
+the full requested width. After any quota wait, a worker waits up to five
+seconds or half the remaining deadline for capacity, whichever is shorter.
+If still saturated it fails with a final JSON line containing `status=BUSY`,
 `retryable=true`, the reason and `retry_after_ms` (exit 75). Wait at least
 that long and recheck host resources before starting a new synthetic run.
 Admission never acknowledges or persists documents on behalf of a caller.

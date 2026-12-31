@@ -186,7 +186,14 @@ class Fleet:
 
     def fork(self, api, job, deadline, cancel):
         snap = self.snapshots[job["template"]]
-        self.admit(deadline, cancel)
+        # The unbudgeted path waits here. Budgeted calls wait before
+        # reserving, and never sleep on quota with a slot held.
+        if not self.gate:
+            self.admit(deadline, cancel)
+        else:
+            with self.lock:
+                if self.resume_at > time.monotonic():
+                    raise Retryable(job["id"])
         start = now()
         try:
             vm = api(f"/snapshots/{snap}/fork", "POST")["vm"]["id"]
@@ -209,7 +216,13 @@ class Fleet:
     def invoke(self, job, attempt, deadline, cancel):
         if not self.gate:
             return self._invoke(job, attempt, deadline, cancel)
-        with self.gate.reserve(job["template"], deadline, cancel, wait=True) as delay:
+        if job["template"] in self.snapshots:
+            self.admit(deadline, cancel)
+        # Bound admission separately so saturation is returned to the queue
+        # before its outer execution watchdog. Preserve the original deadline.
+        now_s = time.monotonic()
+        admit_by = min(now_s + 5, now_s + (deadline - now_s) / 2)
+        with self.gate.reserve(job["template"], admit_by, cancel, wait=True) as delay:
             row = self._invoke(job, attempt, deadline, cancel)
             row["admission_us"] = delay
             return row
@@ -355,7 +368,6 @@ def main():
         if args.mode == "native" or not 1 <= args.budget_mib <= 65536:
             parser.error("--budget-mib requires KVM and a budget of 1..65536 MiB")
         args.gate = Admission(MIB, slots, args.budget_mib, lambda: Host.read(args.output))
-        slots = 1
         for name in names:
             state = args.gate.status(name)
             if not state["available_slots"]:

@@ -1,6 +1,9 @@
 from concurrent.futures import CancelledError
 from dataclasses import replace
 import threading
+from types import SimpleNamespace
+from mixed import Fleet
+from mixed_queue import execute
 import unittest
 from unittest.mock import Mock
 
@@ -86,6 +89,19 @@ class Limits(unittest.TestCase):
         self.host = replace(self.host, oom_kills=4)
         with self.assertRaises(RuntimeError):
             self.gate.status("small")
+
+    def test_queue_reports_sustained_pressure_before_watchdog(self):
+        gate = Admission({"small": 192, "go": 192}, 1, 256, lambda: self.host)
+        fleet = Fleet(None, SimpleNamespace(gate=gate), 3)
+        fleet.snapshots["go"] = 1
+        def quota_wait(*_):
+            self.host = replace(self.host, memory_full_avg10=2)
+        fleet.admit = quota_wait
+        with self.assertRaises(Busy) as caught:
+            execute([dict(id="job-001", template="go", value=1)], 1, 0.5, 0,
+                    fleet.invoke, self.cancel)
+        self.assertEqual(caught.exception.status["reason"], "pressure")
+        self.assertEqual(gate.active, 0)
 
     def test_invalid_config(self):
         for workers, mib in [(True, 512), (8, 1024), (2, False), (1, -100)]:
