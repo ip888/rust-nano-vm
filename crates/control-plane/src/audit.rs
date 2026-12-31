@@ -11,10 +11,8 @@
 //! Properties:
 //!
 //! - **The raw bearer never appears.** The `token` field carries the
-//!   non-cryptographic fingerprint `tok-<first4>-<len>` — enough to
-//!   correlate "all these were the same caller" in a leak investigation,
-//!   but reveals nothing useful about the secret. Read calls are logged
-//!   under the same fingerprint they would be charged under in `/v1/usage`.
+//!   a short label for correlation. Treat audit records as sensitive.
+//!   Labels can collide and do not establish identity.
 //! - **Only mutating verbs are recorded.** `GET` requests are skipped: in a
 //!   regulated deployment, the high-value audit trail is "who changed what",
 //!   not "who looked". (Add request-id correlation if you also need access
@@ -135,6 +133,10 @@ impl AuditLog {
 
     /// `true` when no audit destination is configured.
     pub fn is_disabled(&self) -> bool {
+        #[cfg(feature = "audit-sink")]
+        if self.sink_tx.is_some() {
+            return false;
+        }
         self.inner.is_none()
     }
 
@@ -152,6 +154,10 @@ impl AuditLog {
     /// channel — full channel → drop with warn, so request threads
     /// never wait on a slow HTTP collector.
     pub fn append(&self, record: &Value) {
+        #[cfg(feature = "audit-sink")]
+        if let Some(sender) = &self.sink_tx {
+            crate::audit_sink::push(sender, record.clone());
+        }
         if let Some(file) = &self.inner {
             let mut line = match serde_json::to_vec(record) {
                 Ok(bytes) => bytes,
@@ -169,11 +175,15 @@ impl AuditLog {
                 tracing::error!(%err, "audit log append failed");
             }
         }
-        #[cfg(feature = "audit-sink")]
-        if let Some(sender) = &self.sink_tx {
-            crate::audit_sink::push(sender, record.clone());
-        }
     }
+}
+
+fn audit_label(token: &str) -> String {
+    // The normal four-character prefix would disclose a short token in full.
+    if token.chars().nth(4).is_none() {
+        return "redacted".to_owned();
+    }
+    token_fingerprint(token)
 }
 
 /// axum middleware: append one JSONL record per mutating `/v1/*` call.
@@ -211,7 +221,7 @@ pub async fn require_audit(
         .and_then(|h| h.to_str().ok())
         .and_then(|s| s.strip_prefix("Bearer "));
     let token_label = bearer
-        .map(token_fingerprint)
+        .map(audit_label)
         .unwrap_or_else(|| "anonymous".to_owned());
     // request-id is installed by the outermost middleware. If it's missing
     // (e.g. library consumer composed router differently) we still log,
@@ -259,6 +269,47 @@ mod tests {
         let log = AuditLog::disabled();
         log.append(&json!({"hello": "world"}));
         assert!(log.is_disabled());
+    }
+
+    #[test]
+    fn short_audit_credentials_are_redacted() {
+        assert_eq!(audit_label("abcd"), "redacted");
+        assert_eq!(audit_label("éééé"), "redacted");
+        assert_eq!(audit_label("sample-value"), "tok-samp-12");
+    }
+
+    #[cfg(feature = "audit-sink")]
+    #[test]
+    fn sink_works_alone_and_survives_a_local_write_error() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        let mut log = AuditLog::disabled().with_sink(tx);
+        assert!(!log.is_disabled());
+        let first = json!({"status": 201});
+        log.append(&first);
+        assert_eq!(rx.try_recv().unwrap(), first);
+
+        let tmp = NamedTempFile::new().unwrap();
+        log.inner = Some(Arc::new(Mutex::new(File::open(tmp.path()).unwrap())));
+        let second = json!({"status": 204});
+        log.append(&second);
+        assert_eq!(rx.try_recv().unwrap(), second);
+        assert_eq!(tmp.as_file().metadata().unwrap().len(), 0);
+    }
+
+    #[cfg(feature = "audit-sink")]
+    #[test]
+    fn saturated_sink_does_not_drop_local_records() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        let tmp = NamedTempFile::new().unwrap();
+        let log = AuditLog::open(tmp.path()).unwrap().with_sink(tx);
+        log.append(&json!({"i": 1}));
+        log.append(&json!({"i": 2}));
+        assert_eq!(rx.try_recv().unwrap(), json!({"i": 1}));
+        assert!(rx.try_recv().is_err());
+        assert_eq!(
+            std::fs::read_to_string(tmp.path()).unwrap().lines().count(),
+            2
+        );
     }
 
     #[test]

@@ -11,7 +11,12 @@ The control plane ships two independent, best-effort audit outputs:
    a slow sink never stalls request threads.
 
 Either or both may be configured. The record shape is identical across
-both destinations.
+both destinations. In a build with `audit-sink`, a configured sink
+receives events even without a local audit file. Check the destination
+and retention policy before upgrading. A local append error at runtime
+does not cancel delivery to the bounded queue. A full queue drops the
+remote copy while local writes continue. Neither output guarantees
+delivery, record ordering across outputs or tamper detection.
 
 ## Record shape
 
@@ -27,7 +32,8 @@ both destinations.
 ```
 
 - `token` is the non-cryptographic fingerprint `tok-<first4>-<len>`.
-  The raw bearer never leaves the request.
+  Audit labels are `redacted` for credentials of four characters or fewer.
+  Treat the prefix and length as sensitive. Labels can collide.
 - `request_id` is present when the request-id middleware ran (default
   in the shipped router).
 - Only `POST` / `PUT` / `PATCH` / `DELETE` are recorded — the audit
