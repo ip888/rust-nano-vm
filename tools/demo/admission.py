@@ -2,6 +2,7 @@
 from concurrent.futures import CancelledError
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass
+import math
 import os
 from pathlib import Path
 import shutil
@@ -58,6 +59,14 @@ class Busy(Exception):
         self.status = status
 
 
+@dataclass
+class _Wait:
+    name: str
+    deadline: float
+    cancel: threading.Event
+    skips: int = 0
+
+
 class Admission:
     """Reserve under a single lock before launch. Hold through guest deletion."""
 
@@ -76,14 +85,25 @@ class Admission:
         self.paused = False
         self.used = self.active = self.peak = self.deferrals = 0
 
+        self.holders = {}
+        self.waiters = {}
+
+    def _cost(self, name):
+        return max(self.memory[name], self.high[name]) + 64
+
+    def _recount(self):
+        self.active = len(self.holders)
+        self.used = sum(self._cost(name) for name, _ in self.holders.values())
+
     def observe(self, name, mib):
         if mib is not None:
             if type(mib) is not int or mib <= 0:
                 raise ValueError("invalid observed memory")
             with self.lock:
                 self.high[name] = max(self.high[name], mib)
+                self._recount()
 
-    def _view(self, name):
+    def _view(self, name, ticket=None):
         host = self.read()
         if host.oom_kills != self.initial:
             raise RuntimeError("host OOM count changed, stop the runner")
@@ -100,17 +120,40 @@ class Admission:
                 self.paused = False
 
         # Reserve full RAM plus worker overhead even if a sparse guest was tiny.
-        cost = max(self.memory[name], self.high[name]) + 64
+        cost = self._cost(name)
         limits = {"pressure": 0 if self.paused else self.workers,
                   "workers": self.workers - self.active,
                   "budget": (self.budget - self.used) // cost,
                   "ram": (host.available_mib - 1350 - self.used) // cost,
                   "disk": (host.disk_free_mib - 1750 - self.used) // cost}
+        # An older waiter gets first refusal if it fits. Allow two bypasses
+        # before draining active reservations for a larger feasible waiter.
+        # A request that could not fit even when idle cannot block the queue.
+        idle = min(self.budget, host.available_mib - 1350, host.disk_free_mib - 1750)
+        bypass = []
+        if min(limits.values()) > 0:
+            for key, pending in self.waiters.items():
+                if key is ticket:
+                    break
+                if pending.deadline <= now or pending.cancel.is_set():
+                    continue
+                older = self._cost(pending.name)
+                if older > idle:
+                    continue
+                if older <= idle - self.used or pending.skips >= 2:
+                    limits["turn"] = 0
+                    break
+                bypass.append(pending)
         slots = max(0, min(limits.values()))
+        if slots and ticket is not None:
+            for pending in bypass:
+                pending.skips += 1
+        stale = sum(now >= end for _, end in self.holders.values())
         return dict(status="READY" if slots else "BUSY", retryable=not slots,
                     reason=None if slots else min(limits, key=limits.get),
                     retry_after_ms=0 if slots else 500, available_slots=slots, active=self.active,
                     budget_mib=self.budget, reserved_mib=self.used, next_mib=cost,
+                    waiting=len(self.waiters), stale_reservations=stale,
                     observed_peak_mib=self.high[name], template=name, host=asdict(host))
 
     def status(self, name):
@@ -119,36 +162,44 @@ class Admission:
 
     @contextmanager
     def reserve(self, name, deadline, cancel, *, wait=False):
+        if not math.isfinite(deadline):
+            raise ValueError("finite admission deadline required")
         start = self.clock()
-        deferred = False
-        while True:
-            if cancel.is_set():
-                raise CancelledError()
-            with self.lock:
-                state = self._view(name)
-                left = deadline - self.clock()
-                if left <= 0:
-                    if deferred:
-                        raise Busy(last_busy)
-                    raise TimeoutError("admission deadline")
-                if state["available_slots"]:
-                    cost = state["next_mib"]
-                    self.used += cost
-                    self.active += 1
-                    self.peak = max(self.peak, self.active)
-                    break
-                if not deferred:
-                    self.deferrals += 1
-                    deferred = True
-                last_busy = state
-            if not wait:
-                raise Busy(state)
-            cancel.wait(min(left, state["retry_after_ms"] / 1000))
+        ticket, last = object(), None
         try:
+            while True:
+                with self.lock:
+                    if cancel.is_set():
+                        raise CancelledError()
+                    left = deadline - self.clock()
+                    if left <= 0:
+                        if last is not None:
+                            raise Busy(last)
+                        raise TimeoutError("admission deadline")
+                    state = self._view(name, ticket)
+                    left = deadline - self.clock()
+                    if left <= 0:
+                        raise TimeoutError("admission deadline")
+                    if state["available_slots"]:
+                        self.waiters.pop(ticket, None)
+                        self.holders[ticket] = name, deadline
+                        self._recount()
+                        self.peak = max(self.peak, self.active)
+                        break
+                    if last is None:
+                        self.deferrals += 1
+                        if not wait:
+                            raise Busy(state)
+                        if len(self.waiters) >= 2 * self.workers:
+                            raise Busy(dict(state, reason="wait_limit"))
+                        self.waiters[ticket] = _Wait(name, deadline, cancel)
+                    last = state
+                cancel.wait(min(left, state["retry_after_ms"] / 1000))
             if cancel.is_set():
                 raise CancelledError()
             yield int((self.clock() - start) * 1e6)
         finally:
             with self.lock:
-                self.used -= cost
-                self.active -= 1
+                self.waiters.pop(ticket, None)
+                self.holders.pop(ticket, None)
+                self._recount()
