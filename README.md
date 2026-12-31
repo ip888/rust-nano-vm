@@ -108,8 +108,10 @@ in separate Go and Rust trials. See the [Intel report, tested commits and raw ti
 ## Current status
 
 See the [compatibility matrix](docs/workload-boundaries.md) for restore constraints.
-Local OCI packaging is experimental. General OCI images, dynamic ELF, ARM64 KVM,
-Web Console and AI orchestration remain research directions.
+[Linux ARM64 KVM](docs/workload-roadmap.md#p0--linux-arm64-kvm-active-core-runtime-priority)
+is in active development and is not yet supported. Local OCI packaging is
+experimental. General OCI images, dynamic executables, a web console and
+AI orchestration remain outside the released Quick Start.
 
 | Capability | Scope |
 |---|---|

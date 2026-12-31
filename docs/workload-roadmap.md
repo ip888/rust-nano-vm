@@ -54,14 +54,13 @@ actual remote KVM execution. No claim of remote acceptance until proven.
 
 ### P0 — Linux ARM64 KVM (active core runtime priority)
 
-Owner decision, 2026-12-30: raise Linux ARM64 KVM from deferred P2 to an
-active P0 engineering track. Start immediately from the merged
-[capability probe #524](https://github.com/ip888/rust-nano-vm/pull/524) and
-[ARM64 acceptance plan](arm64-kvm.md); do not wait for the public hosted
-demo, native macOS/Windows backends, or a hardware purchase. Finish the
-already-in-progress remote client acceptance separately; protect the verified
-x86-64 KVM path and urgent release/security fixes. Keep Document Pipeline
-work and its resources separate.
+[Track ARM64 in #527](https://github.com/ip888/rust-nano-vm/issues/527).
+The [capability probe](https://github.com/ip888/rust-nano-vm/pull/524)
+is merged. Linux ARM64 KVM is in active development and is not yet
+supported. Follow the [ARM64 acceptance plan](arm64-kvm.md).
+A0 can proceed without hardware. A1 requires a qualified host. Each
+later stage depends on the previous one. Continue the x86-64 work below
+in parallel and prioritize urgent release or security fixes.
 
 - **A0 (now):** separate architecture-specific KVM boot and machine-state
   paths behind the existing Rust Hypervisor contract; pin AArch64 fixtures,
@@ -92,6 +91,22 @@ work and its resources separate.
   commands. Only then expose real ARM64 KVM as supported in Quick Start.
   Nested results do not establish native server performance; mock and
   compilation checks are never represented as boot/restore success.
+
+### Independent x86-64 product checklist
+
+Use the [real Linux Quick Start](../README.md#quick-start-from-the-linux-download)
+as the regression baseline for each change. X1, X2 and X3 can proceed
+independently against X0. Recheck X0 before promoting each new capability.
+X5 applies throughout. No item depends on ARM64 availability.
+
+| Stage | Evidence needed to close the stage |
+|---|---|
+| X0 · P0 release reliability | Reproduce checksum, SBOM, doctor, setup, snapshot, private state, cancellation, failures and teardown on fresh Intel and AMD hosts across distributions and kernels. Keep CI, Clippy, security checks and every download link green. Record memory pressure and first-fork outliers. Check early Java fork IDs separately from warm recovery. |
+| X1 · P0 Binary First | Preserve the [static contract](static-quickstart.md) and give actionable diagnostics. Verify pinned guest-only dynamic linking and digest-selected local OCI layers, whiteouts and launch settings. Apply the rejection tests below, demonstrate two trusted KVM workloads and rerun Go, Rust, Python, Node.js and Java. |
+| X2 · P0/P1 workload coverage | Exercise API, ETL, proxy, CI and synthetic agent jobs with bounded resources. Check replay, idempotency, private DB and network state, first result and cleanup. Repeat at one, two and four active guests within capacity. Compare fresh boots and equivalent native or container work. Report trial counts, p50/p95, throughput and peak usage including setup and teardown. Higher concurrency requires an authorized larger host. Live model integration depends on separate pipeline acceptance. |
+| X3 · P0 remote access | Finish [the existing client PR](https://github.com/ip888/rust-nano-vm/pull/520) using the two-host checks above. Keep SSH host and key checks strict and the engine private. |
+| X4 · P1 private console | Build on X0 and bounded X2 presets. Verify authenticated access, allowlisted artifact digests, quotas, admission limits, isolated sessions, cancellation and a kill switch before considering any hosted service. Public access and provisioning require separate approval. |
+| X5 · P1 release quality | Verify clean installs and platform-specific instructions. Document restore and security limits, reproducible measurements, triage and feedback. Track archive signing, Windows publisher identity and macOS notarization separately. Keep native Windows and macOS engines at P2. |
 
 ### P1 — Project-operated public interactive demo (no user server required)
 
