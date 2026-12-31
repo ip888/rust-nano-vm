@@ -56,7 +56,7 @@ fn analyze(input: &str, identity: &str) -> Option<String> {
         "omit" => {
             items.pop();
         }
-        "all" => (),
+        "all" | "pipeline" => (),
         _ => return None,
     }
     let sum: u64 = items.iter().map(|(_, v)| v).sum();
@@ -64,8 +64,17 @@ fn analyze(input: &str, identity: &str) -> Option<String> {
         .iter()
         .enumerate()
         .any(|(i, item)| items[..i].contains(item));
+    let decision = if mode == "pipeline" {
+        if duplicate || sum != total || sum != due {
+            " review"
+        } else {
+            " accept"
+        }
+    } else {
+        ""
+    };
     Some(format!(
-        "{run} {stage} {ticket} {identity} {} {sum} {} {} {}",
+        "{run} {stage} {ticket} {identity} {} {sum} {} {} {}{decision}",
         items.len(),
         u8::from(sum != total),
         u8::from(sum != due),
@@ -92,6 +101,15 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn decision_is_bound_to_the_request() {
+        for (due, decision) in [("0.60", "accept"), ("0.59", "review")] {
+            let input = format!("r s ticket fork pipeline 0.60 {due} a=0.10 b=0.20 c=0.30");
+            assert!(analyze(&input, "fork").unwrap().ends_with(decision));
+            assert!(analyze(&input, "other").is_none());
+        }
+    }
 
     #[test]
     fn exact_and_reject_unsupported_amounts() {
