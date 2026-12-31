@@ -56,3 +56,26 @@ an ARM engine, require the following on real hardware.
 See the kernel's [KVM API](https://docs.kernel.org/virt/kvm/api.html),
 [ARM64 boot protocol](https://docs.kernel.org/arch/arm64/booting.html)
 and [GICv3 state ordering](https://docs.kernel.org/virt/kvm/devices/arm-vgic-v3.html).
+
+## Reproducible qualification record
+
+First run the [device-free fixture checks](../tools/arm64/README.md).
+For A1 use a clean checkout on an authorized Linux ARM64 KVM host.
+Record whether the machine is bare metal or a VM with nested virtualization
+from independent host inventory. The script records your declaration.
+Use `bash tools/arm64/qualify.sh native` for bare metal or replace
+`native` with `nested` for a VM. Capture stdout, stderr and the exit code.
+This adds `--gicv3` to the probe to require a real, disposable VGICv3
+device after vCPU initialization. It leaves guest memory unmapped.
+Check CPU, kernel, page size, commit, binary digest and cleanup in the
+record. A zero exit qualifies initialization only. GIC programming, interrupt
+delivery, timer behavior and native guest execution need separate tests.
+
+For A2 require serial output and a boot ID from the pinned Image, agent
+protocol v1 ping on vsock 1024, then `/bin/busybox cat /sample` with exit 0
+and the exact line `NanoVM ARM64 fixture v1`. Record monotonic offsets for
+VM start, agent readiness and first result. Stop on a timeout or mismatch.
+For A3 also time snapshot creation, first restore and each subsequent
+restore separately. Complete the isolation checks above before A4. Report
+trial counts, failures, peak memory and cleanup time alongside percentiles.
+Repeat on a native host before publishing any performance or support claim.

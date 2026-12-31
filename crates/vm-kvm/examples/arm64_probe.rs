@@ -1,5 +1,5 @@
 //! Explicit, allocation-only Linux AArch64 KVM probe. See docs/arm64-kvm.md.
-//! No guest RAM, kernel, register payload, device setup or KVM_RUN.
+//! No guest RAM, kernel, register payload, device register setup or KVM_RUN.
 
 use clap::Parser;
 use std::process::ExitCode;
@@ -14,14 +14,20 @@ struct Options {
     /// Initialize one temporary vCPU on this authorized host.
     #[arg(long, required = true)]
     probe: bool,
+    /// Also require creation of a temporary in-kernel GICv3 device.
+    #[arg(long)]
+    gicv3: bool,
 }
 
 fn main() -> ExitCode {
-    let Options { probe: true } = Options::parse() else {
+    let Options { probe: true, gicv3 } = Options::parse() else {
         return ExitCode::from(2);
     };
-    match probe() {
+    match probe(gicv3) {
         Ok(target) => {
+            if gicv3 {
+                println!("Created and released ARM VGICv3. Interrupt delivery untested.");
+            }
             println!("Linux ARM64 KVM API 12, initialized vCPU target {target}, resources released. No guest boot or snapshot tested.");
             ExitCode::SUCCESS
         }
@@ -33,7 +39,7 @@ fn main() -> ExitCode {
 }
 
 #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-fn probe() -> Result<u32, String> {
+fn probe(_gicv3: bool) -> Result<u32, String> {
     Err("Use a native Linux ARM64 build on an authorized Linux ARM64 host.".into())
 }
 
@@ -52,7 +58,7 @@ fn requirements(api: i32, one_reg: bool, psci: bool) -> Result<(), String> {
 }
 
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-fn probe() -> Result<u32, String> {
+fn probe(gicv3: bool) -> Result<u32, String> {
     use kvm_bindings::{kvm_vcpu_init, KVM_ARM_VCPU_PSCI_0_2};
     use kvm_ioctls::{Cap, Kvm};
 
@@ -74,6 +80,17 @@ fn probe() -> Result<u32, String> {
         .map_err(|e| format!("KVM_CREATE_VCPU failed. {e}"))?;
     cpu.vcpu_init(&init)
         .map_err(|e| format!("KVM_ARM_VCPU_INIT failed. {e}"))?;
+    if gicv3 {
+        use kvm_bindings::{kvm_create_device, kvm_device_type_KVM_DEV_TYPE_ARM_VGIC_V3};
+        // Request an actual device FD. TEST mode does not return an owned FD.
+        let _gic = vm
+            .create_device(&mut kvm_create_device {
+                type_: kvm_device_type_KVM_DEV_TYPE_ARM_VGIC_V3,
+                fd: 0,
+                flags: 0,
+            })
+            .map_err(|e| format!("KVM_CREATE_DEVICE ARM VGICv3 failed. {e}"))?;
+    }
     Ok(init.target)
 }
 
@@ -84,6 +101,17 @@ mod tests {
     #[test]
     fn explicit_opt_in_only() {
         assert!(Options::try_parse_from(["arm64_probe"]).is_err());
+        assert!(Options::try_parse_from(["arm64_probe", "--gicv3"]).is_err());
+        assert!(
+            Options::try_parse_from(["arm64_probe", "--probe", "--gicv3"])
+                .unwrap()
+                .gicv3
+        );
+        assert!(
+            !Options::try_parse_from(["arm64_probe", "--probe"])
+                .unwrap()
+                .gicv3
+        );
         assert!(Options::try_parse_from(["--probe"]).is_err());
         assert!(Options::try_parse_from(["arm64_probe", "--probe", "extra"]).is_err());
         assert!(
@@ -110,6 +138,6 @@ mod tests {
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
     #[test]
     fn reject_other_targets_even_if_kvm_exists() {
-        assert!(probe().unwrap_err().contains("native Linux ARM64"));
+        assert!(probe(true).unwrap_err().contains("native Linux ARM64"));
     }
 }
