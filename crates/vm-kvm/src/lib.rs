@@ -82,7 +82,7 @@ use linux_loader::loader::bootparam::{boot_params, setup_header};
 #[cfg(feature = "kvm")]
 use linux_loader::loader::{load_cmdline, BzImage, KernelLoader};
 #[cfg(feature = "kvm")]
-use snapshot::{BackingFileHeader, Manifest, BACKING_HDR_LEN, MEMORY_DATA_OFFSET};
+use snapshot::{Architecture, BackingFileHeader, Manifest, BACKING_HDR_LEN, MEMORY_DATA_OFFSET};
 #[cfg(feature = "kvm")]
 use vm_memory::mmap::MmapRegion;
 #[cfg(feature = "kvm")]
@@ -244,7 +244,31 @@ fn hard_link_or_copy(src: &Path, dst: &Path) -> std::io::Result<()> {
 }
 
 #[cfg(feature = "kvm")]
+fn validate_platform(manifest: &Manifest) -> VmResult<()> {
+    let arch = manifest
+        .guest_architecture()
+        .map_err(|e| VmError::Backend(format!("snapshot platform: {e}")))?;
+    if arch != Architecture::X86_64 {
+        return Err(VmError::Unsupported(
+            "x86_64 KVM cannot restore a foreign snapshot architecture",
+        ));
+    }
+    if manifest.vcpu_count != 1
+        || manifest.page_size != PAGE_SIZE as u32
+        || manifest.memory_bytes == 0
+        || !manifest.memory_bytes.is_multiple_of(PAGE_SIZE)
+        || manifest.memory_bytes > isize::MAX as u64
+    {
+        return Err(VmError::Unsupported(
+            "incompatible x86_64 snapshot geometry",
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(feature = "kvm")]
 fn validate_adoptable_snapshot(dir: &Path, manifest: &Manifest) -> VmResult<()> {
+    validate_platform(manifest)?;
     let mut backing = File::open(manifest.backing_file_path(dir))
         .map_err(|e| VmError::Backend(format!("vm-kvm: adopt: open memory backing: {e}")))?;
     let mut bytes = [0_u8; BACKING_HDR_LEN];
@@ -2558,7 +2582,8 @@ impl Hypervisor for KvmHypervisor {
                 std::fs::create_dir_all(&dir)
                     .map_err(|e| VmError::Backend(format!("vm-kvm: create snapshot dir: {e}")))?;
                 let mut manifest =
-                    Manifest::new(snap_id.0, mem_bytes, PAGE_SIZE as u32, vm.config.vcpus);
+                    Manifest::new(snap_id.0, mem_bytes, PAGE_SIZE as u32, vm.config.vcpus)
+                        .with_architecture(Architecture::X86_64);
                 manifest.created_at_unix_ms = now_unix_ms();
                 manifest.kernel_cmdline = cmdline.clone();
                 manifest
@@ -2693,6 +2718,16 @@ impl Hypervisor for KvmHypervisor {
         };
         let manifest = Manifest::read_from_dir(&dir)
             .map_err(|e| VmError::Backend(format!("vm-kvm: read snapshot manifest: {e}")))?;
+        validate_platform(&manifest)?;
+        if manifest.snapshot_id != snap.0
+            || manifest.memory_bytes != meta.memory_bytes
+            || manifest.page_size != meta.page_size
+            || manifest.vcpu_count != meta.vcpu_count
+        {
+            return Err(VmError::Backend(
+                "snapshot identity or geometry changed after registration".into(),
+            ));
+        }
         // Reconstruct the VM and resume it from the captured rip.
         let mut config = source_config;
         config.vcpus = meta.vcpu_count;
@@ -4321,6 +4356,26 @@ mod tests {
             std::fs::metadata(&target).expect("target metadata").ino()
         );
         std::fs::remove_dir_all(root).expect("remove test directory");
+    }
+
+    #[test]
+    #[cfg(all(feature = "kvm", unix))]
+    fn reject_foreign_state_before_touching_backing_files() {
+        let legacy = Manifest::new(7, 4096, 4096, 1);
+        validate_platform(&legacy).unwrap();
+        validate_platform(&legacy.clone().with_architecture(Architecture::X86_64)).unwrap();
+        let foreign = legacy.clone().with_architecture(Architecture::Aarch64);
+        let err = validate_adoptable_snapshot(Path::new("no-backing-file"), &foreign).unwrap_err();
+        assert!(err.to_string().contains("foreign snapshot architecture"));
+        for (size, page, cpus) in [
+            (0, 4096, 1),
+            (4097, 4096, 1),
+            (65536, 65536, 1),
+            (4096, 4096, 2),
+            (1 << 63, 4096, 1),
+        ] {
+            assert!(validate_platform(&Manifest::new(7, size, page, cpus)).is_err());
+        }
     }
 
     #[test]

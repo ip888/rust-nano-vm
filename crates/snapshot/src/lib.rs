@@ -75,13 +75,54 @@ pub const MEMORY_DATA_OFFSET: u64 = 4096;
 // Manifest (manifest.json)
 // ---------------------------------------------------------------------------
 
+/// Guest ISA for KVM machine state. Independent of the reader's build target.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Architecture {
+    /// Legacy x86 boot protocol, CPUID, irqchip, PIT and clock.
+    X86_64,
+    /// ARM Linux Image, PSCI, GICv3 and architectural timer.
+    Aarch64,
+}
+
+impl Architecture {
+    // Legacy readers ignore new JSON fields. Give ARM a distinct manifest
+    // version so even those readers reject it. The memory header stays v1.
+    fn manifest_version(self) -> u32 {
+        match self {
+            Self::X86_64 => FORMAT_VERSION,
+            Self::Aarch64 => 2,
+        }
+    }
+}
+
+// Only absence implies legacy. Explicit null must never select a fallback.
+fn present<'de, T: Deserialize<'de>, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<T>, D::Error> {
+    T::deserialize(d).map(Some)
+}
+
 /// Top-level per-snapshot metadata. Serialized as JSON so it's
 /// human-inspectable and trivially introspectable by operators via `cat`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Manifest {
-    /// Schema version. Must equal [`FORMAT_VERSION`] when the reader loads
-    /// a manifest; otherwise [`SnapshotError::VersionMismatch`].
+    /// Manifest schema, checked together with the architecture.
     pub format_version: u32,
+    /// Guest ISA. Absent on legacy and metadata-only manifests.
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub architecture: Option<Architecture>,
+    /// Version of the architecture's boot, CPU and device state contract.
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub platform_version: Option<u32>,
     /// Opaque snapshot id, matches `SnapshotId(u64)` in vm-core.
     pub snapshot_id: u64,
     /// Milliseconds since the UNIX epoch at which the snapshot was taken.
@@ -130,6 +171,8 @@ impl Manifest {
     pub fn new(snapshot_id: u64, memory_bytes: u64, page_size: u32, vcpu_count: u32) -> Self {
         Self {
             format_version: FORMAT_VERSION,
+            architecture: None,
+            platform_version: None,
             snapshot_id,
             created_at_unix_ms: 0,
             memory_bytes,
@@ -143,16 +186,37 @@ impl Manifest {
         }
     }
 
+    /// Tag a newly captured KVM manifest before signing or persisting it.
+    pub fn with_architecture(mut self, arch: Architecture) -> Self {
+        self.format_version = arch.manifest_version();
+        self.architecture = Some(arch);
+        self.platform_version = Some(1);
+        self
+    }
+
+    /// Resolve the platform without opening state files or mapping RAM.
+    /// Only an untagged v1 manifest may use the historical x86 layout.
+    pub fn guest_architecture(&self) -> Result<Architecture, SnapshotError> {
+        let arch = match (self.architecture, self.platform_version) {
+            (None, None) => Architecture::X86_64,
+            (Some(arch), Some(1)) => arch,
+            _ => return Err(SnapshotError::InvalidPlatform),
+        };
+        let expected = arch.manifest_version();
+        if self.format_version != expected {
+            return Err(SnapshotError::VersionMismatch {
+                found: self.format_version,
+                expected,
+            });
+        }
+        Ok(arch)
+    }
+
     /// Decode from a JSON byte slice. Rejects files whose `format_version`
     /// we don't understand.
     pub fn from_json(bytes: &[u8]) -> Result<Self, SnapshotError> {
         let parsed: Self = serde_json::from_slice(bytes)?;
-        if parsed.format_version != FORMAT_VERSION {
-            return Err(SnapshotError::VersionMismatch {
-                found: parsed.format_version,
-                expected: FORMAT_VERSION,
-            });
-        }
+        parsed.guest_architecture()?;
         Ok(parsed)
     }
 
@@ -160,6 +224,7 @@ impl Manifest {
     /// readable. If you need compact output, use `serde_json::to_vec`
     /// directly.
     pub fn to_json_pretty(&self) -> Result<Vec<u8>, SnapshotError> {
+        self.guest_architecture()?;
         Ok(serde_json::to_vec_pretty(self)?)
     }
 
@@ -443,6 +508,9 @@ pub enum SnapshotError {
         /// Magic bytes we found.
         found: [u8; 8],
     },
+    /// Missing, partial or unknown architecture state version.
+    #[error("incomplete or unsupported snapshot platform")]
+    InvalidPlatform,
     /// Manifest or backing file advertises a format version this reader
     /// doesn't understand.
     #[error("snapshot format version mismatch: found {found}, expected {expected}")]
@@ -525,6 +593,58 @@ pub enum SnapshotError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_bytes_are_stable_and_x86_only() {
+        let legacy = br#"{"format_version":1,"snapshot_id":7,"created_at_unix_ms":0,"memory_bytes":4096,"page_size":4096,"vcpu_count":1,"kernel_cmdline":"","backing_file":"memory.cow","labels":{}}"#;
+        let m = Manifest::from_json(legacy).unwrap();
+        assert_eq!(m.guest_architecture().unwrap(), Architecture::X86_64);
+        // Includes the exact compact serialization used to verify old signatures.
+        assert_eq!(serde_json::to_vec(&m).unwrap(), legacy);
+    }
+
+    #[test]
+    fn platform_round_trip_and_old_reader_barrier() {
+        for (arch, name, version) in [
+            (Architecture::X86_64, "x86_64", 1),
+            (Architecture::Aarch64, "aarch64", 2),
+        ] {
+            let m = Manifest::new(7, 4096, 4096, 1).with_architecture(arch);
+            let wire = m.to_json_pretty().unwrap();
+            assert_eq!(serde_json::to_value(&m).unwrap()["architecture"], name);
+            assert_eq!(m.format_version, version);
+            assert_eq!(
+                Manifest::from_json(&wire)
+                    .unwrap()
+                    .guest_architecture()
+                    .unwrap(),
+                arch
+            );
+        }
+    }
+
+    #[test]
+    fn partial_unknown_or_inconsistent_tags_are_never_legacy() {
+        let m = Manifest::new(7, 4096, 4096, 1);
+        for extra in [
+            r#""architecture":null"#,
+            r#""platform_version":null"#,
+            r#""architecture":"aarch64""#,
+            r#""platform_version":1"#,
+            r#""architecture":"aarch64","platform_version":1"#,
+            r#""architecture":"mips","platform_version":1"#,
+            r#""architecture":"x86_64","platform_version":2"#,
+            r#""architecture":"x86_64","architecture":"aarch64","platform_version":1"#,
+        ] {
+            let mut json = serde_json::to_string(&m).unwrap();
+            json.insert_str(1, &format!("{extra},"));
+            assert!(Manifest::from_json(json.as_bytes()).is_err(), "{extra}");
+        }
+        let mut bad = m;
+        bad.format_version = 2;
+        assert!(bad.to_json_pretty().is_err());
+        assert!(Manifest::from_json(&serde_json::to_vec(&bad).unwrap()).is_err());
+    }
 
     // ---- Manifest ------------------------------------------------------
 
