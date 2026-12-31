@@ -43,6 +43,7 @@
 // budget once the schema has a couple-dozen entries.
 #![recursion_limit = "256"]
 
+pub mod admin_rate_limit;
 mod api;
 mod audit;
 #[cfg(feature = "audit-sink")]
@@ -70,6 +71,7 @@ mod time;
 pub mod vm_runtime_cap;
 pub mod warm_pool;
 
+pub use admin_rate_limit::AdminRateLimit;
 pub use api::{openapi_spec, VmConfigDefaults};
 pub use audit::AuditLog;
 pub use auth::{ApiTokens, IssuedToken, OrgId, Role, RuntimeTokenInfo, TokenId};

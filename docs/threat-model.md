@@ -758,9 +758,16 @@ block; "Low" is hygiene.
   revealing whether the caller targeted the right route. A generic
   "not found" body across every resource would close the oracle; worth
   doing when we rework error shapes.
-- **G13 — No rate limiting on `POST /v1/keys`.** An `Admin` role for
-  one org can mint tokens as fast as they like. The audit log catches
-  it; still, a per-org leaky bucket would be cheap defence in depth.
+- **G13 — Administrative write limits.** Each control-plane process
+  shares a token bucket per organization across key issuance and
+  revocation. Both operations check the administrator role first.
+  The default sustained rate is one write per second. The default
+  burst is the greater of five or the rate rounded up. Configure
+  `NANOVM_ADMIN_RPS` and `NANOVM_ADMIN_BURST` explicitly for other
+  workloads. Setting either to zero disables this limit. Use a shared
+  limiter for fleet-wide enforcement. Excess requests receive HTTP 429,
+  `admin_rate_limited` and a `Retry-After` delay in seconds.
+  Rejections still generate audit events. Size the audit sink separately.
 - **G14 — The audit log is append-only to a local file but has no
   hash-chain.** A local root can rewrite history. Streaming to the
   configured HTTP sink (already supported) in parallel closes this

@@ -962,6 +962,12 @@ pub fn openapi_spec() -> Value {
                     "summary": "Issue a new runtime API key for the caller's org",
                     "description": "Mints a fresh bearer token bound to the caller's org. The plaintext `token` is returned ONCE on creation and never again — clients MUST persist it. The token authenticates immediately against the same control plane.",
                     "responses": {
+                        "429": {
+                            "description": "Organization key write budget exhausted (admin_rate_limited)",
+                            "headers": {
+                                "Retry-After": { "schema": { "type": "integer", "minimum": 1 }, "description": "Seconds before another attempt" }
+                            }
+                        },
                         "201": {
                             "description": "New bearer token plus public id",
                             "content": {
@@ -982,6 +988,12 @@ pub fn openapi_spec() -> Value {
                         "schema": { "type": "string" }
                     }],
                     "responses": {
+                        "429": {
+                            "description": "Organization key write budget exhausted (admin_rate_limited)",
+                            "headers": {
+                                "Retry-After": { "schema": { "type": "integer", "minimum": 1 }, "description": "Seconds before another attempt" }
+                            }
+                        },
                         "204": { "description": "Key revoked" },
                         "404": { "description": "Key id not found or not owned by caller" }
                     }

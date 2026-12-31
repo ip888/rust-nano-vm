@@ -941,6 +941,18 @@
               }
             },
             "description": "New bearer token plus public id"
+          },
+          "429": {
+            "description": "Organization key write budget exhausted (admin_rate_limited)",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds before another attempt",
+                "schema": {
+                  "minimum": 1,
+                  "type": "integer"
+                }
+              }
+            }
           }
         },
         "summary": "Issue a new runtime API key for the caller's org"
@@ -965,6 +977,18 @@
           },
           "404": {
             "description": "Key id not found or not owned by caller"
+          },
+          "429": {
+            "description": "Organization key write budget exhausted (admin_rate_limited)",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds before another attempt",
+                "schema": {
+                  "minimum": 1,
+                  "type": "integer"
+                }
+              }
+            }
           }
         },
         "summary": "Revoke a runtime API key"
