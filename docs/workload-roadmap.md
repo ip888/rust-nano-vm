@@ -52,6 +52,47 @@ private; do not expose an unauthenticated API. Document exact versions and
 commands and publish sanitized evidence distinguishing client tests from
 actual remote KVM execution. No claim of remote acceptance until proven.
 
+### P0 — Linux ARM64 KVM (active core runtime priority)
+
+Owner decision, 2026-12-30: raise Linux ARM64 KVM from deferred P2 to an
+active P0 engineering track. Start immediately from the merged
+[capability probe #524](https://github.com/ip888/rust-nano-vm/pull/524) and
+[ARM64 acceptance plan](arm64-kvm.md); do not wait for the public hosted
+demo, native macOS/Windows backends, or a hardware purchase. Finish the
+already-in-progress remote client acceptance separately; protect the verified
+x86-64 KVM path and urgent release/security fixes. Keep Document Pipeline
+work and its resources separate.
+
+- **A0 (now):** separate architecture-specific KVM boot and machine-state
+  paths behind the existing Rust Hypervisor contract; pin AArch64 fixtures,
+  build native ARM64 artifacts, add pure boot-layout/device-tree and
+  manifest compatibility tests on CI, keep x86 regression tests green.
+- **A1:** establish an authorized ARM64 KVM test host and run the existing
+  opt-in probe. A Mac with Apple Silicon may build/test Linux ARM64 code in
+  a Linux VM; actual nested KVM requires a host that reports nested
+  virtualization support, an appropriate macOS/VM backend, and working
+  read/write /dev/kvm in the Linux guest. Apple documents M3 and later
+  support; M1/M2 must not be assumed to provide nested KVM. Check host
+  capability, Linux ARM64 kernel and positive vCPU initialization. Record
+  nested vs native environment. If unavailable, continue build/unit tests
+  while arranging approved native ARM64 KVM hardware. No paid cloud
+  provisioning, host security changes, or privileged access without owner
+  approval. An ordinary ARM64 CI runner alone is not hardware acceptance.
+- **A2:** boot one real AArch64 Linux guest with the documented boot protocol,
+  GICv3, PSCI, timer and agent handshake. Use one small trusted workload
+  and verify its output.
+- **A3:** implement architecture-tagged snapshot/restore including CPU
+  registers, interrupt controller, timers, memory and device state;
+  reject cross-architecture and incompatible manifests. Restore three real
+  clones with distinct identities, independent writes and verified results;
+  test failures, teardown, memory bounds and clock/entropy behavior.
+- **A4:** real-hardware acceptance, including a native ARM64 KVM host for
+  release evidence; repeat real x86 acceptance. Publish measured results
+  with exact commit, CPU, kernel, nested/native status and reproducible
+  commands. Only then expose real ARM64 KVM as supported in Quick Start.
+  Nested results do not establish native server performance; mock and
+  compilation checks are never represented as boot/restore success.
+
 ### P1 — Project-operated public interactive demo (no user server required)
 
 Plan a browser-based trial on a separately operated, isolated Linux x86-64
@@ -76,12 +117,12 @@ public exposure. Display actual measured results and limits, never mock
 output as proof; when no runner is configured or available, show that state
 and link to the verified Linux guide and measured evidence.
 
-### P2 — Native hypervisor support
+### P2 — Native macOS and Windows hypervisor support
 
 Research and stage independent backend implementations for Apple Silicon
 (macOS Virtualization.framework / Hypervisor.framework as applicable),
-Windows (Windows Hypervisor Platform / Hyper-V as applicable) and Linux
-ARM64 KVM. Confirm hardware, OS and API capabilities ahead of implementation;
+Windows (Windows Hypervisor Platform / Hyper-V as applicable). Linux
+ARM64 KVM is the independent P0 track above. Confirm hardware, OS and API capabilities ahead of implementation;
 do not infer support from building an ARM binary or from nested virtualization
 alone. Define architecture-specific boot, CPU/device state, timers, memory
 and I/O restore contracts. Reuse the hypervisor interface without promising
@@ -145,7 +186,7 @@ batches by wall clock. Use [`nanovm analyze`](analyze.md) for sequential pairs.
   manifests by platform and digest. Apply layer order, whiteouts and launch
   settings. Reject unsafe paths, links, devices and oversized layers. Require
   two distinct real KVM workloads and regression tests for all five examples.
-- **ARM64 design (P2).** Specify Linux boot, device tree, interrupt
+- **ARM64 design and implementation (P0).** Specify Linux boot, device tree, interrupt
   controller, registers and timers. Build a snapshot per platform from a
   compatible artifact. Require real ARM64 KVM for same-host restore and
   mismatch tests.
