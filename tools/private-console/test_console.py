@@ -8,7 +8,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from console import Access, Local
-from preset import Trial, read
+from preset import CapacityError, Trial, read
 
 
 class Controls(unittest.TestCase):
@@ -112,10 +112,6 @@ class Controls(unittest.TestCase):
             self.trial.start.assert_not_called()
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class Capacity(unittest.TestCase):
     def test_slot_includes_worker_and_reports_reason(self):
         trial = Mock()
@@ -139,3 +135,19 @@ class Capacity(unittest.TestCase):
                 self.assertEqual(row["capacity"].get("reason"), reason)
                 self.assertEqual(row["capacity"]["slots"], int(reason is None))
         trial.start.assert_not_called()
+
+    def test_terminal_reason_survives_recovery(self):
+        for message, code in [("disk", "disk"), ("/private/example", "unknown")]:
+            trial = Trial(None)
+            with patch("preset.stage"), patch("preset.capacity", side_effect=CapacityError(message)):
+                trial.run()
+            access = Access(trial)
+            _, auth = access.post("/claim", access.code, "", "")
+            with patch("console.capacity", return_value={"available_mib": 4096}):
+                _, row = access.post("/status", auth["session"], auth["csrf"], "")
+            self.assertEqual(row["refusal"], code)
+            self.assertEqual(row["capacity"], {"slots": 0, "available_mib": 4096})
+
+
+if __name__ == "__main__":
+    unittest.main()

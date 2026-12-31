@@ -59,7 +59,9 @@ def duration(row, key):
 
 
 class CapacityError(Exception):
-    pass
+    @property
+    def reason(self):
+        return str(self) if str(self) in ("ram", "swap", "pressure", "disk") else "unknown"
 
 
 def capacity():
@@ -224,15 +226,16 @@ class Trial:
                     phase = "complete"
                 except InterruptedError:
                     phase = "cancelled"
-                except CapacityError:
+                except CapacityError as error:
+                    self.update(refusal=error.reason)
                     phase = "capacity"
                 except Exception:
                     phase = "failed"
                 finally:
                     self.update(phase="cleaning")
                     clean = finish(proc, unit)
-        except CapacityError:
-            self.update(phase="capacity", cleaned=True)
+        except CapacityError as error:
+            self.update(phase="capacity", refusal=error.reason, cleaned=True)
             return
         except Exception:
             clean = False

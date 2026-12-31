@@ -15,17 +15,17 @@ async function post(path, keepalive = false) {
 }
 function display(data) {
   const {phase, workers, cleaned} = data;
-  show(phase === "capacity" ? "Stopped for host capacity. Check pressure, RAM and disk in the terminal." :
-       phase === "blocked" ? "Stopped. Inspect the terminal and verify cleanup." :
-       cleaned ? "Trial " + phase + " · cleanup verified" : "Session · " + phase);
-  if (data.capacity) {
-    const c = data.capacity;
-    const reasons = {
+  const reasons = {
       ram: "Wait for at least 1606 MiB of available RAM.",
       swap: "Wait for at least 4096 MiB of free swap.",
       pressure: "Wait for full memory pressure avg10 below 1%.",
       disk: "The preset needs at least 2006 MiB free on /var/tmp."
-    };
+  };
+  show(phase === "capacity" ? "Trial stopped. " + (reasons[data.refusal] || "Check host capacity.") :
+       phase === "blocked" ? "Stopped. Inspect the terminal and verify cleanup." :
+       cleaned ? "Trial " + phase + " · cleanup verified" : "Session · " + phase);
+  if (data.capacity) {
+    const c = data.capacity;
     byId("capacity").textContent = c.available_mib === undefined
       ? reasons[c.reason] || "Host capacity unavailable. Check RAM, swap, disk and pressure."
       : (c.slots ? "Ready for one trial · " : "No free slots · ") + c.available_mib + " MiB available · Memory pressure " + c.full_avg10 + "%";
