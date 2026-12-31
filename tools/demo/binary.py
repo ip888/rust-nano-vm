@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Pack or locally verify a trusted static Linux amd64 service or worker."""
+"""Pack or locally verify a trusted Linux amd64 service or worker."""
 import argparse
 import json
 import os
@@ -177,6 +177,7 @@ def main():
     parser.add_argument("output", type=Path, help="fresh private directory")
     parser.add_argument("--busybox", type=Path, required=True)
     parser.add_argument("--agent", type=Path, required=True)
+    parser.add_argument("--runtime-dir", type=Path, help="opt into pinned Debian amd64 dynamic ELF libraries")
     parser.add_argument("--kernel", type=Path)
     parser.add_argument("--bin-dir", type=Path, default=Path("target/debug"))
     parser.add_argument("--forks", type=int, choices=range(1, 9), default=3)
@@ -194,13 +195,13 @@ def main():
         parser.error("use an unprivileged Linux account")
     initial = oom_count()
     start = now()
-    cfg = pack(args.manifest, args.agent, args.busybox, args.output)
+    cfg = pack(args.manifest, args.agent, args.busybox, args.output, args.runtime_dir)
     args.archive = args.output / "guest.cpio.gz"
     print(f"pack_us={now()-start} sha256={digest(args.archive)}", flush=True)
     if args.action == "pack":
         return
     require(not args.demo or (args.demo == "go") == ("guest_port" in cfg), "wrong demo protocol")
-    args.app = "static"
+    args.app = "dynamic" if args.runtime_dir else "static"
     args.fork_clock = True
     args.server = args.bin_dir / "nanovm-control-plane"
     args.worker = args.bin_dir / "nanovm-vmm-child"
@@ -221,7 +222,7 @@ def main():
     run_private(args, cfg["memory_mib"], "initramfs", run, initial)
     if args.compare:
         with (args.output / "trials.json").open("x") as out:
-            json.dump({"workload": args.demo + " static fixture, two operations",
+            json.dump({"workload": args.demo + (" dynamic" if args.runtime_dir else " static") + " fixture, two operations",
                            "baseline": "fresh KVM boot from identical archive", "trials": trials}, out, indent=2)
 
 
