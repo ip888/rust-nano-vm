@@ -1,0 +1,93 @@
+from concurrent.futures import CancelledError
+from dataclasses import replace
+import threading
+import unittest
+from unittest.mock import Mock
+
+from admission import Admission, Busy, Host
+
+
+class Limits(unittest.TestCase):
+    def setUp(self):
+        self.t = 1
+        self.host = Host(3500, 5000, 3300, 0.1, 3)
+        self.gate = Admission({"small": 192, "big": 384}, 2, 512, lambda: self.host,
+                              clock=lambda: self.t)
+        self.cancel = threading.Event()
+
+    def reserve(self, name="small", wait=False):
+        return self.gate.reserve(name, 10, self.cancel, wait=wait)
+
+    def test_reservations_and_cleanup(self):
+        self.assertEqual(self.gate.status("small")["available_slots"], 2)
+        with self.reserve():
+            with self.assertRaises(Busy) as busy, self.reserve("big"):
+                self.fail()
+            self.assertTrue(busy.exception.status["retryable"])
+            self.assertEqual(busy.exception.status["reason"], "budget")
+            with self.reserve():
+                self.assertEqual(self.gate.status("small")["available_slots"], 0)
+        self.assertEqual(self.gate.used, 0)
+
+    def test_observed_peak_never_discounts_ram(self):
+        for mib in (80, None, 210, 190):
+            self.gate.observe("small", mib)
+        status = self.gate.status("small")
+        self.assertEqual((status["observed_peak_mib"], status["next_mib"]), (210, 274))
+        self.assertEqual(status["available_slots"], 1)
+        self.assertEqual(self.gate.status("big")["next_mib"], 448)
+
+    def test_atomic_last_slot(self):
+        ready = threading.Event()
+        release = threading.Event()
+        def occupy():
+            with self.reserve("big"):
+                ready.set()
+                release.wait(3)
+        thread = threading.Thread(target=occupy)
+        thread.start()
+        try:
+            self.assertTrue(ready.wait(2))
+            with self.assertRaises(Busy), self.reserve():
+                self.fail()
+        finally:
+            release.set()
+            thread.join()
+        self.assertEqual(self.gate.active, 0)
+
+    def test_pressure_requires_cooldown(self):
+        for self.t, psi, expected in [(1, 1, 0), (2, 0.5, 0), (3, 0.6, 0),
+                                      (4, 0.1, 0), (5, 0, 0), (6, 0.3, 2)]:
+            self.host = replace(self.host, memory_full_avg10=psi)
+            self.assertEqual(self.gate.status("small")["available_slots"], expected)
+
+    def test_backpressure_preserves_deadline(self):
+        self.host = replace(self.host, disk_free_mib=1800)
+        self.cancel.wait = Mock(side_effect=lambda _: setattr(self, "t", 11))
+        with self.assertRaises(Busy) as error, self.reserve(wait=True):
+            self.fail()
+        self.assertEqual(error.exception.status["reason"], "disk")
+        self.assertEqual(self.gate.deferrals, 1)
+        self.assertEqual(self.gate.used, 0)
+
+    def test_failure_and_cancel(self):
+        with self.assertRaises(OSError), self.reserve():
+            raise OSError("launch failed")
+        self.cancel.set()
+        with self.assertRaises(CancelledError), self.reserve():
+            self.fail()
+        self.assertEqual(self.gate.active, 0)
+
+    def test_reserve_and_oom(self):
+        self.host = replace(self.host, available_mib=1500)
+        self.assertEqual(self.gate.status("small")["reason"], "ram")
+        self.host = replace(self.host, available_mib=4000, swap_free_mib=4095)
+        self.assertEqual(self.gate.status("small")["reason"], "pressure")
+        self.host = replace(self.host, oom_kills=4)
+        with self.assertRaises(RuntimeError):
+            self.gate.status("small")
+
+    def test_invalid_config(self):
+        for workers, mib in [(True, 512), (8, 1024), (2, False), (1, -100)]:
+            with self.assertRaises(ValueError):
+                Admission({"small": 192}, workers, mib, lambda: self.host)
