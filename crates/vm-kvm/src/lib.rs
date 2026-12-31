@@ -3624,24 +3624,20 @@ mod tests {
     #[test]
     #[cfg(all(feature = "kvm", unix))]
     fn restore_rechecks_page_size_and_length_before_mapping() {
-        let dir = std::env::temp_dir().join(format!(
-            "nvm-geometry-{}-{}",
-            std::process::id(),
-            VmId::next()
-        ));
-        std::fs::create_dir(&dir).unwrap();
+        let scratch = vmm_sys_util::tempdir::TempDir::new().unwrap();
+        let dir = scratch.as_path();
         let m = Manifest::new(1, 65536, 4096, 1);
-        let file = m.backing_file_path(&dir);
+        let file = m.backing_file_path(dir);
         for (size, pages, expected) in [(65536, 1, "disagrees"), (4096, 16, "truncated")] {
             std::fs::write(
                 &file,
                 BackingFileHeader::new(size, pages).unwrap().to_bytes(),
             )
             .unwrap();
-            let err = cow_guest_memory(&dir, &m).unwrap_err();
+            let err = cow_guest_memory(dir, &m).unwrap_err();
             assert!(err.to_string().contains(expected), "{err}");
         }
-        std::fs::remove_dir_all(dir).unwrap();
+        scratch.remove().unwrap();
     }
 
     #[test]
