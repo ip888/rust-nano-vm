@@ -12,6 +12,7 @@ from concurrent.futures import CancelledError
 from pathlib import Path
 from urllib.error import HTTPError
 
+from admission import Admission, Busy, Host, worker_peak
 from binary import check_row, now, wait
 from mixed_queue import Retryable, execute, load_jobs
 from recovery import read
@@ -117,8 +118,15 @@ class Fleet:
         self.forks = self.active = self.peak = 0
         self.quota_refusals = 0
         self.resume_at = 0.0
+        self.gate = getattr(args, "gate", None)
 
     def prepare(self, lang, cancel):
+        if not self.gate:
+            return self._prepare(lang, cancel)
+        with self.gate.reserve(lang, time.monotonic() + 45, cancel):
+            return self._prepare(lang, cancel)
+
+    def _prepare(self, lang, cancel):
         headroom(self.args.output, MIB[lang])
         require(oom_count() == self.initial, "host OOM")
         start = now()
@@ -142,6 +150,8 @@ class Fleet:
             before = now()
             self.snapshots[lang] = self.api(f"/vms/{vm}/snapshot", "POST")["id"]
             self.setup[lang] = dict(parent_ready_us=ready-start, snapshot_us=now()-before)
+            if self.gate:
+                self.gate.observe(lang, worker_peak(vm))
         finally:
             self.api(f"/vms/{vm}", "DELETE")
 
@@ -176,7 +186,14 @@ class Fleet:
 
     def fork(self, api, job, deadline, cancel):
         snap = self.snapshots[job["template"]]
-        self.admit(deadline, cancel)
+        # The unbudgeted path waits here. Budgeted calls wait before
+        # reserving, and never sleep on quota with a slot held.
+        if not self.gate:
+            self.admit(deadline, cancel)
+        else:
+            with self.lock:
+                if self.resume_at > time.monotonic():
+                    raise Retryable(job["id"])
         start = now()
         try:
             vm = api(f"/snapshots/{snap}/fork", "POST")["vm"]["id"]
@@ -197,6 +214,20 @@ class Fleet:
         return vm, start, now() - start
 
     def invoke(self, job, attempt, deadline, cancel):
+        if not self.gate:
+            return self._invoke(job, attempt, deadline, cancel)
+        if job["template"] in self.snapshots:
+            self.admit(deadline, cancel)
+        # Bound admission separately so saturation is returned to the queue
+        # before its outer execution watchdog. Preserve the original deadline.
+        now_s = time.monotonic()
+        admit_by = min(now_s + 5, now_s + (deadline - now_s) / 2)
+        with self.gate.reserve(job["template"], admit_by, cancel, wait=True) as delay:
+            row = self._invoke(job, attempt, deadline, cancel)
+            row["admission_us"] = delay
+            return row
+
+    def _invoke(self, job, attempt, deadline, cancel):
         lang = job["template"]
         warm = lang in self.snapshots
 
@@ -242,6 +273,8 @@ class Fleet:
                     raise Retryable(job["id"]) from exc
                 raise
             sample["first_result_us"] = now()-start
+            if self.gate:
+                self.gate.observe(lang, worker_peak(vm))
             with self.lock:
                 if lang in ("go", "rust"):
                     seed = self.seeds.get(lang, row["seed"])
@@ -288,6 +321,9 @@ def run(args, jobs, templates, initial):
             api(f"/snapshots/{snap}", "DELETE")
         require(not api("/vms")["vms"] and not api("/snapshots")["snapshots"], "inventory leak")
         require(fleet.active == 0 and len(fleet.ids) == fleet.forks, "missing fork evidence")
+        if fleet.gate:
+            metrics.update(capacity={lang: fleet.gate.status(lang) for lang in templates},
+                           deferrals=fleet.gate.deferrals, peak_reserved_slots=fleet.gate.peak)
         metrics.update(forks=fleet.forks, quota_refusals=fleet.quota_refusals,
                        peak_observed_vms=fleet.peak,
                        snapshot_setup=fleet.setup)
@@ -312,6 +348,7 @@ def main():
     parser.add_argument("--workers", type=int, choices=(1, 2, 4), default=1)
     parser.add_argument("--timeout", type=int, choices=range(1, 301), default=30, metavar="SECONDS")
     parser.add_argument("--retries", type=int, choices=(0, 1), default=1)
+    parser.add_argument("--budget-mib", type=int, help="enable local KVM admission with this aggregate budget")
     parser.add_argument("--catalogues", type=Path, help="trusted local Python and Node archives plus JVM kernel")
     args = parser.parse_args()
     if os.geteuid() == 0 or not args.output.is_absolute():
@@ -326,13 +363,22 @@ def main():
     os.umask(0o077)
     args.output.mkdir(mode=0o700)
     initial = oom_count()
-    headroom(args.output, max(MIB[name] for name in names) * args.workers)
+    slots = args.workers
+    if args.budget_mib is not None:
+        if args.mode == "native" or not 1 <= args.budget_mib <= 65536:
+            parser.error("--budget-mib requires KVM and a budget of 1..65536 MiB")
+        args.gate = Admission(MIB, slots, args.budget_mib, lambda: Host.read(args.output))
+        for name in names:
+            state = args.gate.status(name)
+            if not state["available_slots"]:
+                raise Busy(state)
+    headroom(args.output, max(MIB[name] for name in names) * slots)
     begin = now()
     if args.mode != "native":
         bin_dir = args.runtime.absolute() / "bin"
         subprocess.run(["sha256sum", "-c", "SHA256SUMS"], cwd=bin_dir, check=True)
         subprocess.run([bin_dir / "nanovm", "doctor", "--memory-mib",
-                        str(max(MIB[name] for name in names) * args.workers),
+                        str(max(MIB[name] for name in names) * slots),
                         "--snapshot-dir", args.output], timeout=20, check=True)
         args.app, args.fork_clock = "mixed", True
         args.server = bin_dir / "nanovm-control-plane"
@@ -365,4 +411,8 @@ def main():
 
 if __name__ == "__main__":
     signal.signal(signal.SIGTERM, signal.default_int_handler)
-    main()
+    try:
+        main()
+    except Busy as error:
+        print(json.dumps(error.status))
+        raise SystemExit(75) from None

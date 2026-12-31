@@ -90,3 +90,32 @@ inventory during jobs. The samples do not establish CPU overlap.
 
 See the [Intel rc2 replay](mixed-intel-rc2/README.md) for 1, 2 and 4 worker
 measurements, raw timings and reproducible checks for both batch sizes.
+
+## Optional local admission budget
+
+Use `--budget-mib 512 --workers 4` with the warm or cold command above to
+let four dispatch threads share a 512 MiB worker reservation budget. With
+two 192 MiB templates and 64 MiB overhead per launch, at most two can run
+at once. Omit the budget for the original fixed-width comparison. The limit
+applies to one private runner. Keep the usual host guard and per-guest limits.
+
+A reservation covers launch through deletion. Its size is the larger of
+configured guest RAM and observed Linux worker peak RSS for that template,
+plus 64 MiB. The runner samples VmHWM before teardown when procfs allows
+it. Missing observations never reduce the configured reservation. Admission
+also subtracts open reservations from current available RAM and disk,
+conservatively counting some resources twice. It leaves at least 1350 MiB
+of RAM and 1750 MiB of snapshot disk in the admission calculation.
+Swap free below 4096 MiB or full memory PSI avg10 at or above 1% pauses
+new launches. Recovery requires readings at or below 0.5% at least two
+seconds apart and adequate swap. A changed OOM counter aborts the trial.
+
+Inspect `capacity`, `peak_reserved_slots`, `deferrals` and per-result
+`admission_us` in the summary. Slot counts are estimates at that instant.
+The initial check fails fast. The original host and cgroup preflight still checks
+the full requested width. After any quota wait, a worker waits up to five
+seconds or half the remaining deadline for capacity, whichever is shorter.
+If still saturated it fails with a final JSON line containing `status=BUSY`,
+`retryable=true`, the reason and `retry_after_ms` (exit 75). Wait at least
+that long and recheck host resources before starting a new synthetic run.
+Admission never acknowledges or persists documents on behalf of a caller.
