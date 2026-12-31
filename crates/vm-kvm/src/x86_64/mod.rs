@@ -95,7 +95,11 @@ pub(super) fn load_linux(
     // Optional initramfs: load high in guest RAM and tell the
     // kernel about it via the boot params' ramdisk fields.
     let initrd = match cfg.initrd.as_ref() {
-        Some(path) => Some(load_initrd(&boot_plan.guest_mem, path)?),
+        Some(path) => Some(load_initrd(
+            &boot_plan.guest_mem,
+            path,
+            kernel_load.kernel_end,
+        )?),
         None => None,
     };
     if let Some((addr, size)) = initrd {
@@ -363,6 +367,7 @@ fn add_e820_entry(params: &mut boot_params, addr: u64, size: u64, mem_type: u32)
 fn load_initrd(
     guest_mem: &GuestMemoryMmap,
     path: &std::path::Path,
+    kernel_end: u64,
 ) -> VmResult<(GuestAddress, usize)> {
     let file = std::fs::File::open(path)
         .map_err(|e| VmError::Backend(format!("read initrd {}: {e}", path.display())))?;
@@ -374,7 +379,7 @@ fn load_initrd(
             "vm-kvm: expected a regular initrd file".into(),
         ));
     }
-    copy_initrd(guest_mem, file, meta.len())
+    copy_initrd(guest_mem, file, meta.len(), kernel_end)
 }
 
 // The vCPU has not started. Abort boot on a short or growing image so a
@@ -383,6 +388,7 @@ fn copy_initrd(
     guest_mem: &GuestMemoryMmap,
     mut source: impl std::io::Read,
     length: u64,
+    kernel_end: u64,
 ) -> VmResult<(GuestAddress, usize)> {
     let size =
         usize::try_from(length).map_err(|_| VmError::Backend("initrd size overflow".into()))?;
@@ -395,9 +401,9 @@ fn copy_initrd(
         .checked_sub(size as u64)
         .ok_or_else(|| VmError::Backend("vm-kvm: initrd larger than guest memory".into()))?;
     let load_addr = raw & !(PAGE_SIZE - 1);
-    if load_addr < HIMEM_START {
+    if load_addr < kernel_end.max(HIMEM_START) {
         return Err(VmError::Backend(format!(
-            "vm-kvm: initrd ({size} bytes) leaves no room above himem {HIMEM_START:#x} \
+            "vm-kvm: initrd ({size} bytes) overlaps kernel ending at {kernel_end:#x} \
              in a {mem_end:#x}-byte guest",
         )));
     }
@@ -733,7 +739,7 @@ mod tests {
         }
         let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 8 << 20)]).unwrap();
         let bytes: Vec<_> = (0..=255u8).cycle().take(512 * 1024 + 31).collect();
-        let (addr, size) = copy_initrd(&mem, Limited(&bytes), bytes.len() as u64).unwrap();
+        let (addr, size) = copy_initrd(&mem, Limited(&bytes), bytes.len() as u64, 3 << 20).unwrap();
         assert_eq!(
             addr.raw_value(),
             ((8 << 20) - bytes.len() as u64) & !(PAGE_SIZE - 1)
@@ -745,10 +751,19 @@ mod tests {
     }
 
     #[test]
+    fn initrd_cannot_overwrite_the_loaded_kernel_after_alignment() {
+        let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 8 << 20)]).unwrap();
+        let source = std::io::repeat(1);
+        let err = copy_initrd(&mem, source, (6 << 20) - 1, (2 << 20) + 1).unwrap_err();
+        assert!(err.to_string().contains("overlaps kernel"));
+        assert_eq!(mem.read_obj::<u8>(GuestAddress(2 << 20)).unwrap(), 0);
+    }
+
+    #[test]
     fn initrd_stream_rejects_inconsistent_or_impossible_lengths() {
         let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 8 << 20)]).unwrap();
         for len in [0, 1, 3, 8 << 20, u64::MAX] {
-            assert!(copy_initrd(&mem, &[1, 2][..], len).is_err());
+            assert!(copy_initrd(&mem, &[1, 2][..], len, 3 << 20).is_err());
         }
     }
 
