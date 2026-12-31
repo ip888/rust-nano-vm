@@ -112,12 +112,18 @@ def profile(args, trace, record):
                 record.update(start_us=started-before, clock_us=clock-before,
                               cold_result_us=ready-before, warmup_us=now()-warm)
                 record["before_capture"] = observe(vm)
+                if java or app == "rust":
+                    ack_path = "/run/nanovm/java/ack" if java else "/tmp/fork-ack"
+                    probe = api(f"/vms/{vm}/exec", "POST", dict(program="/nanovm/busybox",
+                                args=["sh", "-ec", f"[ ! -e {ack_path} ] && [ ! -L {ack_path} ]"],
+                                timeout_ms=3000))
+                    require(probe["exit_code"] == 0, "stale acknowledgment")
                 trace.mark("capture")
                 t = now()
                 snap = api(f"/vms/{vm}/snapshot", "POST")["id"]
                 record["capture_us"] = now()-t
                 trace.mark("captured")
-                record["after_capture"] = observe(vm)
+                record["after_capture"] = list(processes(os.getpid()))
                 files = list((args.output/"snapshots").rglob("memory.cow"))
                 require(len(files) == 1, "expected one RAM image")
                 f = files[0].stat()
