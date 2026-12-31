@@ -1,5 +1,6 @@
 """Profile three sequential jobs using the same pinned binaries for all modes."""
 import argparse
+import hashlib
 import json
 import os
 import signal
@@ -11,22 +12,24 @@ from pathlib import Path
 
 import mixed
 from smoke import digest, headroom, oom_count, require, run_private
-from static_image import pack
+from static_image import file_bytes, pack
 
 
-def tree(pid, seen, totals, counters):
+def tree(pid, seen, totals):
     if pid in seen:
         return
     seen.add(pid)
     root = Path("/proc") / str(pid)
     try:
         stat = (root / "stat").read_text().rsplit(")", 1)[1].split()
-        key = (pid, stat[19])
-        counters[key] = {"minor": int(stat[7]), "major": int(stat[9])}
+        # Include reaped children only through their parent. Polling can
+        # miss a child that exits during traversal, so retain raw samples.
+        totals["minor"] += int(stat[7]) + int(stat[8])
+        totals["major"] += int(stat[9]) + int(stat[10])
         for line in (root / "io").read_text().splitlines():
             name, value = line.split()
             if name in ("wchar:", "read_bytes:", "write_bytes:"):
-                counters[key][name[:-1]] = int(value)
+                totals[name[:-1]] += int(value)
         worker = "nanovm-vmm" in (root / "comm").read_text()
         for line in (root / "smaps_rollup").read_text().splitlines():
             name, _, value = line.partition(":")
@@ -36,16 +39,14 @@ def tree(pid, seen, totals, counters):
                     totals["worker_" + name] += int(value.split()[0])
         for children in root.glob("task/*/children"):
             for child in children.read_text().split():
-                tree(int(child), seen, totals, counters)
+                tree(int(child), seen, totals)
     except (FileNotFoundError, ProcessLookupError):
         pass
 
 
-def sample(counters):
+def sample():
     row = Counter()
-    tree(os.getpid(), set(), row, counters)
-    for source in counters.values():
-        row.update(source)
+    tree(os.getpid(), set(), row)
     for file, fields in (("meminfo", ("MemAvailable", "Dirty", "Writeback", "Cached")),
                          ("vmstat", ("pswpin", "pswpout", "pgpgin", "pgpgout", "oom_kill"))):
         for line in Path("/proc", file).read_text().splitlines():
@@ -64,7 +65,6 @@ def sample(counters):
 class Trace:
     def __init__(self):
         self.rows = []
-        self.counters = {}
         self.lock = threading.Lock()
         self.phase = "prepare"
         self.stop = threading.Event()
@@ -72,7 +72,7 @@ class Trace:
 
     def mark(self, phase=None):
         with self.lock:
-            self.rows.append(dict(sample(self.counters), phase=self.phase))
+            self.rows.append(dict(sample(), phase=self.phase))
             if phase:
                 self.phase = phase
 
@@ -95,9 +95,18 @@ def trial(args, trace, result):
     # All modes use copies of the same previously built, trusted fixture.
     tag.mkdir()
     exe = "service" if lang == "go" else "worker"
+    hashes = file_bytes(args.pins, 4096)
+    require(hashlib.sha256(hashes).hexdigest() == args.pins_sha256, "wrong pin file")
+    entries = [s.split("  ") for s in hashes.decode("ascii").splitlines()]
+    pins = {key: value for value, key in entries}
+    require(len(pins) == len(entries), "ambiguous pins")
+    result["inputs"] = {}
     for name in (lang + ".json", exe, "fixture.txt"):
         source = args.fixtures / lang / name
-        data = source.read_bytes()
+        data = file_bytes(source, 32 << 20)
+        actual = hashlib.sha256(data).hexdigest()
+        require(actual == pins.get(lang + "/" + name), "fixture digest mismatch")
+        result["inputs"][name] = actual
         (tag / name).write_bytes(data)
         (tag / name).chmod(0o500 if name == exe else 0o400)
     result["binary"] = digest(tag / exe)
@@ -108,6 +117,7 @@ def trial(args, trace, result):
             trace.mark("job" + str(n))
             job = dict(id=f"job-{n:03}", template=lang, value=n)
             data = invoke(job, 1, time.monotonic() + 30, cancel)
+            data["delete_inclusive_us"] = data.pop("delete_us")
             result["cases"].append(data)
         trace.mark("cleanup")
 
@@ -123,7 +133,13 @@ def trial(args, trace, result):
             capture = path.endswith("/snapshot") and method == "POST"
             if capture:
                 trace.mark("capture")
+            call_start = mixed.now()
             reply = api(path, method, *a, **kw)
+            api_us = mixed.now() - call_start
+            if method == "DELETE":
+                result.setdefault("deletes", []).append(dict(path=path, api_us=api_us))
+            if capture:
+                result["snapshot_api_us"] = api_us
             if capture:
                 trace.mark("parent_delete")
                 backing, = (root / "snapshots").rglob("memory.cow")
@@ -133,7 +149,9 @@ def trial(args, trace, result):
         fleet = mixed.Fleet(observe, args, initial)
         if args.mode == "warm":
             fleet.prepare(lang, cancel)
-            result["setup"] = fleet.setup[lang]
+            setup = fleet.setup[lang]
+            setup["snapshot_inclusive_us"] = setup.pop("snapshot_us")
+            result["setup"] = setup
         fleet.start = start
         cases(fleet.invoke)
         for snap in fleet.snapshots.values():
@@ -166,6 +184,8 @@ def trial(args, trace, result):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--pins", type=Path, required=True, help="trusted sha256sum list")
+    parser.add_argument("--pins-sha256", required=True, help="independently checked list digest")
     parser.add_argument("--guest-sample", action="store_true", help="sample guest memory before each delete")
     parser.add_argument("mode", choices=("warm", "cold", "native"))
     parser.add_argument("template", choices=("go", "rust"))
@@ -178,7 +198,7 @@ def main():
     args.output.mkdir()
     trace = Trace()
     result = dict(mode=args.mode, template=args.template, cases=[], cleaned=False,
-                  page_bytes=os.sysconf("SC_PAGE_SIZE"))
+                  guest_sample=args.guest_sample, page_bytes=os.sysconf("SC_PAGE_SIZE"))
     thread = threading.Thread(target=trace.collect)
     thread.start()
     try:
