@@ -15,6 +15,11 @@ Check the target OS and CPU. Stop if either differs from the archive.
 | Run real microVMs | [Linux x86-64 KVM runtime](#quick-start-from-the-linux-download). WSL, Docker or a Linux VM alone cannot guarantee KVM access. |
 | Practice the lifecycle | [Portable demo for Windows, macOS or Linux on x64 and ARM64](docs/portable.md). In-memory simulation only. No application execution, VM isolation or acceleration claims. |
 
+On **Windows or macOS**, choose the portable demo to practice locally.
+For real guests, use an existing authorized connection to a Linux x86-64
+KVM host and follow the Linux steps on that host. The experimental remote
+client still needs independent two-host validation.
+
 ## Quick Start from the Linux download
 
 Run the bundled Rust worker on your own machine. You need a **Linux x86-64**
@@ -104,6 +109,21 @@ including 25.619 s of setup. Fresh boots took **117.792 s** for the same
 inputs. One run per method, including cleanup and excluding builds,
 packaging and local input preparation. Native processes finished fastest
 in separate Go and Rust trials. See the [Intel report, tested commits and raw timings](https://github.com/ip888/rust-nano-vm/blob/0fd33b56d8fa9e7b29269d80d4e7f0ad9bad464d/docs/mixed-intel-2026-12-30/README.md).
+
+## What you can run from source
+
+The download above is v0.0.4-rc2. Source changes do not update an existing
+archive. Use a trusted checkout and check the prerequisites in each guide.
+
+| Task | Start here |
+|---|---|
+| Check a trusted executable | [Candidate CLI and application digest](docs/local.md#verify-an-application-in-a-source-candidate) |
+| Include runtime dependencies | [Pinned dynamic libraries](tools/demo/dynamic.md) or [a verified local OCI layout](tools/demo/local-oci.md) |
+| Schedule bounded work | [Mixed jobs](docs/mixed-workloads.md) or [synthetic document stages](docs/execution.md) |
+| Inspect one private trial | [Loopback Rust console](tools/private-console/README.md) |
+| Evaluate snapshot cost | [Paired Go and Rust capture results](docs/capture-2026-12-31/README.md) |
+
+See the [release checklist](docs/release-readiness.md) for evidence and remaining gates.
 
 ## Current status
 

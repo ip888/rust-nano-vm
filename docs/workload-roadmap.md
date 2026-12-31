@@ -92,6 +92,27 @@ in parallel and prioritize urgent release or security fixes.
   Nested results do not establish native server performance; mock and
   compilation checks are never represented as boot/restore success.
 
+### Intel checkpoint, 31 December 2026
+
+- **X0**. The [paired capture study](capture-2026-12-31/README.md)
+  measures lower host write volume for small Go and Rust guests.
+  Retain the original Java pressure stop. These trials do not establish
+  Java acceptance or lower memory requirements for arbitrary applications.
+- **X1**. The [source candidate](local.md#verify-an-application-in-a-source-candidate)
+  validates application hashes and explicit profiles. The published rc2
+  download retains its original static workflow.
+- **X2**. The [local execution adapter and evidence](execution.md) cover
+  synthetic stages, a full deterministic job, capacity, cancellation and
+  idempotency. The 50-job run peaked at two live invoice workers. A separate
+  synchronized check observed four. Large sessions used an in-memory driver.
+- **X3–X5**. Keep the remote client behind two-host validation.
+  The [private trial](../tools/private-console/README.md) uses the pinned
+  Rust example. Check the [release gates](release-readiness.md) before
+  changing the download or publishing support claims.
+- **ARM64**. Both architecture probes passed on the capture change.
+  [Native qualification](https://github.com/ip888/rust-nano-vm/issues/527)
+  still precedes any ARM64 KVM support claim.
+
 ### Independent x86-64 product checklist
 
 At main `4a854ea`, the [Petclinic pressure check](petclinic-pressure.md)
