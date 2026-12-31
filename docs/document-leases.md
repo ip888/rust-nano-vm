@@ -96,7 +96,8 @@ dispatch, restart and audit. The KVM harness including preparation and
 teardown took 33.451607 s, excluding database provisioning and the
 separate recovery control. Nearest-rank p50/p95 over 50 jobs were
 296.599/383.073 ms from fork request through verified result, and
-855.790/1105.417 ms from claim request through commit. Driver time
+855.790/1105.417 ms from claim request through commit and final caller
+verification. Driver time
 includes the synchronous PostgreSQL callback via Docker.
 
 | Storage entries | Completed | Single SQL batch elapsed s | VMs |
