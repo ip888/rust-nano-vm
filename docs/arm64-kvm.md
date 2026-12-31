@@ -79,3 +79,61 @@ For A3 also time snapshot creation, first restore and each subsequent
 restore separately. Complete the isolation checks above before A4. Report
 trial counts, failures, peak memory and cleanup time alongside percentiles.
 Repeat on a native host before publishing any performance or support claim.
+
+## A2 preparation and evidence capture
+
+A0 passed native builds and device-free CI plus QEMU userspace checks
+through [#541](https://github.com/ip888/rust-nano-vm/pull/541).
+[Track A1–A4](https://github.com/ip888/rust-nano-vm/issues/527) separately.
+The opt-in example sets up a temporary board. It has no guest memory
+mapping, serial or vsock device loop, KVM_RUN or snapshot support.
+
+Build the pinned fixture on the [reference builder](../tools/arm64/README.md).
+Keep its private board directory outside the checkout. Run these checks from
+the repository root with the printed path substituted for `board`.
+
+```sh
+board=/private/workspace/board
+cargo test --locked -p vm-kvm --features arm64-prepare --lib --example arm64_prepare
+cargo run --locked -p vm-kvm --features arm64-prepare --example arm64_prepare -- "$board"
+```
+
+The default prints a plan after verifying the pinned Image, initramfs and
+DTB against the compiled-in manifest. No device is opened. For native tests
+use a private copy of these three files from the same revision, an authorized
+bare-metal Linux ARM64 machine with existing KVM access and a clean checkout.
+Verify bare metal independently. The flag records operator attestation.
+Use the separate A1 procedure above for nested systems.
+
+```bash
+umask 077
+record=$(mktemp -d)
+echo "$record"
+rc=0
+bash tools/arm64/prepare.sh --native "$board" >"$record/setup.log" 2>&1 || rc=$?
+printf 'exit=%s\n' "$rc" >>"$record/setup.log"
+sha256sum "$record/setup.log"
+cat "$record/setup.log"
+```
+
+Retain the log locally, including failures. Review it for private host
+details before sharing. Require a zero probe exit for A1. Only then does
+the script build and invoke the initializer with a 30 s deadline. Require
+setup and script exits of zero and confirm the probe and initializer
+processes have exited. Do not change permissions or retry on timeouts.
+
+The initializer uses PSCI 0.2, programs the [VGICv3](https://docs.kernel.org/virt/kvm/devices/arm-vgic-v3.html)
+distributor, redistributor and 64 interrupts, assigns EL1 [timer interrupts](https://docs.kernel.org/virt/kvm/devices/vcpu.html)
+27 and 30 after vCPU creation, initializes the GIC, then writes and reads
+back PC, EL1h PSTATE with DAIF masked and x0–x3. Successful readback
+does not prove timer delivery or guest execution.
+
+A2 remains open until the boot backend connects the
+[fixture exchange](../crates/vm-kvm/src/aarch64/handshake.rs) to a live
+guest. Record serial output, timer progress, start, pong, boot ID, sample
+response and teardown on one monotonic timeline. Pass one absolute deadline
+to all transport operations and enforce the 4096-byte response cap before
+allocation. Require the ordered v1 replies with matching IDs, a Linux boot
+UUID and exact sample output specified above. Abort on disconnect, late or
+extra frames, failed execution or mismatch. Record the first failed phase,
+stop the guest and confirm release of all owned resources on every path.
