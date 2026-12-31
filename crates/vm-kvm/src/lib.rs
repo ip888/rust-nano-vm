@@ -3319,16 +3319,42 @@ fn dump_memory(guest_mem: &GuestMemoryMmap, mem_bytes: u64, path: &Path) -> VmRe
     let pad_len = snapshot::MEMORY_DATA_OFFSET as usize - snapshot::BACKING_HDR_LEN;
     file.write_all(&vec![0u8; pad_len])
         .map_err(|e| VmError::Backend(format!("vm-kvm: write memory header pad: {e}")))?;
-    let mut buf = vec![0u8; 1 << 20];
+    // The source is parked. Inspect actual bytes, including clean pages
+    // inherited from a previous snapshot. A dirty bitmap alone is insufficient.
+    // File::create truncates the destination, so holes always read back as zero.
+    use std::os::unix::fs::FileExt;
+    const BLOCK: usize = 16 * 1024;
+    const ZERO: [u8; BLOCK] = [0; BLOCK];
+    let mut buf = vec![0u8; 256 * 1024];
     let mut off = 0u64;
     while off < mem_bytes {
-        let n = ((mem_bytes - off) as usize).min(buf.len());
+        let n = (mem_bytes - off).min(buf.len() as u64) as usize;
         guest_mem
             .read_slice(&mut buf[..n], GuestAddress(off))
             .map_err(|e| VmError::Backend(format!("vm-kvm: read guest memory: {e}")))?;
-        file.write_all(&buf[..n])
-            .map_err(|e| VmError::Backend(format!("vm-kvm: write memory image: {e}")))?;
+        // Batch adjacent nonzero chunks into a single positional write.
+        let mut start = 0;
+        for (i, chunk) in buf[..n].chunks(BLOCK).enumerate() {
+            if chunk == &ZERO[..chunk.len()] {
+                let end = i * BLOCK;
+                if start < end {
+                    write_extent(&file, &buf[start..end], off + start as u64)?;
+                }
+                start = end + chunk.len();
+            }
+        }
+        if start < n {
+            write_extent(&file, &buf[start..n], off + start as u64)?;
+        }
         off += n as u64;
+    }
+    // Preserve the exact mmap extent even for a wholly empty or zero tail.
+    file.set_len(snapshot::MEMORY_DATA_OFFSET + mem_bytes)
+        .map_err(|e| VmError::Backend(format!("vm-kvm: size memory image: {e}")))?;
+
+    fn write_extent(file: &File, bytes: &[u8], offset: u64) -> VmResult<()> {
+        file.write_all_at(bytes, snapshot::MEMORY_DATA_OFFSET + offset)
+            .map_err(|e| VmError::Backend(format!("vm-kvm: write memory image: {e}")))
     }
     Ok(())
 }
@@ -3414,6 +3440,40 @@ const VSOCK_DEFAULT_BUF_ALLOC: u32 = 64 * 1024;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "kvm")]
+    #[test]
+    fn sparse_capture_preserves_every_byte_and_truncates_stale_data() {
+        let scratch = vmm_sys_util::tempdir::TempDir::new().unwrap();
+        let path = scratch.as_path().join("memory.cow");
+        let len = 131 * 4096;
+        let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), len)]).unwrap();
+        let mut expected = vec![0u8; len];
+        let offset = snapshot::MEMORY_DATA_OFFSET as usize;
+        for pattern in 0..4 {
+            match pattern {
+                0 => expected.fill(0xff),
+                1 => {
+                    expected.fill(0);
+                    for at in [0, 16383, 16384, 65535, 262143, 262144, len - 1] {
+                        expected[at] = 42;
+                    }
+                }
+                2 => expected[65536..].fill(0),
+                _ => expected.fill(0),
+            }
+            mem.write_slice(&expected, GuestAddress(0)).unwrap();
+            dump_memory(&mem, len as u64, &path).unwrap();
+            let bytes = std::fs::read(&path).unwrap();
+            assert_eq!(bytes.len(), offset + len);
+            assert_eq!(&bytes[offset..], &expected);
+            let manifest = Manifest::new(1, len as u64, PAGE_SIZE as u32, 1);
+            let clone = cow_guest_memory(scratch.as_path(), &manifest).unwrap();
+            clone.write_slice(&[99], GuestAddress(65536)).unwrap();
+            assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        }
+        assert!(dump_memory(&mem, len as u64 + PAGE_SIZE, &path).is_err());
+    }
 
     #[cfg(feature = "kvm")]
     #[test]
