@@ -141,6 +141,7 @@ jobs:
         run: |
           bash -n tools/demo/build-rootfs.sh
           python3 -B -m unittest discover -s tools/demo
+          python3 -B -m unittest discover -s tools/private-console
       - name: Test image alias selection without publishing
         run: python3 -B -m unittest discover -s tools/release
       - name: Check generated OpenAPI

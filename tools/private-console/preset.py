@@ -88,8 +88,9 @@ def finish(proc, unit, timeout=20):
     try:
         # communicate owns EOF and drains output from any step in progress.
         output = proc.communicate(timeout=timeout)[0]
-        return (proc.returncode == 0 and
-                json.loads(output.splitlines()[-1]) == {"event": "stop", "cleaned": True})
+        stop = json.loads(output.splitlines()[-1])
+        return (proc.returncode == 0 and stop == {"event": "stop", "cleaned": True}
+                and stop["cleaned"] is True)
     except Exception:
         try:
             subprocess.run(["/usr/bin/systemctl", "--user", "stop", unit], timeout=10,
@@ -106,6 +107,10 @@ def finish(proc, unit, timeout=20):
 
 def marker():
     return Path("/var/tmp") / f"nanovm-private-{os.getuid()}.pending"
+
+
+# Stable across invocations for one pinned preset. Instance IDs remain per run.
+JOBS = tuple(f"rust-{MANIFEST[:12]}-{n}" for n in range(1, 4))
 
 
 class Trial:
@@ -137,7 +142,7 @@ class Trial:
         if self.thread:
             self.thread.join()
 
-    def run(self):
+    def run(self, *, batch=False):
         start = time.monotonic()
         clean = False
         phase = "failed"
@@ -178,26 +183,30 @@ class Trial:
                     self.update(phase="restoring", parent_us=duration(snap, "parent_ready_us"),
                                 snapshot_us=duration(snap, "snapshot_us"))
                     ids, rows = set(), []
-                    for index in range(3):
-                        if index:
+                    for index, job in enumerate(JOBS):
+                        if index and not batch:
                             self.update(phase="waiting")
                             while not self.permit.wait(0.1):
                                 if self.cancel.is_set() or time.monotonic() - start > 120:
                                     raise InterruptedError()
                             self.permit.clear()
+                        if self.cancel.is_set() or time.monotonic() - start > 120:
+                            raise InterruptedError()
                         capacity()
                         self.update(phase="restoring")
                         worker, = step("scale")["results"]
                         identity = worker["fork_id"]
-                        require(identity and identity not in ids and worker["counter"] == 1
+                        require(isinstance(identity, str) and identity and identity not in ids
+                                and type(worker["counter"]) is int and worker["counter"] == 1
                                 and worker["fixture"] == "WarmSeed")
                         ids.add(identity)
-                        rows.append(dict(instance=secrets.token_hex(5), counter=1, fixture="WarmSeed",
+                        rows.append(dict(job=job, instance=secrets.token_hex(5), counter=1, fixture="WarmSeed",
                                          **{key: duration(worker, key) for key in
                                             ("fork_api_us", "ready_us", "result_us")}))
                         self.update(workers=rows.copy())
                     inventory = step("status")
-                    require((inventory["guests"], inventory["snapshots"], inventory["forks"]) == (0, 1, 3))
+                    counts = (inventory["guests"], inventory["snapshots"], inventory["forks"])
+                    require(all(type(n) is int for n in counts) and counts == (0, 1, len(JOBS)))
                     phase = "complete"
                 except InterruptedError:
                     phase = "cancelled"
