@@ -48,6 +48,10 @@ class Client:
     def __init__(self, backend: Backend, queue: Queue):
         self.backend, self.queue = backend, queue
         self.local = threading.local()
+        self.hook = self.before_input
+        if backend.driver.before_input is not None:
+            raise RuntimeError("driver already bound")
+        backend.driver.before_input = self.hook
 
     def cancel(self, lease):
         if not self.queue.cancel(lease):
@@ -68,6 +72,10 @@ class Client:
         state[3] = worker
         if not self.queue.started(lease, worker):
             raise Stale("start rejected")
+        if cancel.is_set():
+            raise CancelledError()
+        if time.monotonic() >= deadline:
+            raise TimeoutError("start deadline")
 
     def submit(self, lease, data, cancel, deadline):
         """Run one already accepted lease. Caller controls claims and heartbeats."""
@@ -86,6 +94,12 @@ class Client:
                     raise TimeoutError("dispatch deadline")
                 if not self.queue.current(lease):
                     raise Stale("inactive lease")
+                if cancel.is_set():
+                    raise CancelledError()
+                if time.monotonic() >= deadline:
+                    raise TimeoutError("lease validation deadline")
+                if self.backend.driver.before_input is not self.hook:
+                    raise RuntimeError("driver hook missing")
                 try:
                     value = self.backend.submit(request, data, deadline=deadline)
                 except Busy as exc:

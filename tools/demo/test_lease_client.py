@@ -3,7 +3,8 @@ import hashlib
 import threading
 import time
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
+from documents import InvoiceDriver
 from uuid import uuid4
 
 from admission import Admission, Busy, Host
@@ -16,6 +17,7 @@ class LeaseTests(unittest.TestCase):
         self.job = Request("batch", "invoice", "analyze", "stage", hashlib.sha256(b"test").hexdigest())
         self.lease = Lease(self.job, uuid4(), 1)
         self.store, self.driver = Mock(), Mock()
+        self.driver.before_input = None
         self.gate = Admission({"x": 192}, 1, 256, lambda: Host(4000, 5000, 4000, 0, 0))
         self.backend = Backend(self.driver, self.gate, "x")
         self.client = Client(self.backend, self.store)
@@ -104,4 +106,49 @@ class LeaseTests(unittest.TestCase):
         self.driver.run.side_effect = run
         with self.assertRaises(CancelledError):
             self.send()
+        self.store.commit.assert_not_called()
+
+    def test_missing_binding(self):
+        self.driver.before_input = None
+        with self.assertRaises(RuntimeError):
+            self.send()
+        self.driver.run.assert_not_called()
+
+    def test_cancel_during_current(self):
+        self.store.current.side_effect = lambda _: self.stop.set() or True
+        with self.assertRaises(CancelledError):
+            self.send()
+        self.driver.run.assert_not_called()
+
+    def test_no_input_if_cancelled_or_denied_after_fork(self):
+        for cancel in [False, True]:
+            calls = []
+            def api(path, method="GET", *args, **kwargs):
+                calls.append((path, method))
+                if path == "/snapshots/1/fork":
+                    return {"vm": {"id": 2}}
+                if path == "/vms":
+                    return {"vms": [{"id": 2, "state": "running"}]}
+                if method != "DELETE":
+                    self.fail(path)
+            driver = InvoiceDriver(api, self.gate)
+            backend = Backend(driver, self.gate, "x")
+            client = Client(backend, self.store)
+            payload = b"0.33 0.33 gear=0.10 bolt=0.20 cable=0.03"
+            job = Request("run", "j", "s", "stage", hashlib.sha256(payload).hexdigest())
+            def started(*_):
+                if cancel:
+                    self.stop.set()
+                return cancel
+            self.store.started.side_effect = started
+            with patch("documents.warm", return_value=(1, {})), patch("documents.sync_clock"), \
+                    patch("documents.read", return_value=b"worker"):
+                backend.prepare()
+                with self.assertRaises(CancelledError if cancel else Stale):
+                    client.submit(Lease(job, uuid4(), 1), payload, self.stop, time.monotonic()+5)
+                self.assertEqual(calls, [("/snapshots/1/fork", "POST"), ("/vms", "GET"),
+                                         ("/vms/2", "DELETE")])
+                driver.snapshot = None
+                with patch.object(driver, "cleanup"):
+                    backend.cleanup()
         self.store.commit.assert_not_called()
