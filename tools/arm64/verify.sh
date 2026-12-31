@@ -32,3 +32,18 @@ dtc -I dts -O dtb -V 17 -o board.dtb board.dts
 "$layout" | cmp - board.dts
 python3 -IB "$tools/check_tree.py" .
 grep '  board.dtb$' "$tools/SHA256SUMS" | sha256sum -c -
+
+# Exercise only the device-free plan, including a modified DTB with valid length.
+(cd "$cd_root" && cargo build --locked -p vm-kvm \
+    --features arm64-prepare --example arm64_prepare)
+prepare="$CARGO_TARGET_DIR/debug/examples/arm64_prepare"
+"$prepare" "$work/board"
+mkdir "$work/rejected"
+ln Image initramfs.cpio "$work/rejected/"
+cp board.dtb "$work/rejected/"
+printf '\0' | dd of="$work/rejected/board.dtb" conv=notrunc status=none
+if "$prepare" "$work/rejected" 2>"$work/rejection.log"; then
+    echo 'accepted a modified board' >&2
+    exit 1
+fi
+grep -F 'digest mismatch for board.dtb' "$work/rejection.log"
