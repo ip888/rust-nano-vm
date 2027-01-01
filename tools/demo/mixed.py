@@ -127,7 +127,7 @@ class Fleet:
     def prepare(self, lang, cancel):
         if not self.gate:
             return self._prepare(lang, cancel)
-        with self.gate.reserve(lang, time.monotonic() + 45, cancel):
+        with self.gate.reserve(lang, time.monotonic() + 45, cancel, wait=True):
             return self._prepare(lang, cancel)
 
     def _prepare(self, lang, cancel):

@@ -117,7 +117,10 @@ seconds apart and adequate swap. A changed OOM counter aborts the trial.
 Inspect `capacity`, `peak_reserved_slots`, `deferrals` and per-result
 `admission_us` in the summary. Slot counts are estimates at that instant.
 The initial check fails fast. The original host and cgroup preflight still checks
-the full requested width. After any quota wait, a worker waits up to five
+the full requested width. Once that check passes, each warm template can
+wait up to 45 seconds for admission before boot. Waiting holds no slot.
+The same recovery interval applies between templates. After any quota
+wait, a worker waits up to five
 seconds or half the remaining deadline for capacity, whichever is shorter.
 If still saturated it fails with a final JSON line containing `status=BUSY`,
 `retryable=true`, the reason and `retry_after_ms` (exit 75). Wait at least
