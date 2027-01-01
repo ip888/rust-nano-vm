@@ -121,7 +121,7 @@ class Admission:
                 self.high[name] = max(self.high[name], mib)
                 self._recount()
 
-    def _view(self, name, ticket=None, bypass=None):
+    def _view(self, name, ticket=None, bypass=None, requested=1):
         host = self.read()
         if host.oom_kills != self.initial:
             raise RuntimeError("host OOM count changed, stop the runner")
@@ -164,16 +164,23 @@ class Admission:
                 bypass.append(pending)
         slots = max(0, min(limits.values()))
         stale = sum(now >= end for _, end in self.holders.values())
-        return dict(status="READY" if slots else "BUSY", retryable=not slots,
-                    reason=None if slots else min(limits, key=limits.get),
-                    retry_after_ms=0 if slots else 500, available_slots=slots, active=self.active,
+        ready = slots >= requested
+        permanent = ticket is None and (self.budget < requested * cost or self.workers < requested)
+        reason = min(limits, key=limits.get)
+        if permanent:
+            reason = "budget" if self.budget < requested * cost else "workers"
+        return dict(status="READY" if ready else "BUSY", retryable=not ready and not permanent,
+                    reason=None if ready else reason,
+                    retry_after_ms=0 if ready or permanent else 500, available_slots=slots, active=self.active,
                     budget_mib=self.budget, reserved_mib=self.used, next_mib=cost,
                     waiting=len(self.waiters), stale_reservations=stale,
                     observed_peak_mib=self.high[name], template=name, host=asdict(host))
 
-    def status(self, name):
+    def status(self, name, *, requested=1):
+        if type(requested) is not int or requested not in (1, 2, 4):
+            raise ValueError("invalid requested width")
         with self.lock:
-            return self._view(name)
+            return self._view(name, requested=requested)
 
     @contextmanager
     def reserve(self, name, deadline, cancel, *, wait=False, job_deadline=None):
