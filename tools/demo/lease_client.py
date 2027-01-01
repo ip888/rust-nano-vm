@@ -2,6 +2,7 @@
 from concurrent.futures import CancelledError
 from dataclasses import dataclass, replace
 import hashlib
+import math
 import threading
 import time
 from typing import Protocol
@@ -54,7 +55,9 @@ class Client:
         backend.driver.before_input = self.hook
 
     def cancel(self, lease):
-        if not self.queue.cancel(lease):
+        if type(lease) is not Lease:
+            raise ValueError("V1 lease required")
+        if self.queue.cancel(lease) is not True:
             return False
         self.backend.cancel(lease.attempt.key)
         return True
@@ -70,7 +73,7 @@ class Client:
         if state[3] is not None or request != lease.attempt:
             raise RuntimeError("unexpected dispatch")
         state[3] = worker
-        if not self.queue.started(lease, worker):
+        if self.queue.started(lease, worker) is not True:
             raise Stale("start rejected")
         if cancel.is_set():
             raise CancelledError()
@@ -79,6 +82,10 @@ class Client:
 
     def submit(self, lease, data, cancel, deadline):
         """Run one already accepted lease. Caller controls claims and heartbeats."""
+        if type(lease) is not Lease:
+            raise ValueError("V1 lease required")
+        if type(deadline) not in (int, float) or not math.isfinite(deadline):
+            raise ValueError("finite monotonic deadline required")
         request = lease.attempt
         deadline = min(time.monotonic() + request.timeout_ms / 1000, deadline)
         if type(data) is not bytes or hashlib.sha256(data).hexdigest() != request.input_sha256:
@@ -92,7 +99,7 @@ class Client:
                     raise CancelledError()
                 if time.monotonic() >= deadline:
                     raise TimeoutError("dispatch deadline")
-                if not self.queue.current(lease):
+                if self.queue.current(lease) is not True:
                     raise Stale("inactive lease")
                 if cancel.is_set():
                     raise CancelledError()
@@ -105,7 +112,7 @@ class Client:
                 except Busy as exc:
                     # Only retry a known refusal before guest creation and
                     # only if Backend discarded its in-flight request.
-                    if (state[3] is not None or not exc.status.get("retryable")
+                    if (state[3] is not None or exc.status.get("retryable") is not True
                             or self.backend.status(request.key)["state"] != "unknown"):
                         raise
                     ms = exc.status["retry_after_ms"]
@@ -124,7 +131,7 @@ class Client:
                 if time.monotonic() >= deadline:
                     raise TimeoutError("result deadline")
                 digest = hashlib.sha256(value.output).hexdigest()
-                if not self.queue.commit(lease, value, digest):
+                if self.queue.commit(lease, value, digest) is not True:
                     raise Stale("commit rejected")
                 return value, refusals
         finally:

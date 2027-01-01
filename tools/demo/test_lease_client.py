@@ -17,6 +17,8 @@ class LeaseTests(unittest.TestCase):
         self.job = Request("batch", "invoice", "analyze", "stage", hashlib.sha256(b"test").hexdigest())
         self.lease = Lease(self.job, uuid4(), 1)
         self.store, self.driver = Mock(), Mock()
+        for method in ("current", "started", "commit", "cancel"):
+            getattr(self.store, method).return_value = True
         self.driver.before_input = None
         self.gate = Admission({"x": 192}, 1, 256, lambda: Host(4000, 5000, 4000, 0, 0))
         self.backend = Backend(self.driver, self.gate, "x")
@@ -152,3 +154,44 @@ class LeaseTests(unittest.TestCase):
                 with patch.object(driver, "cleanup"):
                     backend.cleanup()
         self.store.commit.assert_not_called()
+
+    def test_invalid_deadline_never_claims(self):
+        for value in (float("nan"), float("inf"), False, "soon"):
+            with self.assertRaises(ValueError):
+                self.client.submit(self.lease, b"test", self.stop, value)
+        self.store.current.assert_not_called()
+        self.driver.run.assert_not_called()
+
+    def test_non_boolean_ownership_cannot_dispatch(self):
+        for value in ("false", 1, {"error": "timeout"}, None):
+            self.store.current.return_value = value
+            with self.assertRaises(Stale):
+                self.send()
+        self.driver.run.assert_not_called()
+
+    def test_malformed_started_response_fences_input(self):
+        self.store.started.return_value = "f"
+        self.driver.run.side_effect = self.work
+        with self.assertRaises(Stale):
+            self.send()
+        self.store.commit.assert_not_called()
+
+    def test_malformed_completion_is_not_a_receipt(self):
+        self.store.commit.return_value = {"ok": False}
+        self.driver.run.side_effect = self.work
+        with self.assertRaises(Stale):
+            self.send()
+        self.driver.run.assert_called_once()
+
+    def test_malformed_cancellation_does_not_interrupt(self):
+        self.store.cancel.return_value = "false"
+        with patch.object(self.backend, "cancel") as cancel:
+            self.assertFalse(self.client.cancel(self.lease))
+            cancel.assert_not_called()
+
+    def test_non_boolean_retry_flag_never_replays(self):
+        self.refused.status["retryable"] = "false"
+        self.driver.run.side_effect = self.refused
+        with self.assertRaises(Busy):
+            self.send()
+        self.driver.run.assert_called_once()
