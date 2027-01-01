@@ -65,7 +65,11 @@ The default 30-second job budget starts at admission and includes teardown
 and up to one retry. Set `--timeout` in seconds and `--retries 0` to disable
 replays. The private fleet pauses new fork requests on a recognized HTTP 429
 fork quota refusal. It respects the server's Retry-After and charges the retry
-to the same job budget. The refused request created no guest. A transient gateway failure during isolated work may retry the same
+to the same job budget. The refused request created no guest. If a peer
+starts a quota pause while a job waits for capacity, the unsent job
+releases its slot and waits within its existing admission deadline.
+It rechecks host capacity without spending a retry. The admission time
+adds the reservation waits and excludes the quota pause. A transient gateway failure during isolated work may retry the same
 ID after successful deletion. Cleanup has its own transport timeout and can
 outlast the job budget. Cancellation stops admission, joins worker threads
 and tears down the private fleet. A failed batch exits nonzero. Keep logs
@@ -113,7 +117,10 @@ seconds apart and adequate swap. A changed OOM counter aborts the trial.
 Inspect `capacity`, `peak_reserved_slots`, `deferrals` and per-result
 `admission_us` in the summary. Slot counts are estimates at that instant.
 The initial check fails fast. The original host and cgroup preflight still checks
-the full requested width. After any quota wait, a worker waits up to five
+the full requested width. Once that check passes, each warm template can
+wait up to 45 seconds for admission before boot. Waiting holds no slot.
+The same recovery interval applies between templates. After any quota
+wait, a worker waits up to five
 seconds or half the remaining deadline for capacity, whichever is shorter.
 If still saturated it fails with a final JSON line containing `status=BUSY`,
 `retryable=true`, the reason and `retry_after_ms` (exit 75). Wait at least

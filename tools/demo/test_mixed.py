@@ -7,6 +7,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 from urllib.error import HTTPError
 
+from admission import Admission, Host
 from mixed import Fleet, document, verify, remaining
 from mixed_queue import Retryable
 
@@ -77,6 +78,42 @@ class MixedWork(unittest.TestCase):
         event.set()
         with self.assertRaises(CancelledError):
             fleet.admit(time.monotonic()+1, event)
+
+    def queued_pause(self, on_pause):
+        event = threading.Event()
+        gate = Admission({"go": 192}, 1, 256, lambda: Host(3500, 5000, 3300, 0, 0))
+        fleet = Fleet(None, SimpleNamespace(gate=gate), 0)
+        fleet.snapshots["go"] = 1
+        calls = []
+        def invoke(job, attempt, deadline, cancel):
+            calls.append(attempt)
+            self.assertEqual(gate.active, 1)
+            if len(calls) == 1:
+                fleet.resume_at = time.monotonic() + 10
+                fleet.fork(self.fail, job, deadline, cancel)
+            return {}
+        def pause(delay):
+            self.assertEqual(gate.used, 0)
+            self.assertLessEqual(delay, 5)
+            fleet.resume_at = 0
+            on_pause(event)
+        fleet._invoke = invoke
+        event.wait = pause
+        try:
+            result = fleet.invoke(GO, 2, time.monotonic()+30, event)
+            self.assertEqual(calls, [2, 2])
+            self.assertIn("admission_us", result)
+            self.assertEqual(fleet.quota_refusals, 0)
+        finally:
+            self.assertEqual(gate.used, 0)
+            self.assertFalse(gate.waiters)
+
+    def test_peer_quota_pause_keeps_last_attempt(self):
+        self.queued_pause(lambda event: None)
+
+    def test_peer_quota_pause_is_cancellable(self):
+        with self.assertRaises(CancelledError):
+            self.queued_pause(lambda event: event.set())
 
     def test_catalogue_work_is_not_polled(self):
         calls = []

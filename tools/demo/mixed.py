@@ -106,6 +106,10 @@ def boot(api, lang):
     return vm
 
 
+class _QuotaPause(Exception):
+    """A peer hit quota while we were queued. No request has been sent."""
+
+
 class Fleet:
     def __init__(self, api, args, initial):
         self.api, self.args, self.initial = api, args, initial
@@ -123,7 +127,7 @@ class Fleet:
     def prepare(self, lang, cancel):
         if not self.gate:
             return self._prepare(lang, cancel)
-        with self.gate.reserve(lang, time.monotonic() + 45, cancel):
+        with self.gate.reserve(lang, time.monotonic() + 45, cancel, wait=True):
             return self._prepare(lang, cancel)
 
     def _prepare(self, lang, cancel):
@@ -193,7 +197,7 @@ class Fleet:
         else:
             with self.lock:
                 if self.resume_at > time.monotonic():
-                    raise Retryable(job["id"])
+                    raise _QuotaPause
         start = now()
         try:
             vm = api(f"/snapshots/{snap}/fork", "POST")["vm"]["id"]
@@ -224,10 +228,19 @@ class Fleet:
         if deadline <= now_s:
             raise TimeoutError("execution deadline")
         admit_by = min(now_s + 5, now_s + (deadline - now_s) / 2)
-        with self.gate.reserve(job["template"], admit_by, cancel, wait=True, job_deadline=deadline) as delay:
-            row = self._invoke(job, attempt, deadline, cancel)
-            row["admission_us"] = delay
-            return row
+        admission_us = 0
+        while True:
+            try:
+                with self.gate.reserve(job["template"], admit_by, cancel, wait=True,
+                                       job_deadline=deadline) as delay:
+                    admission_us += delay
+                    row = self._invoke(job, attempt, deadline, cancel)
+                    row["admission_us"] = admission_us
+                    return row
+            except _QuotaPause:
+                # Release before waiting and recheck host capacity afterwards.
+                # Neither the admission deadline nor the replay budget resets.
+                self.admit(admit_by, cancel)
 
     def _invoke(self, job, attempt, deadline, cancel):
         lang = job["template"]

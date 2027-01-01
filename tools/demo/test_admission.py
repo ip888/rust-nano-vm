@@ -5,7 +5,7 @@ from types import SimpleNamespace
 from mixed import Fleet
 from mixed_queue import execute
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from admission import Admission, Busy, Host
 
@@ -63,6 +63,39 @@ class Limits(unittest.TestCase):
                                       (4, 0.1, 0), (5, 0, 0), (6, 0.3, 2)]:
             self.host = replace(self.host, memory_full_avg10=psi)
             self.assertEqual(self.gate.status("small")["available_slots"], expected)
+
+    def test_warm_template_waits_for_healthy_host(self):
+        fleet = Fleet(None, SimpleNamespace(gate=self.gate), 3)
+        self.host = replace(self.host, memory_full_avg10=1)
+        def recover(seconds):
+            self.assertEqual(self.gate.used, 0)
+            self.t += seconds
+            self.host = replace(self.host, memory_full_avg10=0.2)
+        def prepare(lang, cancel):
+            self.assertGreaterEqual(self.t, 3.5)
+            self.assertEqual(self.gate.used, 256)
+            return lang
+        self.cancel.wait = recover
+        fleet._prepare = prepare
+        with patch("mixed.time.monotonic", return_value=self.t):
+            self.assertEqual(fleet.prepare("small", self.cancel), "small")
+        self.assertEqual(self.gate.deferrals, 1)
+        self.assertEqual(self.gate.used, 0)
+
+    def test_warm_template_pressure_timeout_and_cancel(self):
+        fleet = Fleet(None, SimpleNamespace(gate=self.gate), 3)
+        fleet._prepare = Mock()
+        self.host = replace(self.host, memory_full_avg10=1)
+        self.cancel.wait = lambda seconds: setattr(self, "t", self.t + seconds)
+        with patch("mixed.time.monotonic", return_value=self.t), self.assertRaises(Busy):
+            fleet.prepare("small", self.cancel)
+        self.assertEqual(self.t, 46)
+        self.cancel.wait = lambda seconds: self.cancel.set()
+        with patch("mixed.time.monotonic", return_value=self.t), self.assertRaises(CancelledError):
+            fleet.prepare("small", self.cancel)
+        fleet._prepare.assert_not_called()
+        self.assertFalse(self.gate.waiters)
+        self.assertEqual(self.gate.used, 0)
 
     def test_backpressure_preserves_deadline(self):
         self.host = replace(self.host, disk_free_mib=1800)
