@@ -21,7 +21,11 @@ database access are part of this example.
    stop the worker if renewal fails.
 3. Pass a V1 `Lease(Request(...), idempotency_key, fence)` after each
    successful claim. Use `client.submit(lease, data, cancel_event, deadline)`
-   with an absolute monotonic deadline. The runner cache namespaces
+   with a finite absolute monotonic deadline. Queue callbacks must return
+   Python booleans. Only literal `True` confirms ownership, start, commit or
+   cancellation. Decode database values in the adapter. Strings such as
+   `"false"` and nonempty error objects must never authorize work.
+   The runner cache namespaces
    attempts by run, intake key and fence. The callback checks ownership
    after guest acknowledgment and durably records **started** with its
    worker identity before sending input. Guest allocation can precede
