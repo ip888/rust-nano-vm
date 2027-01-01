@@ -10,6 +10,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.security.SecureRandom;
+import java.time.Duration;
 import java.util.HexFormat;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -56,7 +57,11 @@ public final class Ledger {
         for (int i = 0; i < prices.length; i++) prices[i] = (i * 17) % 101;
         boolean nativeRun = args.length == 1 && args[0].equals("native");
         if (!nativeRun) {
-            var watcher = ForkIdWatcher.ofDefault();
+            boolean shortPoll = args.length == 1 && args[0].equals("poll-10ms");
+            if (args.length != 0 && !shortPoll) throw new IllegalArgumentException("unknown profile");
+            var watcher = shortPoll
+                    ? ForkIdWatcher.of(Path.of(ForkIdWatcher.DEFAULT_PATH), Duration.ofMillis(10))
+                    : ForkIdWatcher.ofDefault();
             watcher.addListener(new SecureRandomReseeder().register(random));
             watcher.addListener(event -> {
                 String id = event.forkId();

@@ -2,14 +2,22 @@
 # Local trusted x86-64 fixture only. Do not redistribute the runtime.
 set -euo pipefail
 umask 077
+if (( $# < 3 || $# > 4 )); then
+    echo "usage: build.sh OUT RUNTIME JDK [--compact|--cds|--poll-10ms]" >&2
+    exit 2
+fi
 here=$(cd "$(dirname "$0")" && pwd)
 src=$(cd "$here/../../../.." && pwd)
 out=$1; runtime=$2; jdk=$3
 compress=()
+cds=0
+short_poll=0
 case "${4-}" in
     "") ;;
     --compact) compress=(--compress=2) ;;
-    *) echo "optional fourth argument must be --compact" >&2; exit 2 ;;
+    --cds) cds=1 ;;
+    --poll-10ms) short_poll=1 ;;
+    *) echo "expected one of --compact, --cds or --poll-10ms" >&2; exit 2 ;;
 esac
 [[ "$out" = /* && "$runtime" = /* && "$jdk" = /* ]]
 mkdir -m 700 "$out"
@@ -48,9 +56,22 @@ set -eu
 cd /tmp
 exec /nanovm/busybox env -i HOME=/tmp LANG=C LD_LIBRARY_PATH=/lib /java/bin/java -Xms16m -Xmx64m -cp /classes Ledger
 START
+if ((short_poll)); then
+    sed -i 's/ Ledger$/ Ledger poll-10ms/' nanovm/start
+    grep -q ' Ledger poll-10ms$' nanovm/start
+fi
+if ((cds)); then
+    # Generate the base archive with this exact linked runtime. Require
+    # the guest to use it so a fallback cannot mask a broken fixture.
+    java/bin/java -Xms16m -Xmx64m -Xshare:dump
+    test -s java/lib/server/classes.jsa
+    sed -i 's/ -Xms16m / -Xshare:on -Xms16m /' nanovm/start
+    grep -q ' -Xshare:on ' nanovm/start
+fi
 chmod -R a+rX .
 chmod 755 init nanovm/clock nanovm/busybox bin/sh
 sha256sum lib/* lib64/* java/lib/modules java/lib/server/libjvm.so nanovm/* >../inputs.sha256
+if ((cds)); then sha256sum java/lib/server/classes.jsa >>../inputs.sha256; fi
 find . -print0 | LC_ALL=C sort -z | cpio --null -o -H newc --owner=0:0 | gzip -n -1 > ../guest.cpio.gz
 cd ..
 sha256sum guest.cpio.gz
