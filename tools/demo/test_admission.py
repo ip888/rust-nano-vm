@@ -244,3 +244,11 @@ class Limits(unittest.TestCase):
             self.assertEqual(state["retry_after_ms"], 0)
             self.assertFalse(self.gate.waiters)
         self.assertFalse(self.gate.status("small")["retryable"])
+
+    def test_document_batch_propagates_permanent_refusal_once(self):
+        from documents import batch
+        backend = Mock()
+        backend.submit.side_effect = Busy(dict(reason="budget", retryable=False, retry_after_ms=0))
+        with self.assertRaises(Busy):
+            batch(backend, 1, 1, "stage", "batch")
+        backend.submit.assert_called_once()
