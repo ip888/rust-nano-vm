@@ -1,5 +1,5 @@
 //! Validate pinned A2 inputs. Only --initialize accesses native ARM KVM.
-//! This deliberately stops before mapping memory or running a guest.
+//! The optional offline mapping never registers RAM or runs a guest.
 use clap::Parser;
 use sha2::{Digest, Sha256};
 use std::{
@@ -16,6 +16,9 @@ mod native;
 struct Args {
     /// Private directory built with tools/arm64/verify.sh.
     board: PathBuf,
+    /// Load and read back a private RAM image without accessing KVM.
+    #[arg(long, conflicts_with = "initialize")]
+    stage: bool,
     /// After successful A1, program temporary CPU and VGIC state.
     #[arg(long)]
     initialize: bool,
@@ -79,14 +82,37 @@ fn setup(plan: &BootPlan, mut apply: impl FnMut(Step) -> Result<(), String>) -> 
 fn main() -> Result<(), String> {
     let args = Args::parse();
     let image = pinned(&args.board, "Image", 192 << 20)?;
-    let size = pinned(&args.board, "initramfs.cpio", 62 << 20)?.len();
-    let plan = BootPlan::new(&image, size as u64)?;
-    let tree = plan.tree_range(&pinned(&args.board, "board.dtb", 2 << 20)?)?;
+    let initrd = pinned(&args.board, "initramfs.cpio", 62 << 20)?;
+    let plan = BootPlan::new(&image, initrd.len() as u64)?;
+    let dtb = pinned(&args.board, "board.dtb", 2 << 20)?;
+    let tree = plan.tree_range(&dtb)?;
     println!(
         "Image {:?}, initrd {:?}, DTB {tree:?}",
         plan.image(),
         plan.initrd()
     );
+    if args.stage {
+        use vm_memory::{Bytes, GuestAddress};
+        let ram = plan.stage(&image, &initrd, &dtb)?;
+        let mut buf = [0; 16384];
+        for (mut addr, data) in [
+            (plan.image().start, image),
+            (plan.initrd().start, initrd),
+            (tree.start, dtb),
+        ] {
+            for chunk in data.chunks(buf.len()) {
+                let readback = &mut buf[..chunk.len()];
+                ram.read_slice(readback, GuestAddress(addr))
+                    .map_err(|e| e.to_string())?;
+                if readback != chunk {
+                    return Err(format!("RAM mismatch at {addr:#x}"));
+                }
+                addr += chunk.len() as u64;
+            }
+        }
+        println!("Offline RAM readback passed. No guest ran.");
+        return Ok(());
+    }
     if args.initialize {
         #[cfg(all(target_os = "linux", target_arch = "aarch64", target_endian = "little"))]
         {

@@ -1,5 +1,5 @@
 //! One vCPU, 4 KiB pages, 256 MiB RAM. Keep this model separate from x86
-//! port I/O, boot_params, PIT and CPUID. No guest allocation or KVM ioctl.
+//! port I/O, boot_params, PIT and CPUID. Only optional staging allocates memory. No KVM ioctl.
 use std::ops::Range;
 
 #[cfg(feature = "arm64-prepare")]
@@ -100,6 +100,37 @@ impl BootPlan {
         Ok(DTB..DTB + dtb.len() as u64)
     }
 
+    /// Stage all three blobs in a new zeroed guest mapping. The caller
+    /// authenticates the inputs. Recheck the layout before allocating so
+    /// bytes from another board cannot overrun an earlier plan.
+    #[cfg(feature = "arm64-prepare")]
+    pub fn stage(
+        &self,
+        image: &[u8],
+        initrd: &[u8],
+        dtb: &[u8],
+    ) -> Result<vm_memory::GuestMemoryMmap, &'static str> {
+        use vm_memory::{Bytes, GuestAddress, GuestMemoryMmap};
+        if Self::new(image, initrd.len() as u64)? != *self {
+            return Err("layout changed");
+        }
+        let tree = self.tree_range(dtb)?;
+        let mem = GuestMemoryMmap::from_ranges(&[(
+            GuestAddress(RAM.start),
+            (RAM.end - RAM.start) as usize,
+        )])
+        .map_err(|_| "allocating board RAM")?;
+        for (address, data) in [
+            (self.image.start, image),
+            (self.initrd.start, initrd),
+            (tree.start, dtb),
+        ] {
+            mem.write_slice(data, GuestAddress(address))
+                .map_err(|_| "loading boot data")?;
+        }
+        Ok(mem)
+    }
+
     /// Render only validated numeric initrd bounds. No external DTS input.
     pub fn tree_source(&self) -> String {
         include_str!("arm64.dts.in")
@@ -172,5 +203,46 @@ mod tests {
         assert!(plan.tree_range(&dtb).is_err());
         dtb[4..8].copy_from_slice(&40_u32.to_be_bytes());
         assert!(plan.tree_range(&dtb).is_err());
+    }
+
+    #[test]
+    #[cfg(feature = "arm64-prepare")]
+    fn stage_private_boot_memory_with_zero_bss() {
+        use vm_memory::{Bytes, GuestAddress};
+        let image = kernel(0x80000, 2 * MIB, 2);
+        let plan = BootPlan::new(&image, 3).unwrap();
+        let mut dtb = [0u8; 73];
+        for (index, word) in [
+            (0, 0xd00d_feed_u32),
+            (4, 73),
+            (8, 56),
+            (12, 72),
+            (16, 40),
+            (20, 17),
+            (32, 1),
+            (36, 16),
+            (56, 1),
+            (68, 9),
+        ] {
+            dtb[index..index + 4].copy_from_slice(&word.to_be_bytes());
+        }
+        assert!(plan.stage(&image, b"long", &dtb).is_err());
+        assert!(plan.stage(&image, b"abc", &dtb[..72]).is_err());
+        assert!(plan.stage(&kernel(0, 2 * MIB, 2), b"abc", &dtb).is_err());
+        let mem = plan.stage(&image, b"abc", &dtb).unwrap();
+        for (address, expected) in [
+            (plan.image().start, image.as_slice()),
+            (plan.image().start + 64, &[0; 64]),
+            (plan.image().end - 64, &[0; 64]),
+            (INITRD, b"abc"),
+            (plan.registers()[0], dtb.as_slice()),
+        ] {
+            let mut bytes = vec![0; expected.len()];
+            mem.read_slice(&mut bytes, GuestAddress(address)).unwrap();
+            assert_eq!(bytes, expected);
+        }
+        mem.write_slice(b"x", GuestAddress(INITRD)).unwrap();
+        let second = plan.stage(&image, b"abc", &dtb).unwrap();
+        assert_eq!(second.read_obj::<u8>(GuestAddress(INITRD)).unwrap(), b'a');
     }
 }
