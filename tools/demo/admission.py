@@ -165,7 +165,7 @@ class Admission:
         slots = max(0, min(limits.values()))
         stale = sum(now >= end for _, end in self.holders.values())
         ready = slots >= requested
-        permanent = ticket is None and (self.budget < requested * cost or self.workers < requested)
+        permanent = self.budget < requested * cost or self.workers < requested
         reason = min(limits, key=limits.get)
         if permanent:
             reason = "budget" if self.budget < requested * cost else "workers"
@@ -225,6 +225,8 @@ class Admission:
                         if len(self.waiters) >= 2 * self.workers:
                             raise Busy(dict(state, reason="wait_limit"))
                         self.waiters[ticket] = _Wait(name, deadline, cancel)
+                    if not state["retryable"]:
+                        raise Busy(state)
                     last = state
                     # Host pressure needs the ordinary cooldown. Only an
                     # active reservation or queue position can change locally.

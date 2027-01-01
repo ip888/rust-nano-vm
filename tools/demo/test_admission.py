@@ -231,3 +231,16 @@ class Limits(unittest.TestCase):
             with self.assertRaises(CancelledError), self.reserve("big", wait=True):
                 self.fail()
         self.assertFalse(self.gate.waiters)
+
+    def test_growth_beyond_total_budget_does_not_wait_or_retry(self):
+        self.gate.observe("small", 460)
+        self.cancel.wait = Mock(side_effect=AssertionError("unexpected retry"))
+        for wait in (False, True):
+            with self.assertRaises(Busy) as caught, self.reserve(wait=wait):
+                self.fail()
+            state = caught.exception.status
+            self.assertEqual(state["reason"], "budget")
+            self.assertFalse(state["retryable"])
+            self.assertEqual(state["retry_after_ms"], 0)
+            self.assertFalse(self.gate.waiters)
+        self.assertFalse(self.gate.status("small")["retryable"])
