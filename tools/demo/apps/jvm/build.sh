@@ -2,6 +2,10 @@
 # Local trusted x86-64 fixture only. Do not redistribute the runtime.
 set -euo pipefail
 umask 077
+if (( $# < 3 || $# > 4 )); then
+    echo "usage: build.sh OUT RUNTIME JDK [--compact|--cds]" >&2
+    exit 2
+fi
 here=$(cd "$(dirname "$0")" && pwd)
 src=$(cd "$here/../../../.." && pwd)
 out=$1; runtime=$2; jdk=$3
