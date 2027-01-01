@@ -50,6 +50,14 @@ def guest(api, vm):
             if k in ("MemAvailable", "MemTotal", "Cached", "AnonPages", "Dirty")}
 
 
+def cpu_us():
+    """Cumulative CPU of this runner and children it has waited for."""
+    import resource
+    usage = [resource.getrusage(who) for who in (resource.RUSAGE_SELF, resource.RUSAGE_CHILDREN)]
+    return {field: round(sum(getattr(row, field) for row in usage) * 1e6)
+            for field in ("ru_utime", "ru_stime")}
+
+
 def profile(args, trace, record):
     start = now()
     b = args.runtime / "bin"
@@ -66,18 +74,20 @@ def profile(args, trace, record):
     args.fork_clock = True
     args.server, args.worker, args.jailer = (b / name for name in
         ("nanovm-control-plane", "nanovm-vmm-child", "nanovm-jailer"))
+    # Keep the exact inputs even for a denied run. A controller-only
+    # experiment can use identical guest, kernel and worker bytes.
+    record.update(app=app, archive=args.sha256, engine=digest(args.worker), kernel=digest(args.kernel),
+                  controller=digest(args.server), jailer=digest(args.jailer),
+                  memory_mib=memory, workers=args.workers, budget_mib=args.budget_mib, forks=[])
     subprocess.run([b / "nanovm", "doctor", "--memory-mib", str(memory * args.workers),
                     "--snapshot-dir", args.output], check=True, timeout=20)
     gate = Admission({app: memory}, args.workers, args.budget_mib, lambda: Host.read(args.output))
     require(gate.initial == initial, "host OOM during verification")
-    capacity = gate.status(app)
+    capacity = gate.status(app, requested=args.workers)
     if capacity["available_slots"] < args.workers:
-        raise Busy(dict(capacity, status="BUSY", reason="requested_width", retryable=True,
-                        retry_after_ms=500))
+        raise Busy(dict(capacity, requested_workers=args.workers))
     cancel = threading.Event()
     ids, seen = set(), set()
-    record.update(app=app, archive=args.sha256, engine=digest(args.worker), kernel=digest(args.kernel),
-                  memory_mib=memory, workers=args.workers, budget_mib=args.budget_mib, forks=[])
 
     def reserve():
         return gate.reserve(app, time.monotonic()+15, cancel, wait=True)
@@ -214,6 +224,7 @@ def main():
     a.output.mkdir()
     trace, record = Trace(), {}
     thread = threading.Thread(target=trace.collect)
+    before = cpu_us()
     thread.start()
     try:
         profile(a, trace, record)
@@ -225,6 +236,9 @@ def main():
         trace.stop.set()
         thread.join()
         trace.mark()
+        after = cpu_us()
+        record.update(cpu_user_us=after["ru_utime"] - before["ru_utime"],
+                      cpu_system_us=after["ru_stime"] - before["ru_stime"])
         (a.output/"trace.json").write_text(json.dumps(trace.rows))
         (a.output/"report.json").write_text(json.dumps(record, indent=2))
         if trace.error:
