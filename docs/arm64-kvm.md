@@ -85,8 +85,8 @@ Repeat on a native host before publishing any performance or support claim.
 A0 passed native builds and device-free CI plus QEMU userspace checks
 through [#541](https://github.com/ip888/rust-nano-vm/pull/541).
 [Track A1–A4](https://github.com/ip888/rust-nano-vm/issues/527) separately.
-The opt-in example sets up a temporary board. It has no guest memory
-mapping, serial or vsock device loop, KVM_RUN or snapshot support.
+The opt-in example sets up a temporary board. It has no KVM memory
+registration, serial or vsock device loop, KVM_RUN or snapshot support.
 
 Build the pinned fixture on the [reference builder](../tools/arm64/README.md).
 Keep its private board directory outside the checkout. Run these checks from
@@ -97,6 +97,12 @@ board=/private/workspace/board
 cargo test --locked -p vm-kvm --features arm64-prepare --lib --example arm64_prepare
 cargo run --locked -p vm-kvm --features arm64-prepare --example arm64_prepare -- "$board"
 ```
+
+Add `--stage` after `"$board"` to allocate a private 256 MiB guest
+mapping, load the three verified files at their planned guest addresses
+and compare every byte using a 16 KiB buffer. This device-free mode releases
+the mapping on return. It cannot be combined with `--initialize`. A pass
+only verifies memory placement. Native boot and restore remain open.
 
 The default prints a plan after verifying the pinned Image, initramfs and
 DTB against the compiled-in manifest. No device is opened. For native tests

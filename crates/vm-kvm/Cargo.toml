@@ -59,7 +59,7 @@ seccompiler = { workspace = true, optional = true }
 default = []
 # Standalone capability example. Do not pull in the x86 boot and restore path.
 arm64-probe = ["dep:clap", "dep:kvm-ioctls", "dep:kvm-bindings"]
-arm64-prepare = ["arm64-probe", "dep:sha2", "dep:proto"]
+arm64-prepare = ["arm64-probe", "dep:sha2", "dep:proto", "dep:vm-memory"]
 # Enable the real KVM backend. Requires Linux + /dev/kvm at runtime.
 kvm = ["dep:kvm-ioctls", "dep:kvm-bindings", "dep:vm-memory", "dep:linux-loader", "dep:libc", "dep:vmm-sys-util", "dep:virtio-vsock", "dep:virtio-net", "dep:virtio-queue", "dep:proto", "dep:snapshot", "dep:serde", "dep:serde_json", "dep:seccompiler"]
 # Opt in to the userspace smoltcp TCP/IP stack as the virtio-net
