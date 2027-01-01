@@ -97,7 +97,7 @@ pub struct FleetConfig {
     /// jailer use its own cgroup, which is what you want under a
     /// systemd `Delegate=` unit.
     pub cgroup_parent: Option<PathBuf>,
-    /// How long to wait for the worker's socket to appear after
+    /// How long to wait for the worker to finish its handshake after
     /// `Command::spawn` returns. The jailer's setup + `execve` +
     /// the worker's `bind` is usually <50ms; the default of 5s
     /// covers debug builds + cold disk. Hitting the timeout
@@ -765,37 +765,42 @@ fn unwrap_response<T>(
 /// and return the open stream — the fleet keeps it alive for the
 /// rest of the worker's lifetime.
 async fn wait_for_socket_and_open(socket: &Path, timeout: Duration) -> VmResult<UnixStream> {
-    let start = std::time::Instant::now();
-    loop {
-        match UnixStream::connect(socket).await {
-            Ok(mut s) => {
-                write_frame(&mut s, &Request::Ping)
-                    .await
-                    .map_err(|e| VmError::Backend(format!("write ping: {e}")))?;
-                let resp: Response = read_frame(&mut s)
-                    .await
-                    .map_err(|e| VmError::Backend(format!("read pong: {e}")))?;
-                match resp {
-                    Response::Pong => return Ok(s),
-                    other => {
-                        return Err(VmError::Backend(format!(
-                            "worker handshake: expected Pong, got {other:?}"
-                        )));
-                    }
+    // A bound socket is not proof of readiness. Keep the write and read
+    // inside the same budget so a stalled worker reaches spawn cleanup.
+    tokio::time::timeout(timeout, async {
+        // Local workers often bind within a few milliseconds. Back off to
+        // the old polling interval for cold launches without busy waiting.
+        let mut delay = Duration::from_millis(1);
+        let mut stream = loop {
+            match UnixStream::connect(socket).await {
+                Ok(stream) => break stream,
+                Err(_) => {
+                    tokio::time::sleep(delay).await;
+                    delay = (delay * 2).min(Duration::from_millis(20));
                 }
             }
-            Err(_) => {
-                if start.elapsed() >= timeout {
-                    return Err(VmError::Backend(format!(
-                        "worker never bound socket {} within {:?}",
-                        socket.display(),
-                        timeout
-                    )));
-                }
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
+        };
+        write_frame(&mut stream, &Request::Ping)
+            .await
+            .map_err(|e| VmError::Backend(format!("write ping: {e}")))?;
+        match read_frame::<_, Response>(&mut stream)
+            .await
+            .map_err(|e| VmError::Backend(format!("read pong: {e}")))?
+        {
+            Response::Pong => Ok(stream),
+            other => Err(VmError::Backend(format!(
+                "worker handshake: expected Pong, got {other:?}"
+            ))),
         }
-    }
+    })
+    .await
+    .map_err(|_| {
+        VmError::Backend(format!(
+            "worker handshake on {} timed out after {:?}",
+            socket.display(),
+            timeout
+        ))
+    })?
 }
 
 /// One request/response roundtrip on an open stream. The Mutex
@@ -1274,6 +1279,56 @@ impl Hypervisor for ProcessFleet {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn handshake_retries_until_bind_and_retains_connection() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("worker.sock");
+        let server = async {
+            tokio::time::sleep(Duration::from_millis(8)).await;
+            let listener = tokio::net::UnixListener::bind(&path).unwrap();
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let request: Request = read_frame(&mut stream).await.unwrap();
+            assert!(matches!(request, Request::Ping));
+            write_frame(&mut stream, &Response::Pong).await.unwrap();
+            stream
+        };
+        let (client, mut peer) = tokio::time::timeout(Duration::from_secs(3), async {
+            tokio::join!(
+                wait_for_socket_and_open(&path, Duration::from_secs(2)),
+                server
+            )
+        })
+        .await
+        .unwrap();
+        let mut client = client.unwrap();
+        write_frame(&mut peer, &Response::Pong).await.unwrap();
+        let response: Response = read_frame(&mut client).await.unwrap();
+        assert!(matches!(response, Response::Pong));
+    }
+
+    #[tokio::test]
+    async fn handshake_bounds_a_silent_peer_and_closes_stream() {
+        use tokio::io::AsyncReadExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("worker.sock");
+        let listener = tokio::net::UnixListener::bind(&path).unwrap();
+        let server = async {
+            let (mut peer, _) = listener.accept().await.unwrap();
+            let request: Request = read_frame(&mut peer).await.unwrap();
+            assert!(matches!(request, Request::Ping));
+            assert_eq!(peer.read(&mut [0; 1]).await.unwrap(), 0);
+        };
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(3), async {
+            tokio::join!(
+                wait_for_socket_and_open(&path, Duration::from_millis(200)),
+                server
+            )
+        })
+        .await
+        .unwrap();
+        assert!(result.unwrap_err().to_string().contains("timed out"));
+    }
 
     #[test]
     fn listing_stopped_vm_hides_but_does_not_clear_cached_endpoints() {
