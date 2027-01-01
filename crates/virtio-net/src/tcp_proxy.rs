@@ -176,23 +176,9 @@ impl TcpProxy {
         // sees our echoed data.
         stream.set_nonblocking(true)?;
 
-        let handle = self.backend.open_client_socket(self.guest_endpoint);
-
-        // Phase 1 — wait for the guest to accept our SYN.
-        if let Err(e) = self.wait_for_handshake(handle, stop) {
-            self.backend.close_socket(handle);
-            return Err(e);
-        }
-
-        // Phase 2 — shuttle bytes until either side closes.
-        let result = self.pump_bytes(stream, handle, stop);
-
-        // Idempotent: close_socket on an already-closed handle is
-        // harmless. We still close explicitly on the success path
-        // so the FIN gets emitted before the backend owns the
-        // socket for TIME_WAIT bookkeeping.
-        self.backend.close_socket(handle);
-        result
+        let socket = self.backend.open_bridge_socket(self.guest_endpoint);
+        self.wait_for_handshake(socket.handle, stop)?;
+        self.pump_bytes(stream, socket.handle, stop)
     }
 
     /// Production accept loop: take ownership of `listener`, accept
