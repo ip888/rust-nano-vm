@@ -152,6 +152,9 @@ class LocalTests(unittest.TestCase):
         with patch("session.doctor"), self.assertRaises(session.Busy) as exc:
             s.scale(2)
         self.assertEqual(exc.exception.status["available_slots"], 1)
+        self.assertEqual(exc.exception.status["reason"], "budget")
+        self.assertFalse(exc.exception.status["retryable"])
+        self.assertEqual(exc.exception.status["minimum_budget_mib"], 512)
         self.assertEqual(gate.used, 0)
 
     def test_session_capacity_respects_cpu_affinity(self):
@@ -179,3 +182,16 @@ class LocalTests(unittest.TestCase):
                 self.assertEqual(status["reserved_mib"], 0)
                 prepare.assert_called_once()
                 start.assert_not_called()
+
+    def test_partial_capacity_reports_limiting_resource(self):
+        for ram, disk, reason in [(1700, 4096, "ram"), (4096, 2200, "disk")]:
+            gate = session.Admission({"local": 192}, 2, 512,
+                                     lambda: session.Host(ram, 8192, disk, 0, 0))
+            self.assertEqual(gate.status("local")["status"], "READY")
+            status = gate.status("local", requested=2)
+            self.assertEqual(status["available_slots"], 1)
+            self.assertEqual(status["status"], "BUSY")
+            self.assertEqual(status["reason"], reason)
+            self.assertTrue(status["retryable"])
+            self.assertGreater(status["retry_after_ms"], 0)
+            self.assertEqual(gate.used, 0)

@@ -225,10 +225,10 @@ class Session:
                 return self.worker(cancel)
 
         if self.gate:
-            capacity = self.gate.status("local")
+            capacity = self.gate.status("local", requested=workers)
             if capacity["available_slots"] < workers:
-                raise Busy(dict(capacity, status="BUSY", reason=capacity["reason"] or "insufficient_slots",
-                                retryable=True, retry_after_ms=500))
+                raise Busy(dict(capacity, requested_workers=workers,
+                                minimum_budget_mib=workers * capacity["next_mib"]))
         with ThreadPoolExecutor(max_workers=workers) as pool:
             try:
                 jobs = [pool.submit(launch) for _ in range(workers)]
@@ -280,14 +280,12 @@ def run(args, root):
                          lambda: Host.read(root))
         require(gate.initial == initial, "host OOM during preparation")
         if args.action == "run":
-            capacity = gate.status("local")
+            capacity = gate.status("local", requested=width)
             minimum = width * capacity["next_mib"]
             capacity.update(memory_mib=memory, requested_workers=width, minimum_budget_mib=minimum,
                             preflight=True)
             if capacity["available_slots"] < width:
-                reason = "budget" if budget < minimum else capacity["reason"] or "insufficient_slots"
-                raise Busy(dict(capacity, status="BUSY", reason=reason, retryable=reason != "budget",
-                                retry_after_ms=0 if reason == "budget" else 500))
+                raise Busy(capacity)
             if check:
                 emit("capacity", **capacity)
                 return

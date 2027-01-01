@@ -153,6 +153,8 @@ def batch(backend, count, workers, operation, run_id):
                 value = backend.submit(job, data, deadline=deadline)
                 break
             except Busy as exc:
+                if exc.status.get("retryable") is not True:
+                    raise
                 quota += isinstance(exc, Refused)
                 delay = exc.status["retry_after_ms"] / 1000
                 if attempt == 10 or time.monotonic() + delay >= deadline:

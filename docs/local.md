@@ -168,7 +168,9 @@ holds no reservation. Omit `--check` to run. Keep `--budget-mib` for
 admission during execution. If omitted during a check, the budget defaults
 to the worker count multiplied by (guest MiB + 64). The check always
 applies admission pressure thresholds, even for an unbudgeted preview.
-A budget refusal exits 75 and reports `minimum_budget_mib`. Reduce width
+When only part of the requested width fits, check `available_slots` and
+`reason` for the limiting resource. For example, a two-worker request
+with one free slot can report `ram` or `disk`. A budget refusal exits 75 and reports `minimum_budget_mib`. Reduce width
 or adjust the budget within your host limits. Temporary pressure returns
 a positive retry delay. A failed host or input check exits 1. Interrupting
 the controller emits `cancelled` and exits 130.

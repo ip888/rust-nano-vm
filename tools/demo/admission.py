@@ -87,6 +87,24 @@ class Admission:
 
         self.holders = {}
         self.waiters = {}
+        self.changed = threading.Event()
+
+    def _notify(self):
+        # Rotate under the same lock as the capacity sample. An old event
+        # stays set even if a release happens just before the waiter parks.
+        if self.waiters:
+            self.changed.set()
+            self.changed = threading.Event()
+
+    @staticmethod
+    def _park(changed, cancel, seconds):
+        # Event has no wait-any. Bound cancellation latency without sampling
+        # procfs more often while host pressure is unchanged.
+        end = time.monotonic() + seconds
+        while not cancel.is_set():
+            left = end - time.monotonic()
+            if left <= 0 or changed.wait(min(0.05, left)):
+                return
 
     def _cost(self, name):
         return max(self.memory[name], self.high[name]) + 64
@@ -103,7 +121,7 @@ class Admission:
                 self.high[name] = max(self.high[name], mib)
                 self._recount()
 
-    def _view(self, name, ticket=None, bypass=None):
+    def _view(self, name, ticket=None, bypass=None, requested=1):
         host = self.read()
         if host.oom_kills != self.initial:
             raise RuntimeError("host OOM count changed, stop the runner")
@@ -146,16 +164,23 @@ class Admission:
                 bypass.append(pending)
         slots = max(0, min(limits.values()))
         stale = sum(now >= end for _, end in self.holders.values())
-        return dict(status="READY" if slots else "BUSY", retryable=not slots,
-                    reason=None if slots else min(limits, key=limits.get),
-                    retry_after_ms=0 if slots else 500, available_slots=slots, active=self.active,
+        ready = slots >= requested
+        permanent = self.budget < requested * cost or self.workers < requested
+        reason = min(limits, key=limits.get)
+        if permanent:
+            reason = "budget" if self.budget < requested * cost else "workers"
+        return dict(status="READY" if ready else "BUSY", retryable=not ready and not permanent,
+                    reason=None if ready else reason,
+                    retry_after_ms=0 if ready or permanent else 500, available_slots=slots, active=self.active,
                     budget_mib=self.budget, reserved_mib=self.used, next_mib=cost,
                     waiting=len(self.waiters), stale_reservations=stale,
                     observed_peak_mib=self.high[name], template=name, host=asdict(host))
 
-    def status(self, name):
+    def status(self, name, *, requested=1):
+        if type(requested) is not int or requested not in (1, 2, 4):
+            raise ValueError("invalid requested width")
         with self.lock:
-            return self._view(name)
+            return self._view(name, requested=requested)
 
     @contextmanager
     def reserve(self, name, deadline, cancel, *, wait=False, job_deadline=None):
@@ -185,7 +210,8 @@ class Admission:
                             raise Busy(last)
                         raise TimeoutError("admission deadline")
                     if state["available_slots"]:
-                        self.waiters.pop(ticket, None)
+                        if self.waiters.pop(ticket, None) is not None:
+                            self._notify()
                         for pending in bypass:
                             pending.skips += 1
                         self.holders[ticket] = name, job_deadline
@@ -194,18 +220,29 @@ class Admission:
                         break
                     if last is None:
                         self.deferrals += 1
-                        if not wait:
-                            raise Busy(state)
+                    if not wait or not state["retryable"]:
+                        raise Busy(state)
+                    if last is None:
                         if len(self.waiters) >= 2 * self.workers:
                             raise Busy(dict(state, reason="wait_limit"))
                         self.waiters[ticket] = _Wait(name, deadline, cancel)
                     last = state
-                cancel.wait(min(left, state["retry_after_ms"] / 1000))
+                    # Host pressure needs the ordinary cooldown. Only an
+                    # active reservation or queue position can change locally.
+                    local = state["reason"] != "pressure" and (self.active or state["reason"] == "turn")
+                    changed = self.changed if local else None
+                delay = min(left, state["retry_after_ms"] / 1000)
+                if changed is None:
+                    cancel.wait(delay)
+                else:
+                    self._park(changed, cancel, delay)
             if cancel.is_set():
                 raise CancelledError()
             yield int((self.clock() - start) * 1e6)
         finally:
             with self.lock:
-                self.waiters.pop(ticket, None)
-                self.holders.pop(ticket, None)
+                waiting = self.waiters.pop(ticket, None)
+                held = self.holders.pop(ticket, None)
                 self._recount()
+                if waiting is not None or held is not None:
+                    self._notify()
