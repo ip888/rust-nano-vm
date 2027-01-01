@@ -92,3 +92,21 @@ pass the guard. Use the following procedure on an approved host with additional 
    unexplained retry, pressure stop, missing ack, loss of isolation or
    residual VM, socket, snapshot or worker. Compare the entire path.
    No smaller Petclinic configuration has passed this gate.
+
+## Additional fixture comparisons
+
+Build separate fresh directories with the same pinned inputs. Leave
+the fourth argument empty for the ordinary control. Choose at most
+one optional fourth argument to `tools/demo/apps/jvm/build.sh`.
+
+- `--cds` creates a base class archive with the linked JVM. The fixture
+  requires `-Xshare:on` so a failed mapping cannot silently fall back.
+  The JDK class list can include classes absent from this small module
+  set. Check the dump warnings and confirm actual guest startup.
+- `--poll-10ms` changes only this fixture's fork-ID polling interval
+  from 50 to 10 ms. The watcher still handles an existing ID, runs the
+  reseed and private-file listeners, then writes the acknowledgment.
+  More frequent wakeups can cost CPU in long-lived guests.
+
+Compare cold HTTP, hook time, first correct response, CPU and residency
+separately. Neither option changes the SDK or application defaults.

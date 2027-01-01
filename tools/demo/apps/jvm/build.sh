@@ -3,7 +3,7 @@
 set -euo pipefail
 umask 077
 if (( $# < 3 || $# > 4 )); then
-    echo "usage: build.sh OUT RUNTIME JDK [--compact|--cds]" >&2
+    echo "usage: build.sh OUT RUNTIME JDK [--compact|--cds|--poll-10ms]" >&2
     exit 2
 fi
 here=$(cd "$(dirname "$0")" && pwd)
@@ -11,11 +11,13 @@ src=$(cd "$here/../../../.." && pwd)
 out=$1; runtime=$2; jdk=$3
 compress=()
 cds=0
+short_poll=0
 case "${4-}" in
     "") ;;
     --compact) compress=(--compress=2) ;;
     --cds) cds=1 ;;
-    *) echo "optional fourth argument must be --compact or --cds" >&2; exit 2 ;;
+    --poll-10ms) short_poll=1 ;;
+    *) echo "expected one of --compact, --cds or --poll-10ms" >&2; exit 2 ;;
 esac
 [[ "$out" = /* && "$runtime" = /* && "$jdk" = /* ]]
 mkdir -m 700 "$out"
@@ -54,6 +56,10 @@ set -eu
 cd /tmp
 exec /nanovm/busybox env -i HOME=/tmp LANG=C LD_LIBRARY_PATH=/lib /java/bin/java -Xms16m -Xmx64m -cp /classes Ledger
 START
+if ((short_poll)); then
+    sed -i 's/ Ledger$/ Ledger poll-10ms/' nanovm/start
+    grep -q ' Ledger poll-10ms$' nanovm/start
+fi
 if ((cds)); then
     # Generate the base archive with this exact linked runtime. Require
     # the guest to use it so a fallback cannot mask a broken fixture.
