@@ -266,6 +266,9 @@ struct State {
     /// when the backend's `listen_port` is non-zero. Client-mode
     /// backends (proxy side) skip the listener entirely.
     echo_handle: Option<SocketHandle>,
+    // SocketHandle is a reusable slot index. A bridge can still be
+    // draining a closed connection or returning from a blocked OS write.
+    bridged: std::collections::HashSet<SocketHandle>,
     /// Port the echo listener is bound to (0 means "no listener,
     /// client-mode only"). Also used to re-arm the listener after
     /// a connection fully tears down.
@@ -424,7 +427,7 @@ impl State {
                 let smoltcp::socket::Socket::Tcp(t) = s;
                 (t.state() == tcp::State::Closed).then_some(h)
             })
-            .filter(|h| Some(*h) != echo)
+            .filter(|h| Some(*h) != echo && !self.bridged.contains(h))
             .collect();
 
         for h in dead {
@@ -476,6 +479,27 @@ impl State {
             }
         }
         0
+    }
+}
+
+/// Keep the slot assigned through the last operation of the bridge,
+/// including both halves of shutdown and failed handshakes.
+pub(crate) struct BridgeSocket<'a> {
+    backend: &'a SmoltcpBackend,
+    pub(crate) handle: SocketHandle,
+}
+
+impl Drop for BridgeSocket<'_> {
+    fn drop(&mut self) {
+        // Never panic on a poisoned backend during unwinding.
+        if let Ok(mut state) = self.backend.inner.lock() {
+            state.bridged.remove(&self.handle);
+            state.sockets.get_mut::<tcp::Socket>(self.handle).close();
+            state.poll_and_echo();
+        }
+        if !std::thread::panicking() {
+            self.backend.notify_rx_available();
+        }
     }
 }
 
@@ -563,6 +587,7 @@ impl SmoltcpBackend {
                 iface,
                 sockets,
                 echo_handle,
+                bridged: Default::default(),
                 listen_port: cfg.listen_port,
                 next_ephemeral_port: 49_152,
                 echo_pending: Vec::new(),
@@ -668,6 +693,17 @@ impl SmoltcpBackend {
     /// queue on wake. Closes Copilot finding #4252252295 from
     /// PR #283.
     pub fn open_client_socket(&self, remote: IpEndpoint) -> SocketHandle {
+        self.open_socket(remote, false)
+    }
+
+    pub(crate) fn open_bridge_socket(&self, remote: IpEndpoint) -> BridgeSocket<'_> {
+        BridgeSocket {
+            backend: self,
+            handle: self.open_socket(remote, true),
+        }
+    }
+
+    fn open_socket(&self, remote: IpEndpoint, bridge: bool) -> SocketHandle {
         let mut state = self
             .inner
             .lock()
@@ -704,6 +740,9 @@ impl SmoltcpBackend {
             .connect(cx, remote, local_port)
             .expect("connect on a fresh TCP socket should always enqueue a SYN");
 
+        if bridge {
+            state.bridged.insert(handle);
+        }
         // Pump once so the SYN gets emitted into the outbound
         // frame queue right away rather than only on the next
         // read_frame/write_frame.
@@ -1118,6 +1157,32 @@ mod tests {
         let bk = SmoltcpBackend::new();
         let handle = bk.open_client_socket(IpEndpoint::new(IpAddress::v4(169, 254, 0, 2), 80));
         bk.close_socket(handle);
+    }
+
+    #[test]
+    fn closed_bridge_keeps_its_slot_until_final_cleanup() {
+        let backend = SmoltcpBackend::new();
+        let remote = IpEndpoint::new(IpAddress::v4(169, 254, 0, 2), 80);
+        let first = backend.open_bridge_socket(remote);
+        let old = first.handle;
+        // The guest side can close before the old bridge thread exits.
+        backend.close_socket(old);
+        assert_eq!(backend.socket_state(old), tcp::State::Closed);
+        let second = backend.open_bridge_socket(remote);
+        assert_ne!(old, second.handle);
+        let state = backend.socket_state(second.handle);
+        assert_ne!(state, tcp::State::Closed);
+        drop(first);
+        assert_eq!(backend.socket_state(second.handle), state);
+        let third = backend.open_bridge_socket(remote);
+        assert_eq!(third.handle, old);
+        drop((second, third));
+        let state = backend.inner.lock().unwrap();
+        assert!(state.bridged.is_empty());
+        assert!(state
+            .sockets
+            .iter()
+            .all(|(h, _)| Some(h) == state.echo_handle));
     }
 
     #[test]
