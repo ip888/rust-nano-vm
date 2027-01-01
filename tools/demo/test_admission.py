@@ -131,7 +131,7 @@ class Limits(unittest.TestCase):
                 self.assertEqual(caught.exception.status["reason"], "turn")
                 holder.__exit__(None, None, None)
                 self.assertEqual(self.gate.status("small")["available_slots"], 0)
-            self.cancel.wait = Mock(side_effect=during)
+            self.gate._park = lambda *args: during(None)
             with self.reserve("big", wait=True):
                 self.assertEqual(self.gate.used, 448)
         self.assertEqual(self.gate.status("small")["waiting"], 0)
@@ -187,3 +187,47 @@ class Limits(unittest.TestCase):
         with self.assertRaises(TimeoutError):
             fleet.invoke(dict(template="go"), 1, 0, self.cancel)
         fleet.admit.assert_called_once()
+
+    def test_release_before_park_wakes_and_resamples_pressure(self):
+        with self.reserve() as _:
+            holder = next(iter(self.gate.holders))
+            first = self.gate.changed
+            def release(changed, cancel, seconds):
+                self.assertIs(changed, first)
+                # Signal a queue change before wait begins. Neither a wake
+                # nor a stale sample is permission to launch.
+                with self.gate.lock:
+                    self.gate._notify()
+                self.assertTrue(changed.is_set())
+                self.assertFalse(self.gate.changed.is_set())
+                self.host = replace(self.host, memory_full_avg10=2)
+            self.gate._park = release
+            self.cancel.wait = lambda _: self.cancel.set()
+            with self.assertRaises(CancelledError), self.reserve("big", wait=True):
+                self.fail()
+            self.assertIn(holder, self.gate.holders)
+            self.assertTrue(self.gate.paused)
+            self.assertFalse(self.gate.waiters)
+
+    def test_release_wakes_waiter_without_losing_its_turn(self):
+        holder = self.reserve()
+        with holder:
+            def release(changed, cancel, seconds):
+                holder.__exit__(None, None, None)
+                self.assertTrue(changed.is_set())
+                self.assertEqual(self.gate.status("small")["reason"], "turn")
+            self.gate._park = release
+            with self.reserve("big", wait=True):
+                self.assertEqual(self.gate.used, 448)
+        self.assertFalse(self.gate.waiters)
+        self.assertFalse(self.gate.holders)
+
+    def test_cancel_during_local_wait(self):
+        def cancel(timeout):
+            self.cancel.set()
+            return False
+        self.gate.changed.wait = cancel
+        with self.reserve():
+            with self.assertRaises(CancelledError), self.reserve("big", wait=True):
+                self.fail()
+        self.assertFalse(self.gate.waiters)

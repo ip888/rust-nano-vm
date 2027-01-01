@@ -87,6 +87,24 @@ class Admission:
 
         self.holders = {}
         self.waiters = {}
+        self.changed = threading.Event()
+
+    def _notify(self):
+        # Rotate under the same lock as the capacity sample. An old event
+        # stays set even if a release happens just before the waiter parks.
+        if self.waiters:
+            self.changed.set()
+            self.changed = threading.Event()
+
+    @staticmethod
+    def _park(changed, cancel, seconds):
+        # Event has no wait-any. Bound cancellation latency without sampling
+        # procfs more often while host pressure is unchanged.
+        end = time.monotonic() + seconds
+        while not cancel.is_set():
+            left = end - time.monotonic()
+            if left <= 0 or changed.wait(min(0.05, left)):
+                return
 
     def _cost(self, name):
         return max(self.memory[name], self.high[name]) + 64
@@ -185,7 +203,8 @@ class Admission:
                             raise Busy(last)
                         raise TimeoutError("admission deadline")
                     if state["available_slots"]:
-                        self.waiters.pop(ticket, None)
+                        if self.waiters.pop(ticket, None) is not None:
+                            self._notify()
                         for pending in bypass:
                             pending.skips += 1
                         self.holders[ticket] = name, job_deadline
@@ -200,12 +219,22 @@ class Admission:
                             raise Busy(dict(state, reason="wait_limit"))
                         self.waiters[ticket] = _Wait(name, deadline, cancel)
                     last = state
-                cancel.wait(min(left, state["retry_after_ms"] / 1000))
+                    # Host pressure needs the ordinary cooldown. Only an
+                    # active reservation or queue position can change locally.
+                    local = state["reason"] != "pressure" and (self.active or state["reason"] == "turn")
+                    changed = self.changed if local else None
+                delay = min(left, state["retry_after_ms"] / 1000)
+                if changed is None:
+                    cancel.wait(delay)
+                else:
+                    self._park(changed, cancel, delay)
             if cancel.is_set():
                 raise CancelledError()
             yield int((self.clock() - start) * 1e6)
         finally:
             with self.lock:
-                self.waiters.pop(ticket, None)
-                self.holders.pop(ticket, None)
+                waiting = self.waiters.pop(ticket, None)
+                held = self.holders.pop(ticket, None)
                 self._recount()
+                if waiting is not None or held is not None:
+                    self._notify()
