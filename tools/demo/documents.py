@@ -15,11 +15,11 @@ import threading
 import time
 
 from admission import Admission, Busy, Host, worker_peak
-from binary import memory_sample, now, wait
+from binary import memory_sample, now
 from execution import Backend, Refused, Request, Result
 from invoice import Invoice, fixtures, response, warm
 from mixed import remaining
-from recovery import read
+from recovery import read, wait_file
 from smoke import digest, headroom, oom_count, require, run_private, sync_clock
 from static_image import pack
 
@@ -88,7 +88,7 @@ class InvoiceDriver:
             identity = read(call, vm, "/run/nanovm/fork_id").strip().decode("ascii")
             require(re.fullmatch(r"[A-Za-z0-9_-]{1,128}", identity), "invalid fork identity")
             sync_clock(call, vm)
-            ack = wait(lambda: read(call, vm, "/tmp/fork-ack"), remaining(deadline, cancel))
+            ack = wait_file(self.api, vm, "/tmp/fork-ack", remaining(deadline, cancel), cancel)
             require(ack.strip() == identity.encode(), "wrong acknowledgment")
             ready = now() - start
             if self.before_input is not None:
@@ -100,7 +100,7 @@ class InvoiceDriver:
             written = call(f"/vms/{vm}/files", "POST", {
                 "path": "/tmp/request", "content": list(payload), "mode": 0o644})
             require(written["bytes"] == len(payload), "short input")
-            raw = wait(lambda: read(call, vm, "/tmp/result"), remaining(deadline, cancel))
+            raw = wait_file(self.api, vm, "/tmp/result", remaining(deadline, cancel), cancel)
             verdict = None
             if mode == "pipeline":
                 raw, verdict = raw.rsplit(b" ", 1)

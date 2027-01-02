@@ -11,8 +11,8 @@ import secrets
 import signal
 import sqlite3
 
-from binary import memory_sample, now, wait
-from recovery import read
+from binary import memory_sample, now
+from recovery import read, wait_file
 from smoke import digest, headroom, oom_count, require, run_private, sync_clock
 from static_image import pack
 
@@ -108,7 +108,7 @@ def warm(api, app, memory):
     vm = api("/vms", "POST", {"template": app, "memory_mib": memory, "port_forwards": []})["id"]
     api(f"/vms/{vm}/start", "POST")
     sync_clock(api, vm)
-    require(wait(lambda: read(api, vm, "/tmp/ready"), 15) == b"invoice-v1", "worker unavailable")
+    require(wait_file(api, vm, "/tmp/ready", 15) == b"invoice-v1", "worker unavailable")
     idle = api(f"/vms/{vm}/exec", "POST", {
         "program": "/nanovm/busybox", "args": ["sh", "-ec",
             'for f in /tmp/fork-ack /tmp/request /tmp/result /run/nanovm/fork_id; do '
@@ -143,7 +143,7 @@ def exercise(api, app, memory, args, initial, db):
                     "invalid or repeated identity")
             identities.add(identity)
             sync_clock(api, vm)
-            ack = wait(lambda vm=vm: read(api, vm, "/tmp/fork-ack"), 10)
+            ack = wait_file(api, vm, "/tmp/fork-ack", 10)
             require(ack.strip() == identity.encode(), "fork acknowledgment mismatch")
             stage = f"analyze-{revision}"
             sample = {"run_id": inv.run_id, "stage_id": stage, "fork_us": fork_us,
@@ -167,7 +167,7 @@ def exercise(api, app, memory, args, initial, db):
         sampled = memory_sample(os.getpid())
         results = []
         for vm, binding, _, sample, start in guests:
-            raw = wait(lambda vm=vm: read(api, vm, "/tmp/result"), 10)
+            raw = wait_file(api, vm, "/tmp/result", 10)
             result = response(raw, binding)
             if binding[:2] == [invoices[0].run_id, "analyze-0"]:
                 require(result == (2, 30, 1, 1, 0), "missing deliberate first-stage omission")

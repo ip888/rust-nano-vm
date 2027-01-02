@@ -144,7 +144,7 @@ class LeaseTests(unittest.TestCase):
                 return cancel
             self.store.started.side_effect = started
             with patch("documents.warm", return_value=(1, {})), patch("documents.sync_clock"), \
-                    patch("documents.read", return_value=b"worker"):
+                    patch("documents.read", return_value=b"worker"), patch("documents.wait_file", return_value=b"worker"):
                 backend.prepare()
                 with self.assertRaises(CancelledError if cancel else Stale):
                     client.submit(Lease(job, uuid4(), 1), payload, self.stop, time.monotonic()+5)

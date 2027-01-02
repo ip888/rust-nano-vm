@@ -668,6 +668,9 @@ pub(crate) struct FileReadResponse {
 /// Query parameters for `GET /v1/vms/{id}/files`.
 #[derive(Debug, Deserialize)]
 pub(crate) struct FilePathQuery {
+    /// Opt in to redacted, versioned guest read failures.
+    #[serde(default)]
+    pub probe_v1: bool,
     /// Absolute path inside the guest (or on the host for the mock backend).
     pub path: String,
 }
@@ -1064,9 +1067,16 @@ pub fn openapi_spec() -> Value {
                             "in": "query",
                             "required": true,
                             "schema": { "type": "string" }
-                        }
+                        },
+                        { "name": "probe_v1", "in": "query", "schema": { "type": "boolean", "default": false },
+                          "description": "Opt into typed read errors. Only 409 guest_file_pending_v1 indicates a missing guest path." }
                     ],
                     "responses": {
+                        "409": { "description": "Check error.code. Only guest_file_pending_v1 may be polled." },
+                        "403": { "description": "Forbidden" },
+                        "502": { "description": "Guest transport failure" },
+                        "504": { "description": "Guest deadline" },
+                        "500": { "description": "Guest I/O, unknown or legacy backend error" },
                         "200": {
                             "description": "File content",
                             "content": {

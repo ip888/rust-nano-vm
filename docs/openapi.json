@@ -1387,6 +1387,15 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "description": "Opt into typed read errors. Only 409 guest_file_pending_v1 indicates a missing guest path.",
+            "in": "query",
+            "name": "probe_v1",
+            "schema": {
+              "default": false,
+              "type": "boolean"
+            }
           }
         ],
         "responses": {
@@ -1399,6 +1408,21 @@
               }
             },
             "description": "File content"
+          },
+          "403": {
+            "description": "Forbidden"
+          },
+          "409": {
+            "description": "Check error.code. Only guest_file_pending_v1 may be polled."
+          },
+          "500": {
+            "description": "Guest I/O, unknown or legacy backend error"
+          },
+          "502": {
+            "description": "Guest transport failure"
+          },
+          "504": {
+            "description": "Guest deadline"
           }
         },
         "summary": "Read a file from the guest filesystem"

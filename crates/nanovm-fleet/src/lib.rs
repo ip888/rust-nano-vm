@@ -754,7 +754,12 @@ fn unwrap_response<T>(
     extract: impl FnOnce(Response) -> Result<T, Response>,
 ) -> VmResult<T> {
     match resp {
-        Response::Error { code, message } => Err(match code {
+        Response::Error {
+            code: ErrorCode::Backend,
+            guest_file_v1: Some(kind),
+            ..
+        } => Err(VmError::GuestFile(kind)),
+        Response::Error { code, message, .. } => Err(match code {
             // The wire format doesn't carry the offending id/state
             // tuple — we lose precision on the typed error here.
             // The orchestrator already has the id from the request
@@ -1285,13 +1290,23 @@ impl Hypervisor for ProcessFleet {
     }
 
     fn read_file(&self, id: VmId, path: String) -> VmResult<Vec<u8>> {
-        let resp = self.dispatch_remapped(id, |worker_id| Request::ReadFile {
-            id: worker_id,
-            path,
-        })?;
+        let resp = self
+            .dispatch_remapped(id, |worker_id| Request::ReadFile {
+                id: worker_id,
+                path,
+            })
+            .map_err(|e| match e {
+                VmError::Backend(_) => VmError::GuestFile(vm_core::GuestFileError::Transport),
+                other => other,
+            })?;
         unwrap_response(resp, |r| match r {
             Response::Bytes { content } => Ok(content),
             other => Err(other),
+        })
+        .map_err(|e| match e {
+            // Legacy workers have no typed detail. Never parse their text.
+            VmError::Backend(_) => VmError::GuestFile(vm_core::GuestFileError::Unknown),
+            other => other,
         })
     }
 }
