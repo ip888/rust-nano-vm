@@ -1,5 +1,5 @@
 """Local session metadata and ownership tests without starting guests."""
-import os
+import stat
 from pathlib import Path
 import sys
 import tempfile
@@ -53,6 +53,10 @@ class Ownership(unittest.TestCase):
             managed.directory(alias)
         other = self.root/"open"
         other.mkdir()
-        os.chmod(other, 0o755)
-        with self.assertRaises(RuntimeError):
-            managed.directory(other)
+        # Simulate group traversal without granting it on the test host.
+        info = other.lstat()
+        with patch.object(Path, "lstat") as metadata:
+            metadata.return_value.st_uid = info.st_uid
+            metadata.return_value.st_mode = stat.S_IFDIR | 0o710
+            with self.assertRaises(RuntimeError):
+                managed.directory(other)
