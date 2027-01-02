@@ -729,24 +729,15 @@ block; "Low" is hygiene.
 - **G9 — No SBOM in release artefacts yet; no cosign-signed images.**
   Tracked by the Stage 9B sibling PR ("Add signed releases with
   SBOMs"); listed here for cross-reference.
-- **G10 — Snapshot images are not integrity-signed.** The
-  `BackingFileHeader` has a magic and a size check; there is no
-  cryptographic integrity. A host-local attacker could replace a
-  snapshot file and the VMM would restore it.
-  **Status (2026-12-23):** opt-in HMAC-SHA256 signing shipped. When
-  `NANOVM_SNAPSHOT_SIGNING_KEY` (base64, ≥ 32 bytes) is set, the
-  `SnapshotStore` put path signs the manifest over the canonical
-  JSON and the memory image's SHA-256, and the get path verifies
-  both in constant time, failing closed on a missing signature.
-  Fields live on `Manifest` (`memory_cow_sha256`, `signature`) with
-  serde defaults, so older unsigned snapshots parse unchanged for
-  deployments that have not opted in. See
-  [`crates/snapshot/src/signing.rs`](../crates/snapshot/src/signing.rs)
-  and
-  [`signed-releases.md § Snapshot manifest signing`](signed-releases.md#snapshot-manifest-signing).
-  A keyless cosign or per-deployment-key asymmetric variant is still
-  a follow-up — the shared-secret HMAC closes the host-local-tamper
-  case but does not bind the signer's identity.
+- **G10 — Partial snapshot authentication.** A valid nonempty
+  `NANOVM_SNAPSHOT_SIGNING_KEY` enables HMAC-SHA256 over the canonical
+  manifest and memory image digest at the store boundary. Every replica
+  holding the key can sign. KVM also consumes separate CPU, machine,
+  configuration and device state files outside that coverage. Restrict
+  access to the whole snapshot set throughout its lifetime. Keep an
+  independent record of the intended snapshot to detect rollback.
+  See [snapshot manifest signing](signed-releases.md#snapshot-manifest-signing)
+  and [the implementation](../crates/snapshot/src/signing.rs).
 
 ### Low
 
