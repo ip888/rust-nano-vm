@@ -45,6 +45,9 @@ class Ownership(unittest.TestCase):
             managed.save(app, dict(reserved=256))
             self.assertEqual(managed.peers(None), 256)
             self.assertEqual(managed.peers(app), 0)
+            managed.save(app, dict(changing=True, reserved=256))
+            with self.assertRaises(managed.Busy):
+                managed.peers(None)
 
     def test_symlink_and_unsafe_mode_rejected(self):
         alias = self.root/"alias"
@@ -90,3 +93,94 @@ class Ownership(unittest.TestCase):
         scope = managed.controller_scope(os.getpid())
         with self.assertRaisesRegex(RuntimeError, "present"):
             managed.reclaim_leaves(scope)
+
+    def test_resize_rejects_ambiguous_width_before_creating_state(self):
+        import simple
+        for number in ("0", "3", "-1", "65537"):
+            args = simple.parser().parse_args(["scale", "demo", "--instances", number])
+            with self.assertRaisesRegex(RuntimeError, "instances"):
+                simple.validate(args)
+
+    def test_failed_increment_and_client_disconnect_preserve_old_guest(self):
+        import socket
+        from unittest.mock import Mock
+        s = Mock()
+        s.gate.additional.return_value = dict(available_slots=3, next_mib=256)
+        s.gate.status.return_value = dict(next_mib=300)
+        s.gate.used = 256
+        s.gate.budget = 1024
+        s.cfg = dict(memory_mib=192)
+        resident = managed.Resident(s, self.root, {})
+        old = Mock()
+        resident.live = [(1, {}, old)]
+        resident.status = lambda: dict(ready=len(resident.live), admitted=len(resident.live),
+                                       app="demo", session="original")
+        restored = Mock()
+        def add():
+            if len(resident.live) == 2:
+                state = managed.record(self.root)
+                self.assertTrue(state["changing"])
+                self.assertEqual(state["reserved"], 1200)
+                raise RuntimeError("invalid acknowledgment")
+            resident.live.append((2, {}, restored))
+        resident.add = add
+        client, server = socket.socketpair()
+        with client, server, patch("managed.session.doctor"):
+            code, report = resident.resize(server, 4, 2)
+            self.assertEqual((code, report["ready"], report["requested"]), (1, 1, 4))
+            restored.close.assert_called_once()
+            old.close.assert_not_called()
+            self.assertEqual(managed.record(self.root)["reserved"], 256)
+            self.assertFalse(managed.record(self.root)["changing"])
+            client.close()
+            self.assertEqual(resident.resize(server, 2, 2)[0], 124)
+            self.assertEqual(len(resident.live), 1)
+            with self.assertRaises(RuntimeError):
+                resident.resize(server, True, 1)
+            code, report = resident.resize(server, 8, 1)
+            self.assertEqual((code, report["ready"], report["reason"]), (75, 1, "workers"))
+
+    def test_failed_delete_holds_reservation(self):
+        from unittest.mock import Mock
+        s, claim = Mock(), Mock()
+        s.api.side_effect = TimeoutError()
+        r = managed.Resident(s, self.root, {})
+        r.live = [(12, {}, claim)]
+        with self.assertRaises(TimeoutError):
+            r.remove()
+        self.assertEqual(len(r.live), 1)
+        claim.close.assert_not_called()
+
+    def test_additional_accounts_for_live_budget_and_peak_growth(self):
+        from admission import Admission, Host, Busy
+        from unittest.mock import Mock
+        import threading
+        import time
+        s = Mock()
+        s.gate = Admission({"local": 192}, 4, 512, lambda: Host(4096, 8192, 8192, 0, 0))
+        r = managed.Resident(s, self.root, {})
+        def worker(cancel, retain):
+            s.gate.observe("local", 220)
+            retain(42, {})
+        s.worker = worker
+        with s.gate.reserve("local", time.monotonic()+5, threading.Event()):
+            self.assertFalse(s.gate.additional("local", 2)["retryable"])
+            with self.assertRaises(Busy):
+                r.add()
+            self.assertEqual(s.gate.used, 568)
+            r.remove()
+            self.assertEqual(s.gate.used, 284)
+        self.assertEqual(s.gate.used, 0)
+
+    def test_once_shares_the_same_package_locks(self):
+        import simple
+        args = simple.parser().parse_args(["run", "sample", "--once"])
+        with patch("managed.STATE", self.root):
+            with managed.transient(args):
+                with self.assertRaisesRegex(RuntimeError, "active"):
+                    with managed.transient(args):
+                        self.fail("nested launch")
+            managed.save(self.root/"sample", dict(reserved=256))
+            with self.assertRaisesRegex(RuntimeError, "in use"):
+                with managed.transient(args):
+                    self.fail("duplicate guest")

@@ -63,6 +63,27 @@ or check [troubleshooting](docs/local.md#troubleshooting),
 and the [release trial](docs/local-intel.md). Custom apps need an idle,
 snapshot-safe state. The local CLI checks readiness. Verify your own results.
 
+## Keep an app running in a development package
+
+The [Linux download above](#quick-start-from-the-linux-download) still uses
+`local`. The following commands require a trusted source-built package
+with `local/managed.py`. They are unavailable in v0.0.4-rc2.
+From the verified extraction, allow one pinned BusyBox download and run
+the sample. This path needs at least 4 GiB of free swap. Use the same
+directory to inspect or stop your guests.
+
+```bash
+./nanovm app setup --download
+./nanovm app run sample
+./nanovm app scale sample --instances 2
+./nanovm app status
+./nanovm app stop sample
+```
+
+The second guest reuses the first warm snapshot. Wait for **2 of 2 ready**.
+If capacity is limited, check status and stop the remaining guest.
+See [offline setup, trusted inputs and recovery](docs/local.md#keep-an-app-running).
+
 ## Binary first QuickStart from source
 
 Start with a **trusted static Linux amd64 ET_EXEC** binary and nonsecret fixtures.

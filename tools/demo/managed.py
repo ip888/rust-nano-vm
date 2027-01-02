@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import re
 import secrets
+import select
 import shutil
 import signal
 import socket
@@ -157,10 +158,33 @@ def peers(exclude):
         directory(folder)
         state = record(folder)
         if state is not None:
+            if isinstance(state, dict) and state.get("changing"):
+                raise Busy(dict(reason="session", status="BUSY", retryable=True, retry_after_ms=500))
             cost = state.get("reserved") if isinstance(state, dict) else None
             require(type(cost) is int and 0 <= cost <= 65536, "Invalid session reservation")
             held += cost
     return held
+
+
+def available(root, exclude=None):
+    h = Host.read(root)
+    other = peers(exclude)
+    return replace(h, available_mib=h.available_mib-other, disk_free_mib=h.disk_free_mib-other)
+
+
+@contextlib.contextmanager
+def transient(args):
+    """A one-shot also shares the package's admission transaction."""
+    validate(args)
+    directory(STATE)
+    with lock(STATE) as transaction:
+        require(transaction is not None, "Another local command is active. Try again")
+        folder = STATE/args.name
+        directory(folder)
+        with lock(folder) as owner:
+            require(owner is not None and record(folder) is None,
+                    "This name is in use. Check app status or choose another name")
+            yield
 
 
 def peer(sock):
@@ -198,15 +222,22 @@ class Resident:
             stack.enter_context(self.s.gate.reserve("local", time.monotonic()+45, cancel,
                                                     job_deadline=time.monotonic()+86400))
             def retain(vm, row):
-                stack.callback(self.s.api, f"/vms/{vm}", "DELETE")
                 self.live.append((vm, proof(row), stack.pop_all()))
             self.s.worker(cancel, retain=retain)
+            if self.s.gate.used > self.s.gate.budget:
+                raise Busy(dict(status="BUSY", reason="budget", retryable=False,
+                                budget_mib=self.s.gate.budget, reserved_mib=self.s.gate.used))
 
     def remove(self):
-        self.live.pop()[2].close()
+        vm, _, reservation = self.live[-1]
+        self.s.api(f"/vms/{vm}", "DELETE")
+        reservation.close()
+        self.live.pop()
 
     def status(self):
-        inventory = {row["id"] for row in self.s.api("/vms")["vms"] if row["state"] == "running"}
+        rows = self.s.api("/vms")["vms"]
+        inventory = {row["id"] for row in rows if row["state"] == "running"}
+        require(len(rows) == len(inventory), "Unexpected guest state. Stop this app")
         require(inventory == {vm for vm, _, _ in self.live}, "Guest inventory changed. Stop this app")
         results = []
         for vm, row, _ in self.live:
@@ -233,8 +264,69 @@ class Resident:
                     message=f"{name} is running. {count} of {count} ready. Stop with ./nanovm app stop {name}")
 
     def persist(self):
-        self.state.update(reserved=self.s.gate.used, count=len(self.live))
+        self.state.update(reserved=self.s.gate.used, count=len(self.live), changing=False)
         save(self.folder, self.state)
+
+    def resize(self, conn, target, timeout):
+        """Serialize changes, hold each real guest and roll back failed additions."""
+        require(type(target) is int and (target in (1, 2) or 4 <= target <= 65536)
+                and type(timeout) is int and 1 <= timeout <= 300, "Invalid scale request")
+        end = time.monotonic() + timeout
+
+        def check_client():
+            if time.monotonic() >= end or select.select([conn], [], [], 0)[0]:
+                raise TimeoutError("Scale cancelled")
+
+        current = len(self.live)
+        before = self.status()
+        if current == target:
+            return 0, before
+        try:
+            if target > 4:
+                raise Busy(dict(reason="workers", status="BUSY", maximum=4, retryable=False))
+            if target > current:
+                state = self.s.gate.additional("local", target-current)
+                if state["available_slots"] < target-current:
+                    raise Busy(state)
+                session.doctor(self.s.root, self.s.cfg["memory_mib"], target)
+                # Publish a conservative claim even if the CLI disappears
+                # and releases the package command lock during restore.
+                def claim(cost):
+                    self.state.update(changing=True, reserved=max(self.s.gate.used, target*cost))
+                    save(self.folder, self.state)
+                claim(state["next_mib"])
+                while len(self.live) < target:
+                    check_client()
+                    try:
+                        self.add()
+                    finally:
+                        # observe() may have raised every guest's cost, even
+                        # when this worker failed. Keep peers out until persist.
+                        claim(self.s.gate.status("local")["next_mib"])
+                result = self.status()
+                check_client()
+            else:
+                check_client()
+                while len(self.live) > target:
+                    self.remove()
+                result = self.status()
+            self.persist()
+            return 0, result
+        except Exception as exc:
+            while len(self.live) > current:
+                self.remove()
+            code, info = failure(exc)
+            # If DELETE or reconciliation fails, leave the conservative
+            # claim in place until the controller and all workers exit.
+            actual = self.status()
+            require(self.s.gate.used <= self.s.gate.budget, "Observed guest memory exceeds budget")
+            self.persist()
+            info.update(app=actual["app"], session=actual["session"], requested=target,
+                        admitted=actual["admitted"], ready=actual["ready"], pending=0,
+                        failed=0 if code == 75 else max(0, target-actual["ready"]))
+            info["message"] = (f"{target} requested, {actual['ready']} admitted and ready. "
+                               + info["message"])
+            return code, info
 
     def serve(self, first):
         self.s.events = lambda _, **kw: self.timing.update(kw)
@@ -267,10 +359,21 @@ class Resident:
                     req = receive(conn)
                     if req == "stop":
                         return conn
-                    require(req == "status", "Unknown session command")
+                    resizing = isinstance(req, dict) and set(req) == {"instances", "timeout"}
                     try:
-                        reply = (0, self.status())
+                        if resizing:
+                            reply = self.resize(conn, req["instances"], req["timeout"])
+                        else:
+                            require(req == "status", "Unknown session command")
+                            reply = (0, self.status())
                     except Exception as exc:
+                        if resizing:
+                            # An ordinary rejected resize already returned a reply.
+                            # An exception here means inventory is no longer proven.
+                            with conn, contextlib.suppress(OSError):
+                                send(conn, (1, dict(event="error", app=self.folder.name,
+                                    message="Scale could not be verified. Shutting down. Check app status.")))
+                            return None
                         code, details = failure(exc)
                         details.update(app=self.folder.name, ready=0, failed=len(self.live),
                                        pending=0, admitted=len(self.live), requested=len(self.live))
@@ -290,13 +393,9 @@ def supervise(first, folder, owner_fd, args):
         root.mkdir(mode=0o700)
         (root/".owner").write_bytes(marker(folder, sid))
         info = root.stat()
-        state = dict(session=sid, inode=[info.st_dev, info.st_ino], reserved=0, count=0)
+        state = dict(session=sid, inode=[info.st_dev, info.st_ino], reserved=0, count=0, changing=True)
         save(folder, state)
-        def host():
-            h = Host.read(root)
-            other = peers(folder)
-            return replace(h, available_mib=h.available_mib-other, disk_free_mib=h.disk_free_mib-other)
-        cfg, initial, gate, config = prepare(args, root, host)
+        cfg, initial, gate, config = prepare(args, root, lambda: available(root, folder))
         config.owner_fds = (owner_fd,)
         state["image"] = digest(config.archive)
         state["contract"] = contract(cfg)
@@ -395,6 +494,7 @@ def one(args, name, transaction, progress):
             if args.action == "run":
                 progress("Preparing a private guest and checking its first result…")
                 return launch(folder, fd, transaction, args)
+            require(args.action != "scale", f"{name} is stopped. Run it before scaling")
             return 0, inactive(name)
         require(state, "App is starting or stopping. Try status again")
         if args.action == "run":
@@ -406,6 +506,9 @@ def one(args, name, transaction, progress):
                         and args.budget_mib == state["budget"]
                         and (args.name == "sample" or args.warm_seed) == state["sample"],
                         "This name already has different inputs. Stop it or choose another name")
+        if args.action == "scale":
+            progress(f"Checking capacity and resizing {name} to {args.instances}…")
+            return talk(folder, dict(instances=args.instances, timeout=args.timeout), args.timeout)
         return talk(folder, "stop" if args.action == "stop" else "status", args.timeout)
 
 

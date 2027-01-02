@@ -182,6 +182,17 @@ class Admission:
         with self.lock:
             return self._view(name, requested=requested)
 
+    def additional(self, name, count):
+        """Additional reservations for a live group, e.g. three for 1 → 4."""
+        if type(count) is not int or not 1 <= count <= 4:
+            raise ValueError("invalid increment")
+        with self.lock:
+            state = self._view(name, requested=count)
+            if self.active + count > self.workers or self.used + count*state["next_mib"] > self.budget:
+                reason = "workers" if self.active + count > self.workers else "budget"
+                state.update(status="BUSY", reason=reason, retryable=False, retry_after_ms=0)
+            return state
+
     @contextmanager
     def reserve(self, name, deadline, cancel, *, wait=False, job_deadline=None):
         if job_deadline is None:

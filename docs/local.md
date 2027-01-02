@@ -33,6 +33,71 @@ independent result before deleting each guest. Final status shows zero
 guests and one reusable snapshot. Stop reports `"cleaned": true` only
 after cleanup. Require exit code zero.
 
+## Keep an app running
+
+This section requires a development package containing `local/managed.py`.
+The public v0.0.4-rc2 archive supports the foreground commands above.
+Use a trusted archive and verify its SHA-256 against a separately obtained
+digest **before** extraction. Use the private directory and Linux x86-64
+prerequisites above. Admission requires at least 4 GiB of free swap, even
+with ample RAM. For two guests allow two available CPUs and extra free
+memory and disk. ARM64 Linux, macOS and Windows cannot run these local
+KVM commands. Portable checks do not boot guests.
+
+From inside the extracted directory, run the first two commands to start.
+The remaining three resize, inspect and stop the app.
+
+```bash
+./nanovm app setup --download
+./nanovm app run sample
+./nanovm app scale sample --instances 2
+./nanovm app status
+./nanovm app stop sample
+```
+
+For offline setup replace the first command with
+`./nanovm app setup --package /path/to/package.deb` using the pinned
+Debian file above. Once installed, `./nanovm app setup` rechecks it.
+Setup verifies the package files and host. It never installs system packages.
+The sample uses private Unix sockets. Each guest must return its own fork ID,
+acknowledge the fork and produce the expected first result before it counts
+as ready. Repeating the same run checks the existing guests. To check one
+result and exit immediately use `./nanovm app run sample --once` instead.
+
+Keep the extraction on a private local filesystem. Use one extraction per
+account and do not move, copy, edit or remove it during use. A local supervisor
+holds the guests and snapshot after the command exits. It stores ownership and
+reservations in `.nanovm` and temporary state in a private directory under
+`/var/tmp`. This is a local session with no automatic restart. After interruption,
+use `./nanovm app status sample` to check or reconcile the session. An interrupted
+record reports an error once. Run again to start a fresh session. Stop is safe
+to repeat. Check status after a timeout before issuing another command.
+
+Choose 1, 2 or 4 total instances. To return to one use
+`./nanovm app scale sample --instances 1`. Admission checks CPU, guest memory,
+worker overhead, available disk, swap and host pressure. Exit 75 means inspect
+the limiting resource and actual ready count. Lower the target or wait for
+resources. To change an app budget, stop it first and use `--budget-mib` on run.
+Each package accounts for its own reservations and observes host capacity.
+There is no global scheduler across separate packages.
+
+Use `./nanovm app status --json --non-interactive` for one JSON result on
+stdout. The commands never prompt. Successful commands return 0. Interruption
+during startup returns 130 and a command deadline returns 124. Errors return
+nonzero. Treat guest readiness or identity failures as reasons to stop and
+inspect the app before retrying. A session may shut down if host pressure
+becomes unsafe or the controller loses track of a guest.
+
+For a trusted [snapshot-safe application](#bring-a-trusted-application)
+use a new name and supply its pinned executable hash. For example,
+`./nanovm app run web --binary ./web --sha256 "$APP_SHA256" --allow-loopback --once`
+checks HTTP 200 on guest port 8080. Loopback ports are accessible to other
+local users, so use this only on a private host. A local manifest can also
+use the verified runtime and OCI options described below. Only use
+`--warm-seed` for a worker implementing the exact sample file protocol.
+An HTTP readiness check does not validate business results. Never include
+credentials or active external sessions in a warm image.
+
 ## Reuse a snapshot
 
 Run `./nanovm local session` and type one command per line, or paste this
