@@ -66,7 +66,7 @@ final class ForkIdWatcherTest {
     }
 
     @Test
-    void missingOrReplacedWatchDirectoryDoesNotLoseLatestId(@TempDir Path tmp) throws Exception {
+    void missingWatchDirectoryDoesNotLoseLatestId(@TempDir Path tmp) throws Exception {
         Path parent = tmp.resolve("agent");
         Path target = parent.resolve("fork_id");
         List<String> seen = new CopyOnWriteArrayList<>();
@@ -76,8 +76,25 @@ final class ForkIdWatcherTest {
             Files.createDirectory(parent);
             atomicRewrite(target, "first");
             waitUntil(() -> seen.size() == 1, Duration.ofSeconds(3));
+        }
+        assertEquals(List.of("first"), seen);
+    }
+
+    @Test
+    @org.junit.jupiter.api.condition.EnabledOnOs(org.junit.jupiter.api.condition.OS.LINUX)
+    void invalidatedLinuxWatchFallsBackToPolling(@TempDir Path tmp) throws Exception {
+        Path parent = Files.createDirectory(tmp.resolve("agent"));
+        Path target = parent.resolve("fork_id");
+        List<String> seen = new CopyOnWriteArrayList<>();
+        try (ForkIdWatcher watcher = ForkIdWatcher.withNotifications(target)) {
+            watcher.addListener(e -> seen.add(e.forkId()));
+            watcher.start();
+            waitUntil(watcher::watchingDirectory, Duration.ofSeconds(3));
+            atomicRewrite(target, "first");
+            waitUntil(() -> seen.size() == 1, Duration.ofSeconds(3));
             Files.delete(target);
             Files.delete(parent);
+            waitUntil(() -> !watcher.watchingDirectory(), Duration.ofSeconds(3));
             Files.createDirectory(parent);
             atomicRewrite(target, "second");
             waitUntil(() -> seen.size() == 2, Duration.ofSeconds(3));

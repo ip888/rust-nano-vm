@@ -45,6 +45,12 @@ public final class ForkIdWatcher implements AutoCloseable {
     private final AtomicReference<String> last = new AtomicReference<>();
     private volatile Thread worker;
     private volatile boolean stopped;
+    private volatile boolean watchingDirectory;
+
+    /** Observable registration state for lifecycle tests, never an acknowledgment. */
+    boolean watchingDirectory() {
+        return watchingDirectory;
+    }
 
     private ForkIdWatcher(Path path, Duration pollInterval) {
         this(path, pollInterval, false);
@@ -173,7 +179,12 @@ public final class ForkIdWatcher implements AutoCloseable {
                                 watch,
                                 StandardWatchEventKinds.ENTRY_CREATE,
                                 StandardWatchEventKinds.ENTRY_MODIFY);
-                        observeChanges(watch);
+                        watchingDirectory = true;
+                        try {
+                            observeChanges(watch);
+                        } finally {
+                            watchingDirectory = false;
+                        }
                     }
                 } catch (IOException
                         | UnsupportedOperationException
