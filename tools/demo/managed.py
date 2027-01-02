@@ -1,0 +1,336 @@
+"""One supervisor per local app. The client never signals a PID from disk."""
+import contextlib
+from dataclasses import replace
+import fcntl
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import shutil
+import signal
+import socket
+import stat
+import struct
+import tempfile
+import threading
+import time
+
+from admission import Busy, Host
+from binary import verify_app
+from recovery import read
+import session
+from simple import failure, prepare, proof, validate
+from smoke import digest, require, run_private
+from static_image import file_bytes
+
+STATE = Path(".nanovm")
+APP = re.compile("[a-z][a-z0-9-]{0,31}")
+
+
+def directory(path):
+    path.mkdir(mode=0o700, exist_ok=True)
+    info = path.lstat()
+    require(stat.S_ISDIR(info.st_mode) and info.st_uid == os.getuid() and not info.st_mode & 0o077,
+            "Unsafe session directory. Use the original private extraction")
+
+
+@contextlib.contextmanager
+def lock(path):
+    fd = os.open(path, os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            yield None
+        else:
+            yield fd
+    finally:
+        os.close(fd)
+
+
+def record(folder):
+    try:
+        return json.loads(file_bytes(folder/"state.json", 4096))
+    except FileNotFoundError:
+        return None
+
+
+def save(folder, data):
+    with tempfile.NamedTemporaryFile(dir=folder, delete=False) as out:
+        out.write(json.dumps(data).encode())
+        out.flush()
+        os.fsync(out.fileno())
+    os.replace(out.name, folder/"state.json")
+    fd = os.open(folder, os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def cleanup(folder, state):
+    """Only reclaim the marked directory from this exact session."""
+    if state is None:
+        return
+    sid = state["session"]
+    require(re.fullmatch("[0-9a-f]{32}", sid), "Invalid session record")
+    root = Path("/var/tmp")/("nvm-app-" + sid)
+    if os.path.lexists(root):
+        info = root.lstat()
+        require(stat.S_ISDIR(info.st_mode) and info.st_uid == os.getuid()
+                and not info.st_mode & 0o077 and [info.st_dev, info.st_ino] == state["inode"]
+                and file_bytes(root/".owner", 128) == (folder.name + "/" + sid).encode(),
+                "Session ownership mismatch. Refusing cleanup")
+        shutil.rmtree(root)
+    (folder/"state.json").unlink()
+    (folder/"owner.sock").unlink(missing_ok=True)
+
+
+def peers(exclude):
+    held = 0
+    for folder in STATE.iterdir():
+        if folder == exclude or not APP.fullmatch(folder.name):
+            continue
+        directory(folder)
+        state = record(folder)
+        if state:
+            held += state["reserved"]
+    return held
+
+
+def peer(sock):
+    _, uid, _ = struct.unpack("3i", sock.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
+    require(uid == os.getuid(), "Wrong session owner")
+
+
+def send(sock, data):
+    sock.sendall(json.dumps(data).encode() + b"\n")
+
+
+def receive(sock):
+    with sock.makefile("rb") as stream:
+        line = stream.readline(65537)
+    require(line.endswith(b"\n") and len(line) <= 65536, "Supervisor unavailable. Run app status")
+    return json.loads(line)
+
+
+def inactive(name, stale=False):
+    state = "interrupted" if stale else "stopped"
+    return dict(event=state, app=name, requested=0, admitted=0, ready=0, pending=0, failed=int(stale),
+                cleaned=not stale, message=f"{name} is {state}.")
+
+
+class Resident:
+    def __init__(self, s, folder, state):
+        self.s, self.folder, self.state = s, folder, state
+        self.live = []
+        self.timing = {}
+
+    def add(self):
+        cancel = threading.Event()
+        with contextlib.ExitStack() as stack:
+            # The lifetime is explicit. Capacity is released only after DELETE.
+            stack.enter_context(self.s.gate.reserve("local", time.monotonic()+45, cancel,
+                                                    job_deadline=time.monotonic()+86400))
+            def retain(vm, row):
+                stack.callback(self.s.api, f"/vms/{vm}", "DELETE")
+                self.live.append((vm, proof(row), stack.pop_all()))
+            self.s.worker(cancel, retain=retain)
+
+    def remove(self):
+        self.live.pop()[2].close()
+
+    def status(self):
+        inventory = {row["id"] for row in self.s.api("/vms")["vms"] if row["state"] == "running"}
+        require(inventory == {vm for vm, _, _ in self.live}, "Guest inventory changed. Stop this app")
+        results = []
+        for vm, row, _ in self.live:
+            identity = read(self.s.api, vm, "/run/nanovm/fork_id").strip().decode()
+            require(identity == row["fork_id"], "Guest identity changed. Stop this app")
+            verify_app(self.s.api, vm)
+            if self.s.sample:
+                output = json.loads(read(self.s.api, vm, "/tmp/out1"))
+                require(output["count"] == 1 and output["seed"] == self.s.seed
+                        and output["fixture"] == "WarmSeed", "Guest result changed")
+            results.append(row)
+        count = len(results)
+        name = self.folder.name
+        return dict(event="running", app=name, session=self.state["session"],
+                    requested=count, admitted=count, ready=count, failed=0, pending=0,
+                    results=results, snapshots=1, forks=len(self.s.ids),
+                    reserved_mib=self.s.gate.used, **self.timing,
+                    message=f"{name} is running. {count} of {count} ready. Stop with ./nanovm app stop {name}")
+
+    def persist(self):
+        self.state.update(reserved=self.s.gate.used, count=len(self.live))
+        save(self.folder, self.state)
+
+    def serve(self, first):
+        self.s.events = lambda _, **kw: self.timing.update(kw)
+        with self.s.reserve(threading.Event()):
+            self.s.capture()
+        with socket.socket(socket.AF_UNIX) as listener:
+            listener.bind(str(self.folder/"owner.sock"))
+            listener.listen(4)
+            listener.settimeout(2)
+            self.add()
+            self.persist()
+            send(first, (0, self.status()))
+            first.close()
+            while True:
+                try:
+                    conn, _ = listener.accept()
+                except TimeoutError:
+                    host = Host.read(self.s.root)
+                    require(host.oom_kills == self.s.initial and host.memory_full_avg10 <= 12
+                            and host.available_mib >= 660 and host.swap_free_mib >= 2400
+                            and host.disk_free_mib >= 1200, "Unsafe host pressure")
+                    self.s.api("/vms", timeout=5)
+                    continue
+                try:
+                    conn.settimeout(5)
+                    peer(conn)
+                    req = receive(conn)
+                    if req == "stop":
+                        return conn
+                    require(req == "status", "Unknown session command")
+                    try:
+                        reply = (0, self.status())
+                    except Exception as exc:
+                        code, details = failure(exc)
+                        details.update(app=self.folder.name, ready=0, failed=len(self.live),
+                                       pending=0, admitted=len(self.live), requested=len(self.live))
+                        reply = code, details
+                    send(conn, reply)
+                except (OSError, ValueError, RuntimeError):
+                    pass
+                conn.close()
+
+
+def supervise(first, folder, owner_fd, args):
+    """Only this process owns the API token and guest handles."""
+    state = stop = None
+    try:
+        sid = secrets.token_hex(16)
+        root = Path("/var/tmp")/("nvm-app-" + sid)
+        root.mkdir(mode=0o700)
+        (root/".owner").write_text(folder.name + "/" + sid)
+        info = root.stat()
+        state = dict(session=sid, inode=[info.st_dev, info.st_ino], reserved=0, count=0)
+        save(folder, state)
+        def host():
+            h = Host.read(root)
+            other = peers(folder)
+            return replace(h, available_mib=h.available_mib-other, disk_free_mib=h.disk_free_mib-other)
+        cfg, initial, gate, config = prepare(args, root, host)
+        config.owner_fds = (owner_fd,)
+        state["image"] = digest(config.archive)
+        state["budget"] = args.budget_mib
+        state["sample"] = args.name == "sample" or args.warm_seed
+
+        def control(api, app, memory):
+            nonlocal stop
+            s = session.Session(api, cfg, state["sample"], root, initial, gate, private=True)
+            resident = Resident(s, folder, state)
+            try:
+                stop = resident.serve(first)
+            finally:
+                while resident.live:
+                    resident.remove()
+        run_private(config, cfg["memory_mib"], "initramfs", control, initial)
+        reply = 0, inactive(args.name)
+    except (KeyboardInterrupt, Exception) as exc:
+        reply = failure(exc)
+    try:
+        cleanup(folder, state)
+    except Exception as exc:
+        reply = failure(exc)
+    if stop or first.fileno() != -1:
+        send(stop or first, reply)
+
+
+def launch(folder, fd, transaction, args):
+    client, first = socket.socketpair()
+    pid = os.fork()
+    if pid == 0:
+        try:
+            os.setsid()
+            client.close()
+            os.close(transaction)
+            with open(os.devnull, "r+b") as dev:
+                for n in range(3):
+                    os.dup2(dev.fileno(), n)
+            os.environ.clear()
+            os.environ["PATH"] = os.defpath
+            supervise(first, folder, fd, args)
+        finally:
+            os._exit(0)
+    first.close()
+    with client:
+        client.settimeout(args.timeout)
+        try:
+            reply = receive(client)
+        except BaseException:
+            # This is our unreaped direct child, never a PID loaded from disk.
+            os.kill(pid, signal.SIGTERM)
+            os.waitpid(pid, 0)
+            raise
+        if reply[0]:
+            os.waitpid(pid, 0)
+        return reply
+
+
+def talk(folder, request, timeout):
+    with socket.socket(socket.AF_UNIX) as sock:
+        sock.settimeout(timeout)
+        sock.connect(str(folder/"owner.sock"))
+        peer(sock)
+        send(sock, request)
+        return receive(sock)
+
+
+def one(args, name, transaction, progress):
+    folder = STATE/name
+    directory(folder)
+    with lock(folder) as fd:
+        state = record(folder)
+        if fd is not None:
+            if state:
+                cleanup(folder, state)
+                if args.action == "status":
+                    return 1, inactive(name, stale=True)
+            if args.action == "run":
+                progress("Preparing a private guest and checking its first result…")
+                return launch(folder, fd, transaction, args)
+            return 0, inactive(name)
+        require(state, "App is starting or stopping. Try status again")
+        if args.action == "run":
+            with tempfile.TemporaryDirectory(dir="/var/tmp") as work:
+                cfg = session.prepare(args, Path(work))
+                require(not cfg.get("guest_port") or args.allow_loopback, "HTTP requires --allow-loopback")
+                require(digest(Path(work)/"image/guest.cpio.gz") == state["image"]
+                        and args.budget_mib == state["budget"]
+                        and (args.name == "sample" or args.warm_seed) == state["sample"],
+                        "This name already has different inputs. Stop it or choose another name")
+        return talk(folder, "stop" if args.action == "stop" else "status", args.timeout)
+
+
+def command(args, progress):
+    if args.name is not None:
+        validate(args)
+    directory(STATE)
+    with lock(STATE) as fd:
+        require(fd is not None, "Another local command is active. Try again")
+        if args.name is not None:
+            return one(args, args.name, fd, progress)
+        rows = []
+        code = 0
+        for folder in sorted(STATE.iterdir()):
+            if APP.fullmatch(folder.name):
+                status, row = one(args, folder.name, fd, progress)
+                if row["event"] != "stopped":
+                    code = max(code, status)
+                    rows.append(row)
+        return code, dict(event="status", apps=rows,
+                          message="\n".join(r["message"] for r in rows) or "No apps running.")
