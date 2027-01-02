@@ -248,7 +248,8 @@ class Fleet:
         warm = lang in self.snapshots
 
         def api(*args, **kwargs):
-            timeout = min(kwargs.pop("timeout", 25), remaining(deadline, cancel))
+            budget = remaining(deadline, cancel)
+            timeout = min(kwargs.pop("timeout", budget), budget)
             return self.api(*args, timeout=timeout, **kwargs)
 
         headroom(self.args.output, MIB[lang])

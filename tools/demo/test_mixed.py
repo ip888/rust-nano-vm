@@ -33,7 +33,7 @@ class MixedWork(unittest.TestCase):
         with self.assertRaises(TimeoutError):
             remaining(time.monotonic()-1, threading.Event())
 
-    def attempt(self, fail_delete=False, fail_work=False):
+    def attempt(self, fail_delete=False, fail_work=False, expected_timeout=None):
         def api(path, method="GET", **kwargs):
             if method == "DELETE":
                 self.deleted.append(path)
@@ -48,6 +48,8 @@ class MixedWork(unittest.TestCase):
             elif path.endswith("/8080"):
                 return dict(ROW, count=0, nonce="c"*32)
             elif path.endswith("/quote/25"):
+                if expected_timeout is not None:
+                    self.assertEqual(kwargs["timeout"], expected_timeout)
                 if fail_work:
                     raise HTTPError(path, 503, "unavailable", {}, None)
                 return dict(ROW, total=2750, units=25)
@@ -161,6 +163,11 @@ class MixedWork(unittest.TestCase):
                                      time.monotonic()+1, threading.Event())
         error.exception.close()
         self.assertEqual(calls, ["/vms/3/ports/8080"])
+
+    def test_http_timeout_still_comes_from_remaining_budget(self):
+        # HTTP calls inherit the helper's policy, with no second independent cap.
+        with patch("mixed.remaining", return_value=40):
+            self.assertEqual(self.attempt(expected_timeout=40)["total"], 2750)
 
     def test_one_fresh_guest(self):
         self.assertEqual(self.attempt()["total"], 2750)
