@@ -75,7 +75,7 @@ async fn main() -> anyhow::Result<()> {
     #[cfg(feature = "kvm")]
     let hv: Arc<dyn Hypervisor> = {
         tracing::info!("backend: kvm (KvmHypervisor, opening /dev/kvm)");
-        Arc::new(KvmHypervisor::new()?)
+        Arc::new(KvmHypervisor::new()?.with_serial_tail())
     };
     #[cfg(not(feature = "kvm"))]
     let hv: Arc<dyn Hypervisor> = {
