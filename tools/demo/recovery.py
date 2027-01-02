@@ -54,7 +54,10 @@ def wait_file(api, vm, path, timeout, cancel=None):
                 raise TimeoutError("late guest file response")
             if cancel is not None and cancel.is_set():
                 raise CancelledError()
-            return bytes(result["content"])
+            content = result.get("content") if isinstance(result, dict) else None
+            require(isinstance(content, list) and all(type(v) is int and 0 <= v <= 255 for v in content),
+                    "invalid guest file response")
+            return bytes(content)
 
 
 def write(api, vm, value):

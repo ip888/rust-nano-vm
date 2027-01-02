@@ -2016,6 +2016,9 @@ async fn read_file(
         .read_file(vm_id, q.path)
         .map_err(|error| match error {
             vm_core::VmError::GuestFile(kind) if q.probe_v1 => ApiError::ReadProbe(kind),
+            vm_core::VmError::Backend(_) if q.probe_v1 => {
+                ApiError::ReadProbe(vm_core::GuestFileError::Unknown)
+            }
             other => ApiError::Vm(other),
         })?;
     Ok(Json(FileReadResponse { content }))

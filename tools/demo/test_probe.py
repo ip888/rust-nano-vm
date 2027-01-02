@@ -41,7 +41,9 @@ class ProbeTests(unittest.TestCase):
             self.assertEqual(api.call_count, 1)
 
     def test_deadline_and_cancel(self):
-        api = Mock(side_effect=lambda *a, **k: (_ for _ in ()).throw(error(409, "guest_file_pending_v1")))
+        def missing(*args, **kwargs):
+            raise error(409, "guest_file_pending_v1")
+        api = Mock(side_effect=missing)
         with self.assertRaises(TimeoutError):
             wait_file(api, 7, "/tmp/result", .02)
         self.assertEqual(api.call_count, 1)
@@ -51,3 +53,10 @@ class ProbeTests(unittest.TestCase):
             return {"content": [42]}
         with self.assertRaises(CancelledError):
             wait_file(late, 7, "/tmp/result", 2, cancel)
+
+    def test_reject_malformed_success_before_bytes_conversion(self):
+        for value in (1000000000, True, "ok", None, [True], [-1], [256], [1.2]):
+            api = Mock(return_value={"content": value})
+            with self.assertRaisesRegex(RuntimeError, "invalid guest file"):
+                wait_file(api, 7, "/tmp/result", 1)
+            self.assertEqual(api.call_count, 1)

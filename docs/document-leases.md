@@ -122,7 +122,7 @@ Update the guest agent, worker, fleet and controller before enabling the
 new polling client. Send `GET /v1/vms/{id}/files?path=...&probe_v1=true`
 with the normal credentials and a URL-encoded guest path. VM ownership
 checks still run first. Success returns the existing content array.
-Without the flag a guest read failure retains the legacy HTTP 500
+Without the flag a typed KVM guest read failure retains the legacy HTTP 500
 `backend` response with redacted detail.
 
 | HTTP | error.code | Action |
