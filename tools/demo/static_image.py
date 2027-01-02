@@ -24,6 +24,12 @@ def static_elf(blob):
 
 
 def elf_headers(blob, dynamic):
+    if blob.startswith((b"PK\x03\x04", b"PK\x05\x06")):
+        raise ValueError("JAR or ZIP archive. This package needs a Linux amd64 ELF executable. "
+                         "For Java use the source Quickstart in docs/java-cold-start-quickstart.md")
+    if blob.startswith(b"#!"):
+        raise ValueError("Script detected. This package needs a Linux amd64 ELF executable. "
+                         "Try ./nanovm app run sample or supply a trusted static server")
     if blob.startswith(b"MZ"):
         raise ValueError("PE/Windows executable. Cross-compile for Linux amd64")
     if blob[:4] in (b"\xcf\xfa\xed\xfe", b"\xfe\xed\xfa\xcf", b"\xca\xfe\xba\xbe",
