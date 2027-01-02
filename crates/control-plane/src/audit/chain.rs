@@ -43,7 +43,11 @@ impl Head {
             .checked_add(1)
             .ok_or_else(|| io::Error::other("audit sequence exhausted"))?;
         let body = serde_json::to_vec(&("nanovm-audit-v1", seq, &self.digest, event))?;
-        let digest = format!("{:x}", Sha256::digest(body));
+        let mut digest = String::with_capacity(64);
+        for byte in Sha256::digest(body) {
+            use std::fmt::Write;
+            write!(&mut digest, "{byte:02x}").expect("writing to a String cannot fail");
+        }
         let mut bytes = serde_json::to_vec(&Row {
             v: 1,
             seq,
