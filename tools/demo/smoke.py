@@ -4,6 +4,7 @@ import argparse
 from contextlib import contextmanager
 from functools import partial
 import hashlib
+from http.client import HTTPConnection
 import json
 import os
 from pathlib import Path
@@ -15,7 +16,30 @@ import subprocess
 import tempfile
 import time
 from urllib.error import HTTPError, URLError
-from urllib.request import build_opener, HTTPRedirectHandler, ProxyHandler, Request
+from urllib.request import build_opener, HTTPHandler, HTTPRedirectHandler, ProxyHandler, Request
+
+
+class UnixHTTP(HTTPHandler):
+    """Carry the existing authenticated API over a package-private socket."""
+
+    def __init__(self, path):
+        super().__init__()
+        self.path = os.fspath(path)
+
+    def http_open(self, request):
+        path = self.path
+
+        class Connection(HTTPConnection):
+            def connect(self):
+                self.sock = socket.socket(socket.AF_UNIX)
+                self.sock.settimeout(self.timeout)
+                try:
+                    self.sock.connect(path)
+                except BaseException:
+                    self.close()
+                    raise
+
+        return self.do_open(Connection, request)
 
 
 class NoRedirect(HTTPRedirectHandler):
@@ -221,9 +245,14 @@ def _run_private(args, memory, kind, exercise, initial_oom, external, templates,
         "rootfs": str(archive.resolve()), "rootfs_sha256": digest(archive),
         "cmdline": cmdline
     } for name, (kernel, archive) in templates.items()]}, indent=2))
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        addr = "127.0.0.1:" + str(sock.getsockname()[1])
+    private = getattr(args, "private_socket", False)
+    if private:
+        require(external is None, "private sessions have no network endpoint")
+        addr = "localhost"  # HTTP Host only. UnixHTTP never resolves it.
+    else:
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            addr = "127.0.0.1:" + str(sock.getsockname()[1])
     token = secrets.token_hex(24)
     env = dict(PATH=os.defpath, NANOVM_CONTROL_PLANE_ADDR=addr,
                NANOVM_BACKEND="fleet", NANOVM_API_TOKENS="local:" + token + "@admin",
@@ -236,7 +265,13 @@ def _run_private(args, memory, kind, exercise, initial_oom, external, templates,
     if getattr(args, "warm_slot", False):
         env["NANOVM_WARM_POOL_PER_SNAPSHOT"] = "1"
         env["RUST_LOG"] = "info,control_plane::warm_pool=debug"
-    opener = build_opener(ProxyHandler({}), NoRedirect())
+    if private:
+        del env["NANOVM_CONTROL_PLANE_ADDR"]
+        env["NANOVM_PRIVATE_SOCKET"] = str(root / "control.sock")
+        env.pop("NANOVM_SERIAL_STDERR")
+        opener = build_opener(ProxyHandler({}), NoRedirect(), UnixHTTP(root / "control.sock"))
+    else:
+        opener = build_opener(ProxyHandler({}), NoRedirect())
     start = time.monotonic()
     log = root / "server.log"
 
@@ -258,6 +293,7 @@ def _run_private(args, memory, kind, exercise, initial_oom, external, templates,
 
     with log.open("xb") as output:
         server = subprocess.Popen([args.server], env=env, stdout=output,
+                                  stdin=subprocess.PIPE if private else None,
                                   stderr=output, start_new_session=True)
         try:
             while b"nanovm-control-plane listening" not in log.read_bytes():
@@ -275,7 +311,11 @@ def _run_private(args, memory, kind, exercise, initial_oom, external, templates,
                         api(f"/{kind}/{item['id']}", "DELETE")
                     require(not api("/" + kind)[kind], "cleanup failed for " + kind)
         finally:
-            shutdown(server)
+            try:
+                shutdown(server)
+            finally:
+                if private:
+                    server.stdin.close()
     for folder in (ipc, root / "snapshots"):
         require(not list(folder.glob("*")), f"remaining files in {folder}")
     require(oom_count() == initial_oom, "host OOM during trial")

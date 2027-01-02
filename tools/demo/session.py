@@ -119,7 +119,8 @@ def steps(args):
 
 
 class Session:
-    def __init__(self, api, cfg, sample, root, initial, gate=None):
+    def __init__(self, api, cfg, sample, root, initial, gate=None, events=None):
+        self.events = events or emit
         self.gate = gate
         self.api, self.cfg, self.sample = api, cfg, sample
         self.root, self.initial = root, initial
@@ -170,7 +171,7 @@ class Session:
             elapsed = now() - before
         finally:
             self.api(f"/vms/{vm}", "DELETE")
-        emit("snapshot", parent_ready_us=before-start, snapshot_us=elapsed)
+        self.events("snapshot", parent_ready_us=before-start, snapshot_us=elapsed)
 
     def worker(self, cancel):
         deadline = time.monotonic() + 45
@@ -326,6 +327,9 @@ def main():
 if __name__ == "__main__":
     signal.signal(signal.SIGTERM, signal.default_int_handler)
     signal.signal(signal.SIGHUP, signal.default_int_handler)
+    if sys.argv[1:2] == ["--app"]:
+        from simple import main as simple_main
+        sys.exit(simple_main(sys.argv[2:]))
     try:
         main()
     except Busy as exc:
