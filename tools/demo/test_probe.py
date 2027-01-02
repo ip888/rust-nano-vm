@@ -29,8 +29,9 @@ class ProbeTests(unittest.TestCase):
                              (403, "guest_file_forbidden_v1"), (502, "guest_file_transport_v1"),
                              (504, "guest_file_timeout_v1")]:
             api = Mock(side_effect=[error(status, code), {"content": [1]}])
-            with self.assertRaises(HTTPError):
+            with self.assertRaises(HTTPError) as caught:
                 wait_file(api, 7, "/tmp/result", 3)
+            caught.exception.close()
             self.assertEqual(api.call_count, 1)
 
     def test_malformed_conflict_stops(self):
@@ -60,3 +61,44 @@ class ProbeTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "invalid guest file"):
                 wait_file(api, 7, "/tmp/result", 1)
             self.assertEqual(api.call_count, 1)
+
+    def test_dribbling_header_success_and_pending_obey_lease_or_cancel(self):
+        from http.client import HTTPConnection
+        import socket
+        import time
+        from urllib.request import Request
+        from smoke import file_response
+
+        for prefix in (b"200 OK\r\nX-Slow: ", b"200 OK\r\n\r\n", b"409 Conflict\r\n\r\n"):
+            for cancelling in (False, True):
+                with self.subTest(prefix=prefix, cancelling=cancelling):
+                    cancel = threading.Event()
+                    client, server = socket.socketpair()
+                    conn = HTTPConnection("localhost")
+                    conn.connect = lambda: setattr(conn, "sock", client)
+
+                    def dribble():
+                        with server:
+                            server.settimeout(1)
+                            server.recv(4096)
+                            server.sendall(b"HTTP/1.0 " + prefix)
+                            for i in range(100):
+                                time.sleep(.01)
+                                if cancelling and i == 3:
+                                    cancel.set()
+                                try:
+                                    server.sendall(b" ")
+                                except OSError:
+                                    break
+
+                    writer = threading.Thread(target=dribble)
+                    writer.start()
+                    start = time.monotonic()
+                    try:
+                        with self.assertRaises(CancelledError if cancelling else TimeoutError):
+                            file_response(conn, Request("http://localhost/files"),
+                                          start + (2 if cancelling else .1), cancel)
+                        self.assertLess(time.monotonic() - start, .8)
+                        self.assertEqual(client.fileno(), -1)
+                    finally:
+                        writer.join()

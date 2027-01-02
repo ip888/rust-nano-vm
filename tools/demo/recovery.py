@@ -29,7 +29,7 @@ def wait_file(api, vm, path, timeout, cancel=None):
         if cancel is not None and cancel.is_set():
             raise CancelledError()
         try:
-            result = api(f"/vms/{vm}/files?{query}", timeout=left)
+            result = api(f"/vms/{vm}/files?{query}", timeout=left, deadline=deadline, cancel=cancel)
         except HTTPError as exc:
             if exc.code != 409:
                 raise
