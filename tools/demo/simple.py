@@ -64,6 +64,9 @@ def verify():
     required = {"nanovm", "nanovm-control-plane", "nanovm-vmm-child", "nanovm-jailer",
                 "guest/kernel", "guest/nanovm-agent", "sample/worker", "sample/rust.json",
                 "sample/fixture.txt", "local/session.py", "local/simple.py"}
+    required.update("local/" + item for item in (
+        "admission.py", "binary.py", "dynamic_elf.py", "guest-clock.sh", "guest-init.sh",
+        "local_oci.py", "local_setup.py", "recovery.py", "smoke.py", "static_image.py"))
     seen = set()
     for row in file_bytes(ROOT/"SHA256SUMS", MIB).decode().splitlines():
         sha, sep, name = row.partition("  ")
