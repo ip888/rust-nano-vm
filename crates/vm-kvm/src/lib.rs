@@ -64,7 +64,7 @@ use std::mem;
 #[cfg(feature = "kvm")]
 use std::path::{Path, PathBuf};
 #[cfg(feature = "kvm")]
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(feature = "kvm")]
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 #[cfg(feature = "kvm")]
@@ -1222,41 +1222,10 @@ struct KvmVcpuThread {
     handle: JoinHandle<VmResult<()>>,
 }
 
-/// Coordination channel between the hypervisor and a running vCPU thread.
-///
-/// `stop` and `pause` are polled by the loop; a kick signal (`SIGRTMIN`)
-/// breaks the vCPU out of a blocking `KVM_RUN` so it notices a flag
-/// promptly. On a pause request the thread captures its own [`VcpuState`]
-/// (only it owns the `VcpuFd`) into `slot`, signals `cvar`, and parks until
-/// the controller takes the state and sets `resume`.
 #[cfg(feature = "kvm")]
-#[derive(Debug, Default)]
-struct VcpuControl {
-    stop: AtomicBool,
-    pause: AtomicBool,
-    slot: Mutex<PauseSlot>,
-    cvar: Condvar,
-    /// Diagnostics for the fail-closed restore path. `vm_entries`
-    /// counts KVM_RUN entries; `last_exit_kind` is a small integer
-    /// recording the most recent VcpuExit variant (see the match
-    /// arms in `run_vcpu_loop`). Both are updated lock-free so a
-    /// stalled vCPU does not stop the host reading them.
-    vm_entries: AtomicU64,
-    last_exit_kind: AtomicU32,
-}
-
-/// The pause hand-off slot guarded by [`VcpuControl::slot`].
+mod pause;
 #[cfg(feature = "kvm")]
-#[derive(Debug, Default)]
-struct PauseSlot {
-    /// Set by the vCPU thread once parked: `Ok(state)` or `Err(msg)` if the
-    /// capture ioctls failed. The controller `take()`s it.
-    captured: Option<Result<vmstate::VcpuState, String>>,
-    /// `true` while the thread is parked in the pause wait loop.
-    parked: bool,
-    /// Set by the controller to release a parked thread.
-    resume: bool,
-}
+use pause::VcpuControl;
 
 impl KvmHypervisor {
     /// Construct a new KVM hypervisor handle.
@@ -1919,9 +1888,7 @@ impl KvmHypervisor {
             Self::release_port_proxies(vm);
             return Ok(());
         };
-        vcpu.control.stop.store(true, Ordering::SeqCst);
-        // Wake a paused thread too, so a stop during snapshot unblocks it.
-        vcpu.control.cvar.notify_all();
+        vcpu.control.request_stop();
         vcpu.handle
             .kill(kick_signal)
             .map_err(|e| VmError::Backend(format!("kick vCPU thread: {e}")))?;
@@ -1973,8 +1940,7 @@ impl KvmHypervisor {
     }
 
     fn shutdown_runtime(thread: KvmVcpuThread, runtime: KvmVmRuntime, kick_signal: c_int) {
-        thread.control.stop.store(true, Ordering::SeqCst);
-        thread.control.cvar.notify_all();
+        thread.control.request_stop();
         if let Err(e) = thread.handle.kill(kick_signal) {
             eprintln!("vm-kvm: shutdown_runtime kick vCPU failed: {e}");
         }
@@ -2040,50 +2006,6 @@ impl KvmHypervisor {
                 "vm-kvm: read vsock snapshot {}: {error}",
                 path.display()
             ))),
-        }
-    }
-
-    /// Request a pause, kick the vCPU out of `KVM_RUN`, and wait for the
-    /// thread to park with its captured state. Returns that state; the
-    /// caller must call [`resume_vcpu`](Self::resume_vcpu) afterwards.
-    fn pause_and_take_state(&self, thread: &KvmVcpuThread) -> VmResult<vmstate::VcpuState> {
-        use std::time::{Duration, Instant};
-        thread.control.pause.store(true, Ordering::SeqCst);
-        thread
-            .handle
-            .kill(self.kick_signal)
-            .map_err(|e| VmError::Backend(format!("vm-kvm: kick vCPU for snapshot: {e}")))?;
-
-        let mut slot = thread
-            .control
-            .slot
-            .lock()
-            .map_err(|_| VmError::Backend("vm-kvm: vcpu pause slot poisoned".into()))?;
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while slot.captured.is_none() {
-            let remaining = deadline
-                .checked_duration_since(Instant::now())
-                .ok_or_else(|| VmError::Backend("vm-kvm: timed out pausing vCPU".into()))?;
-            let (next, timeout) = thread
-                .control
-                .cvar
-                .wait_timeout(slot, remaining)
-                .map_err(|_| VmError::Backend("vm-kvm: vcpu pause slot poisoned".into()))?;
-            slot = next;
-            if timeout.timed_out() && slot.captured.is_none() {
-                return Err(VmError::Backend("vm-kvm: timed out pausing vCPU".into()));
-            }
-        }
-        let captured = slot.captured.take().expect("captured is Some");
-        drop(slot);
-        captured.map_err(VmError::Backend)
-    }
-
-    /// Release a vCPU thread parked by [`pause_and_take_state`].
-    fn resume_vcpu(&self, thread: &KvmVcpuThread) {
-        if let Ok(mut slot) = thread.control.slot.lock() {
-            slot.resume = true;
-            thread.control.cvar.notify_all();
         }
     }
 
@@ -2304,7 +2226,12 @@ impl Hypervisor for KvmHypervisor {
                 .ok_or_else(|| VmError::Backend("vm-kvm: Running VM has no vCPU thread".into()))?;
 
             // Pause the vCPU and take its self-captured architectural state.
-            let vcpu_state = self.pause_and_take_state(thread)?;
+            let pause = thread.control.request_pause()?;
+            thread
+                .handle
+                .kill(self.kick_signal)
+                .map_err(|e| VmError::Backend(format!("vm-kvm: kick vCPU for snapshot: {e}")))?;
+            let vcpu_state = pause.take_state(std::time::Duration::from_secs(5))?;
             // The vCPU is parked. Quiesce virtio-net queue processing too:
             // the RX wake thread can otherwise modify guest rings/RAM while
             // the memory image is dumped.
@@ -2327,7 +2254,6 @@ impl Hypervisor for KvmHypervisor {
                     .rpc_in_flight
                     .load(std::sync::atomic::Ordering::SeqCst)
                 {
-                    self.resume_vcpu(thread);
                     return Err(VmError::Unsupported(
                         "vm-kvm: snapshot while a host→guest vsock RPC is in flight \
                          is not supported; wait for the RPC to complete",
@@ -2347,7 +2273,6 @@ impl Hypervisor for KvmHypervisor {
                 // PR #392 follow-up that was dropped by the squash.)
                 if !device.is_quiescent() {
                     drop(device);
-                    self.resume_vcpu(thread);
                     return Err(VmError::Unsupported(
                         "vm-kvm: snapshot of a vsock device with pending host→guest \
                          notification or interrupt is not supported; wait for the \
@@ -2456,7 +2381,7 @@ impl Hypervisor for KvmHypervisor {
                 }
             }
 
-            self.resume_vcpu(thread);
+            drop(pause);
             write_result?;
 
             (
@@ -3198,7 +3123,7 @@ fn run_vcpu_loop(
         // A snapshot request parks the thread here after capturing its own
         // state; this is the only place that owns the VcpuFd.
         if control.pause.load(Ordering::SeqCst) {
-            pause_and_capture(&vcpu, &control, &msr_indices);
+            control.capture_and_park(|| vmstate::VcpuState::capture(&vcpu, &msr_indices))?;
             if control.stop.load(Ordering::SeqCst) {
                 break;
             }
@@ -3321,26 +3246,6 @@ fn run_vcpu_loop(
         }
     }
     Ok(())
-}
-
-/// Capture the vCPU's state and park until the controller resumes or stops.
-/// Runs on the vCPU thread (the sole owner of `vcpu`); the controller drives
-/// it via `control.pause` + a kick signal and collects the state from the
-/// slot.
-#[cfg(feature = "kvm")]
-fn pause_and_capture(vcpu: &VcpuFd, control: &VcpuControl, msr_indices: &[u32]) {
-    let captured = vmstate::VcpuState::capture(vcpu, msr_indices).map_err(|e| e.to_string());
-    let mut slot = control.slot.lock().expect("vcpu pause slot poisoned");
-    slot.captured = Some(captured);
-    slot.parked = true;
-    control.cvar.notify_all();
-    while !slot.resume && !control.stop.load(Ordering::SeqCst) {
-        slot = control.cvar.wait(slot).expect("vcpu pause slot poisoned");
-    }
-    slot.parked = false;
-    slot.resume = false;
-    slot.captured = None;
-    control.pause.store(false, Ordering::SeqCst);
 }
 
 #[cfg(feature = "kvm")]
