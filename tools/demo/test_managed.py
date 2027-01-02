@@ -70,6 +70,7 @@ class Ownership(unittest.TestCase):
         s = Mock()
         s.gate.additional.return_value = dict(available_slots=3, next_mib=256)
         s.gate.used = 256
+        s.gate.budget = 1024
         s.cfg = dict(memory_mib=192)
         resident = managed.Resident(s, self.root, {})
         old = Mock()
@@ -96,3 +97,35 @@ class Ownership(unittest.TestCase):
                 resident.resize(server, True, 1)
             code, report = resident.resize(server, 8, 1)
             self.assertEqual((code, report["ready"], report["reason"]), (75, 1, "workers"))
+
+    def test_failed_delete_holds_reservation(self):
+        from unittest.mock import Mock
+        s, claim = Mock(), Mock()
+        s.api.side_effect = TimeoutError()
+        r = managed.Resident(s, self.root, {})
+        r.live = [(12, {}, claim)]
+        with self.assertRaises(TimeoutError):
+            r.remove()
+        self.assertEqual(len(r.live), 1)
+        claim.close.assert_not_called()
+
+    def test_additional_accounts_for_live_budget_and_peak_growth(self):
+        from admission import Admission, Host, Busy
+        from unittest.mock import Mock
+        import threading
+        import time
+        s = Mock()
+        s.gate = Admission({"local": 192}, 4, 512, lambda: Host(4096, 8192, 8192, 0, 0))
+        r = managed.Resident(s, self.root, {})
+        def worker(cancel, retain):
+            s.gate.observe("local", 220)
+            retain(42, {})
+        s.worker = worker
+        with s.gate.reserve("local", time.monotonic()+5, threading.Event()):
+            self.assertFalse(s.gate.additional("local", 2)["retryable"])
+            with self.assertRaises(Busy):
+                r.add()
+            self.assertEqual(s.gate.used, 568)
+            r.remove()
+            self.assertEqual(s.gate.used, 284)
+        self.assertEqual(s.gate.used, 0)

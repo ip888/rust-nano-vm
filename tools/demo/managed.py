@@ -142,15 +142,22 @@ class Resident:
             stack.enter_context(self.s.gate.reserve("local", time.monotonic()+45, cancel,
                                                     job_deadline=time.monotonic()+86400))
             def retain(vm, row):
-                stack.callback(self.s.api, f"/vms/{vm}", "DELETE")
                 self.live.append((vm, proof(row), stack.pop_all()))
             self.s.worker(cancel, retain=retain)
+            if self.s.gate.used > self.s.gate.budget:
+                raise Busy(dict(status="BUSY", reason="budget", retryable=False,
+                                budget_mib=self.s.gate.budget, reserved_mib=self.s.gate.used))
 
     def remove(self):
-        self.live.pop()[2].close()
+        vm, _, reservation = self.live[-1]
+        self.s.api(f"/vms/{vm}", "DELETE")
+        reservation.close()
+        self.live.pop()
 
     def status(self):
-        inventory = {row["id"] for row in self.s.api("/vms")["vms"] if row["state"] == "running"}
+        rows = self.s.api("/vms")["vms"]
+        inventory = {row["id"] for row in rows if row["state"] == "running"}
+        require(len(rows) == len(inventory), "Unexpected guest state. Stop this app")
         require(inventory == {vm for vm, _, _ in self.live}, "Guest inventory changed. Stop this app")
         results = []
         for vm, row, _ in self.live:
@@ -210,20 +217,23 @@ class Resident:
                 while len(self.live) > target:
                     self.remove()
                 result = self.status()
+            self.persist()
             return 0, result
         except Exception as exc:
             while len(self.live) > current:
                 self.remove()
             code, info = failure(exc)
+            # If DELETE or reconciliation fails, leave the conservative
+            # claim in place until the controller and all workers exit.
             actual = self.status()
+            require(self.s.gate.used <= self.s.gate.budget, "Observed guest memory exceeds budget")
+            self.persist()
             info.update(app=actual["app"], session=actual["session"], requested=target,
                         admitted=actual["admitted"], ready=actual["ready"], pending=0,
                         failed=0 if code == 75 else max(0, target-actual["ready"]))
             info["message"] = (f"{target} requested, {actual['ready']} admitted and ready. "
                                + info["message"])
             return code, info
-        finally:
-            self.persist()
 
     def serve(self, first):
         self.s.events = lambda _, **kw: self.timing.update(kw)
@@ -256,13 +266,21 @@ class Resident:
                     req = receive(conn)
                     if req == "stop":
                         return conn
+                    resizing = isinstance(req, dict) and set(req) == {"instances", "timeout"}
                     try:
-                        if isinstance(req, dict) and set(req) == {"instances", "timeout"}:
+                        if resizing:
                             reply = self.resize(conn, req["instances"], req["timeout"])
                         else:
                             require(req == "status", "Unknown session command")
                             reply = (0, self.status())
                     except Exception as exc:
+                        if resizing:
+                            # An ordinary rejected resize already returned a reply.
+                            # An exception here means inventory is no longer proven.
+                            with conn, contextlib.suppress(OSError):
+                                send(conn, (1, dict(event="error", app=self.folder.name,
+                                    message="Scale could not be verified. Shutting down. Check app status.")))
+                            return None
                         code, details = failure(exc)
                         details.update(app=self.folder.name, ready=0, failed=len(self.live),
                                        pending=0, admitted=len(self.live), requested=len(self.live))
