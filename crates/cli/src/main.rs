@@ -86,6 +86,12 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
+    /// Local apps on Linux KVM. Try ./nanovm app setup and ./nanovm app run sample.
+    #[command(disable_help_flag = true)]
+    App {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<std::ffi::OsString>,
+    },
     /// Try a trusted workload from the Linux x86-64 release. See local --help.
     #[command(disable_help_flag = true)]
     Local {
@@ -241,6 +247,10 @@ fn local(args: Vec<std::ffi::OsString>) -> ExitCode {
     }
     #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
     drop(args);
+    if !cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+        eprintln!("Local KVM requires Linux x86-64. The portable demo is a simulation. Native ARM64 and remote execution are not verified.");
+        return ExitCode::FAILURE;
+    }
     eprintln!("Run ./nanovm local inside your complete Linux x86-64 release directory. Extract privately with umask 077.");
     ExitCode::FAILURE
 }
@@ -264,6 +274,10 @@ fn main() -> ExitCode {
     // Local diagnostics must also work without a configured HTTP client.
     let client = std::cell::LazyCell::new(|| Client::new(cli.server, cli.token));
     match cli.command {
+        Command::App { mut args } => {
+            args.insert(0, "--app".into());
+            local(args)
+        }
         Command::Local { args } => local(args),
         Command::Run(args) => cmd_run(&client, args),
         Command::Exec { id, argv } => cmd_exec(&client, &id, argv),

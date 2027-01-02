@@ -33,6 +33,8 @@ nanovm-jailer.workspace = true
 snapshot.workspace = true
 templates.workspace = true
 axum.workspace = true
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["tokio", "service"] }
 base64.workspace = true
 tokio = { workspace = true, features = ["sync"] }
 tokio-stream.workspace = true
