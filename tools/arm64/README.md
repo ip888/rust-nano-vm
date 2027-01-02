@@ -13,6 +13,10 @@ Use a private build directory without spaces. From the repository root run
 bash tools/arm64/verify.sh
 ```
 
+The offline stage reads back the kernel, initramfs and device tree from
+a fresh RAM mapping. It checks each file against an independent mutation
+and rejects conflicting modes before any hardware initialization.
+
 The script prints a new private workspace. Retain its board directory for
 comparison and remove your workspace when done. To reuse local packages
 pass a directory containing linux.deb and busybox.deb as the sole argument.
