@@ -361,6 +361,7 @@ if __name__ == "__main__":
     signal.signal(signal.SIGTERM, signal.default_int_handler)
     signal.signal(signal.SIGHUP, signal.default_int_handler)
     if sys.argv[1:2] == ["--app"]:
+        signal.signal(signal.SIGINT, signal.default_int_handler)
         from simple import main as simple_main
         sys.exit(simple_main(sys.argv[2:]))
     try:
