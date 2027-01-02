@@ -115,3 +115,34 @@ Each size uses generated hashes in a single SQL loop transaction with
 exact ledger checks and no retries or deferrals. The timer includes
 the Docker client, fixture setup and checks. No document processing or
 concurrent scheduler is measured in these four rows.
+
+## Guest file probes
+
+Update the guest agent, worker, fleet and controller before enabling the
+new polling client. Send `GET /v1/vms/{id}/files?path=...&probe_v1=true`
+with the normal credentials and a URL-encoded guest path. VM ownership
+checks still run first. Success returns the existing content array.
+Without the flag a typed KVM guest read failure retains the legacy HTTP 500
+`backend` response with redacted detail.
+
+| HTTP | error.code | Action |
+| --- | --- | --- |
+| 409 | guest_file_pending_v1 | The guest reported a missing file. Poll only an expected path until the current deadline. |
+| 403 | guest_file_forbidden_v1 | Stop and check guest permissions. |
+| 504 | guest_file_timeout_v1 | Stop on agent or RPC timeout. |
+| 502 | guest_file_transport_v1 | Stop on transport failure. |
+| 500 | guest_file_io_v1 | Stop on guest I/O failure. |
+| 500 | guest_file_unknown_v1 | Stop on an unclassified error. |
+
+Any other status or malformed response is terminal for this probe.
+Pending says nothing about lease ownership or completion. The client
+must still verify the current lease, fresh fork acknowledgment, result
+binding and business result. Cancellation and the original deadline
+bound the polling loop.
+
+The worker adds optional `guest_file_v1` detail to the existing `backend`
+error frame. Older readers ignore it. Older workers lack typed detail
+and cannot signal pending to this client. Older agents may classify
+permission failures as I/O. Both paths fail closed. Consumers constructing
+the Rust IPC error enum directly should use `Response::error` for legacy
+errors or include the optional field when updating.

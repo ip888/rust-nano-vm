@@ -82,7 +82,13 @@ class Transport(unittest.TestCase):
             p.start()
             self.addCleanup(p.stop)
 
-    def api(self, path, method="GET", body=None):
+    def api(self, path, method="GET", body=None, *, timeout=None, deadline=None, cancel=None):
+        if timeout is not None:
+            from urllib.parse import parse_qs
+            query = parse_qs(path.split("?", 1)[1])
+            self.assertEqual(query["probe_v1"], ["true"])
+            self.assertGreater(timeout, 0)
+            path = path.split("?")[0] + "?path=" + query["path"][0]
         if path == "/snapshots/1/fork":
             self.serial += 1
             self.active[self.serial] = None

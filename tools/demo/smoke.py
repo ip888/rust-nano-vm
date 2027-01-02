@@ -1,6 +1,11 @@
 #!/usr/bin/env python3
 """Authenticated, local-only KVM acceptance for the catalogue templates."""
 import argparse
+import errno
+import selectors
+from concurrent.futures import CancelledError
+from io import BytesIO
+import threading
 from contextlib import contextmanager
 from functools import partial
 import hashlib
@@ -27,19 +32,96 @@ class UnixHTTP(HTTPHandler):
         self.path = os.fspath(path)
 
     def http_open(self, request):
-        path = self.path
+        return self.do_open(partial(UnixConnection, unix_path=self.path), request)
 
-        class Connection(HTTPConnection):
-            def connect(self):
-                self.sock = socket.socket(socket.AF_UNIX)
-                self.sock.settimeout(self.timeout)
+
+class UnixConnection(HTTPConnection):
+    def __init__(self, *args, unix_path, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.path = unix_path
+
+    def connect(self):
+        self.sock = socket.socket(socket.AF_UNIX)
+        self.sock.settimeout(self.timeout)
+        try:
+            self.sock.connect(self.path)
+        except BaseException:
+            self.close()
+            raise
+
+
+def connect_probe(conn, deadline, check):
+    """Only local numeric IPv4 or Unix endpoints. Never block on DNS or a full backlog."""
+    unix = isinstance(conn, UnixConnection)
+    if not unix:
+        require(conn.host == "127.0.0.1", "expected a loopback probe")
+    address = conn.path if unix else (conn.host, conn.port)
+    sock = conn.sock = socket.socket(socket.AF_UNIX if unix else socket.AF_INET)
+    sock.setblocking(False)
+    check()
+    error = sock.connect_ex(address)
+    if error in (errno.EINPROGRESS, errno.EINTR, errno.EALREADY):
+        with selectors.DefaultSelector() as selector:
+            selector.register(sock, selectors.EVENT_WRITE)
+            while True:
+                check()
+                if selector.select(max(0, min(.025, deadline - time.monotonic()))):
+                    error = sock.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR)
+                    break
+    # Linux Unix sockets return EAGAIN immediately on a full queue. No
+    # request was sent and there is no pending connection to wait for.
+    if error:
+        raise OSError(error, os.strerror(error))
+    check()
+    sock.settimeout(max(.001, deadline - time.monotonic()))
+
+
+def file_response(conn, request, deadline, cancel):
+    """Bound the entire local probe, including trickling headers and error bodies."""
+    def check():
+        if cancel is not None and cancel.is_set():
+            raise CancelledError()
+        if time.monotonic() >= deadline:
+            raise TimeoutError("guest file deadline")
+
+    done = threading.Event()
+
+    def interrupt(sock):
+        while not done.wait(max(0, min(.025, deadline - time.monotonic()))):
+            if time.monotonic() >= deadline or (cancel is not None and cancel.is_set()):
                 try:
-                    self.sock.connect(path)
-                except BaseException:
-                    self.close()
-                    raise
+                    sock.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass  # Peer already closed.
+                return
 
-        return self.do_open(Connection, request)
+    try:
+        check()
+        if conn.sock is None:
+            connect_probe(conn, deadline, check)
+        # HTTPConnection may detach its socket as soon as the headers arrive.
+        with conn.sock.dup() as handle:
+            watchdog = threading.Thread(target=interrupt, args=(handle,))
+            watchdog.start()
+            try:
+                check()
+                conn.request("GET", request.selector, headers=dict(request.header_items()))
+                with conn.getresponse() as response:
+                    limit = 4 * 1024 * 1024 if response.status == 200 else 4096
+                    raw = response.read(limit + 1)
+                    check()
+                    require(len(raw) <= limit, "oversized guest file response")
+                    require(not response.length, "truncated guest file response")
+                    if response.status != 200:
+                        raise HTTPError(request.full_url, response.status, response.reason,
+                                        response.headers, BytesIO(raw))
+                    return json.loads(raw)
+            finally:
+                done.set()
+                watchdog.join()
+    finally:
+        conn.close()
+        check()
 
 
 class NoRedirect(HTTPRedirectHandler):
@@ -275,13 +357,19 @@ def _run_private(args, memory, kind, exercise, initial_oom, external, templates,
     start = time.monotonic()
     log = root / "server.log"
 
-    def api(path, method="GET", body=None, *, raw_http=False, timeout=25):
+    def api(path, method="GET", body=None, *, raw_http=False, timeout=25,
+            deadline=None, cancel=None):
         headers = {"Authorization": "Bearer " + token, "Content-Type": "application/json"}
         data = json.dumps(body).encode() if body is not None and not isinstance(body, bytes) else None
         if isinstance(body, bytes):
             headers["Content-Type"] = "application/x-www-form-urlencoded"
             data = body
         request = Request("http://" + addr + "/v1" + path, data, headers, method=method)
+        if deadline is not None:
+            require(method == "GET" and body is None and "/files?" in path, "invalid file probe")
+            conn = (UnixConnection(addr, timeout=timeout, unix_path=str(root / "control.sock"))
+                    if private else HTTPConnection(addr, timeout=timeout))
+            return file_response(conn, request, deadline, cancel)
         with opener.open(request, timeout=timeout) as response:
             print(f"{time.monotonic()-start:.3f}s {method} {path} {response.status}", flush=True)
             if "/ports/" in path:

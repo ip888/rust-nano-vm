@@ -400,7 +400,7 @@ struct VsockBackend {
     vm_fd: Arc<VmFd>,
     irq: u32,
     /// Held across every RPC's request → matching-response exchange.
-    /// The vsock wire format reuses `RequestId(1)` for every call,
+    /// Legacy exec operations reuse `RequestId(1)`,
     /// and `drain_inbound` returns whatever bytes have accumulated
     /// since the last drain — so two concurrent callers
     /// (`exec_in_guest` + `write_file`, say) would deadlock or
@@ -630,7 +630,7 @@ impl VsockBackend {
 /// fills the inbound queue as the guest agent replies; we poll it.
 /// `VsockBackend::rpc_lock` is held across the whole exchange so
 /// concurrent RPC calls don't cross-decode each other's frames (the
-/// wire format still uses `RequestId(1)` for everything — see the
+/// exec operations still use `RequestId(1)` — see the
 /// field docs).
 #[cfg(feature = "kvm")]
 fn exec_over_vsock(backend: &VsockBackend, req: GuestExecRequest) -> VmResult<GuestExecResult> {
@@ -740,8 +740,8 @@ fn response_to_exec_result(resp: proto::Response) -> VmResult<GuestExecResult> {
 ///
 /// `VsockBackend::rpc_lock` serializes the request → matching-response
 /// window so concurrent RPC callers don't interleave on the shared
-/// inbound buffer (the wire format reuses `RequestId(1)` for every
-/// call — see the field docs).
+/// inbound buffer. Reserve ID 1 for legacy exec calls. A late reply
+/// from a timed-out call must never satisfy a later file probe.
 #[cfg(feature = "kvm")]
 fn rpc_oneshot(
     backend: &VsockBackend,
@@ -750,6 +750,21 @@ fn rpc_oneshot(
 ) -> VmResult<proto::ResponseBody> {
     use std::time::{Duration, Instant};
 
+    let reading = matches!(&body, proto::RequestBody::ReadFile { .. });
+    let timed_out = |message: &'static str| {
+        if reading {
+            VmError::GuestFile(vm_core::GuestFileError::Timeout)
+        } else {
+            VmError::Backend(message.into())
+        }
+    };
+    let transport = |error| {
+        if reading {
+            VmError::GuestFile(vm_core::GuestFileError::Transport)
+        } else {
+            error
+        }
+    };
     let _rpc_guard = RpcGuard::acquire(backend);
 
     let connect_deadline = Instant::now() + Duration::from_secs(15);
@@ -762,8 +777,8 @@ fn rpc_oneshot(
         }
         let remaining = connect_deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
-            return Err(VmError::Backend(
-                "vm-kvm: guest agent did not connect over vsock within 15s".into(),
+            return Err(timed_out(
+                "vm-kvm: guest agent did not connect over vsock within 15s",
             ));
         }
         // Cap the park slice so a lost/missed signal cannot leave us
@@ -774,15 +789,26 @@ fn rpc_oneshot(
         backend.wait_for_event(tick, remaining.min(Duration::from_millis(250)));
     };
 
+    // Reserve 1 for exec. Allocate across backends without holding this
+    // lock over a send, receive or wait. Keep the workspace's Rust 1.94 floor.
+    static NEXT_RPC: Mutex<u64> = Mutex::new(1);
+    let id = {
+        let mut last = NEXT_RPC.lock().unwrap_or_else(|poison| poison.into_inner());
+        *last = last
+            .checked_add(1)
+            .ok_or_else(|| transport(VmError::Backend("RPC request ID exhausted".into())))?;
+        *last
+    };
     let request = proto::Request {
         version: proto::PROTOCOL_VERSION,
-        id: proto::RequestId(1),
+        id: proto::RequestId(id),
         body,
     };
     let mut frame = Vec::new();
     proto::frame::encode_request(&request, &mut frame)
-        .map_err(|e| VmError::Backend(format!("vm-kvm: encode rpc request: {e}")))?;
-    backend.host_send(conn, &frame)?;
+        .map_err(|e| VmError::Backend(format!("vm-kvm: encode rpc request: {e}")))
+        .map_err(transport)?;
+    backend.host_send(conn, &frame).map_err(transport)?;
 
     let reply_deadline = Instant::now() + timeout;
     let mut buf = Vec::new();
@@ -790,37 +816,49 @@ fn rpc_oneshot(
         let tick = backend.event_tick();
         backend.drain_inbound(&mut buf);
         match proto::frame::decode_response(&buf) {
-            Ok((resp, _consumed)) => return rpc_response_body(resp),
+            Ok((resp, _consumed)) => return rpc_response_body(resp, request.id, reading),
             Err(e) if e.is_incomplete() => {
                 let remaining = reply_deadline.saturating_duration_since(Instant::now());
                 if remaining.is_zero() {
-                    return Err(VmError::Backend(
-                        "vm-kvm: timed out waiting for the agent's rpc response".into(),
+                    return Err(timed_out(
+                        "vm-kvm: timed out waiting for the agent's rpc response",
                     ));
                 }
                 backend.wait_for_event(tick, remaining.min(Duration::from_millis(250)));
             }
             Err(e) => {
-                return Err(VmError::Backend(format!(
+                return Err(transport(VmError::Backend(format!(
                     "vm-kvm: decode rpc response: {e}"
-                )))
+                ))))
             }
         }
     }
 }
 
-/// Lift a [`proto::Response`] into its body, surfacing any guest-side
-/// `RpcError` as a `VmError::Backend` whose `String` payload contains
-/// both the `proto::ErrorCode` debug-print and the human message
-/// (`[Io]: write …: ENOSPC`-style). The error code is **not** carried
-/// as a structured field — `VmError::Backend` is just a `String`
-/// today — so callers that need to branch on it have to inspect the
-/// formatted text. A structured error variant can land later if a
-/// caller actually needs reliable matching.
+/// Preserve structured guest read errors before reducing legacy RPCs to text.
 #[cfg(feature = "kvm")]
-fn rpc_response_body(resp: proto::Response) -> VmResult<proto::ResponseBody> {
+fn rpc_response_body(
+    resp: proto::Response,
+    expected: proto::RequestId,
+    reading: bool,
+) -> VmResult<proto::ResponseBody> {
+    use vm_core::GuestFileError as File;
+    if resp.version != proto::PROTOCOL_VERSION || resp.id != expected {
+        return Err(if reading {
+            VmError::GuestFile(File::Transport)
+        } else {
+            VmError::Backend("invalid RPC response header".into())
+        });
+    }
     match resp.result {
         Ok(body) => Ok(body),
+        Err(rpc) if reading => Err(VmError::GuestFile(match rpc.code {
+            proto::ErrorCode::NotFound => File::Missing,
+            proto::ErrorCode::Forbidden => File::Permission,
+            proto::ErrorCode::Timeout => File::Timeout,
+            proto::ErrorCode::Io => File::Io,
+            _ => File::Unknown,
+        })),
         Err(rpc) => Err(VmError::Backend(format!(
             "vm-kvm: agent rpc error [{:?}]: {}",
             rpc.code, rpc.message
@@ -2993,7 +3031,6 @@ impl Hypervisor for KvmHypervisor {
                 "vm-kvm: read_file requires a vsock device (set VmConfig.vsock_cid)",
             ))?
         };
-        let path_for_msg = path.clone();
         let resp = rpc_oneshot(
             &backend,
             proto::RequestBody::ReadFile { path },
@@ -3001,9 +3038,7 @@ impl Hypervisor for KvmHypervisor {
         )?;
         match resp {
             proto::ResponseBody::FileContent { content } => Ok(content),
-            other => Err(VmError::Backend(format!(
-                "vm-kvm: unexpected read_file response for {path_for_msg:?}: {other:?}"
-            ))),
+            _ => Err(VmError::GuestFile(vm_core::GuestFileError::Transport)),
         }
     }
 }
@@ -3440,6 +3475,38 @@ const VSOCK_DEFAULT_BUF_ALLOC: u32 = 64 * 1024;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "kvm")]
+    #[test]
+    fn stale_file_frames_never_become_content_or_pending() {
+        use proto::{RequestId, Response, PROTOCOL_VERSION};
+        use vm_core::GuestFileError;
+        let mut frame = Response {
+            version: PROTOCOL_VERSION,
+            id: RequestId(2),
+            result: Ok(proto::ResponseBody::FileContent { content: vec![7] }),
+        };
+        let invalid = |reply| {
+            assert!(matches!(
+                rpc_response_body(reply, RequestId(3), true),
+                Err(VmError::GuestFile(GuestFileError::Transport))
+            ))
+        };
+        invalid(frame.clone());
+        frame.result = Err(proto::RpcError {
+            code: proto::ErrorCode::NotFound,
+            message: "sensitive".into(),
+        });
+        invalid(frame.clone());
+        frame.id = RequestId(3);
+        frame.version += 1;
+        invalid(frame.clone());
+        frame.version = PROTOCOL_VERSION;
+        assert!(matches!(
+            rpc_response_body(frame, RequestId(3), true),
+            Err(VmError::GuestFile(GuestFileError::Missing))
+        ));
+    }
 
     #[cfg(feature = "kvm")]
     #[test]

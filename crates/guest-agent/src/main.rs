@@ -762,12 +762,13 @@ fn handle_write_file(path: String, content: Vec<u8>, mode: u32) -> Result<Respon
 
 fn handle_read_file(path: String) -> Result<ResponseBody, RpcError> {
     let content = std::fs::read(&path).map_err(|e| RpcError {
-        code: if e.kind() == std::io::ErrorKind::NotFound {
-            ErrorCode::NotFound
-        } else {
-            ErrorCode::Io
+        code: match e.kind() {
+            std::io::ErrorKind::NotFound => ErrorCode::NotFound,
+            std::io::ErrorKind::PermissionDenied => ErrorCode::Forbidden,
+            std::io::ErrorKind::TimedOut => ErrorCode::Timeout,
+            _ => ErrorCode::Io,
         },
-        message: format!("read {path}: {e}"),
+        message: "guest file read failed".into(),
     })?;
     Ok(ResponseBody::FileContent { content })
 }

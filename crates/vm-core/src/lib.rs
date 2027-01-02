@@ -343,10 +343,36 @@ pub struct VmHandle {
     pub endpoints: Vec<VmEndpoint>,
 }
 
+/// Version one of the redacted guest file read failure categories.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(rename_all = "snake_case")
+)]
+pub enum GuestFileError {
+    /// The guest returned NotFound for the requested path.
+    Missing,
+    /// Guest policy or permissions denied the read.
+    Permission,
+    /// Agent or RPC deadline elapsed.
+    Timeout,
+    /// Other guest filesystem error.
+    Io,
+    /// Failed to exchange a valid RPC or worker frame.
+    Transport,
+    /// Unclassified failure, including older workers.
+    Unknown,
+}
+
 /// Errors returned by [`Hypervisor`] implementations.
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum VmError {
+    /// A read failed without exposing guest data or filenames.
+    #[error("guest file read failed ({0:?})")]
+    GuestFile(GuestFileError),
+
     /// The requested operation is not supported on this backend/platform.
     #[error("operation not supported: {0}")]
     Unsupported(&'static str),
