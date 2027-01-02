@@ -63,8 +63,10 @@ use std::io::{self, Read, Write};
 use std::mem;
 #[cfg(feature = "kvm")]
 use std::path::{Path, PathBuf};
+#[cfg(feature = "virtio-net-smoltcp")]
+use std::sync::atomic::AtomicBool;
 #[cfg(feature = "kvm")]
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 #[cfg(feature = "kvm")]
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 #[cfg(feature = "kvm")]

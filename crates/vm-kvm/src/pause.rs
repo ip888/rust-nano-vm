@@ -180,6 +180,31 @@ mod tests {
     }
 
     #[test]
+    fn stop_wakes_parked_worker_with_guard_still_live() {
+        let control = VcpuControl::default();
+        let pause = control.request_pause().unwrap();
+        thread::scope(|s| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let worker = &control;
+            s.spawn(move || {
+                worker
+                    .capture_and_park(|| Err(VmError::Backend("fault".into())))
+                    .unwrap();
+                tx.send(()).unwrap();
+            });
+            assert!(pause
+                .take_state(Duration::from_secs(3))
+                .unwrap_err()
+                .to_string()
+                .contains("fault"));
+            control.request_stop();
+            let result = rx.recv_timeout(Duration::from_secs(3));
+            drop(pause);
+            result.unwrap();
+        });
+    }
+
+    #[test]
     fn poisoned_slot_fails_closed_but_allows_teardown() {
         let control = VcpuControl::default();
         let pause = control.request_pause().unwrap();
