@@ -89,6 +89,7 @@ impl BootPlan {
             || reserve + 16 > structure
             || structure % 4 != 0
             || structure_size < 16
+            || structure_size % 4 != 0
             || structure + structure_size > strings
             || string_size == 0
             || strings + string_size > dtb.len() as u64
@@ -96,6 +97,14 @@ impl BootPlan {
             || word((structure + structure_size - 4) as usize) != 9
         {
             return Err("invalid DTB structure or strings block");
+        }
+        // Only complete address/size pairs before the structure count.
+        if !dtb[reserve as usize..structure as usize]
+            .as_chunks::<16>()
+            .0
+            .contains(&[0; 16])
+        {
+            return Err("unterminated DTB reservation map");
         }
         Ok(DTB..DTB + dtb.len() as u64)
     }
@@ -222,10 +231,24 @@ mod tests {
             (32, 1),
             (36, 16),
             (56, 1),
+            (64, 2),
             (68, 9),
         ] {
             dtb[index..index + 4].copy_from_slice(&word.to_be_bytes());
         }
+        let mut unterminated = dtb;
+        unterminated[55] = 1;
+        assert_eq!(
+            plan.tree_range(&unterminated),
+            Err("unterminated DTB reservation map")
+        );
+        // Keep the end token and the strings block within bounds.
+        let mut unaligned = dtb.to_vec();
+        unaligned.insert(68, 0);
+        unaligned[7] = 74;
+        unaligned[15] = 73;
+        unaligned[39] = 17;
+        assert!(plan.tree_range(&unaligned).is_err());
         assert!(plan.stage(&image, b"long", &dtb).is_err());
         assert!(plan.stage(&image, b"abc", &dtb[..72]).is_err());
         assert!(plan.stage(&kernel(0, 2 * MIB, 2), b"abc", &dtb).is_err());

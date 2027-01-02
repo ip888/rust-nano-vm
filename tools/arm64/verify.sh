@@ -38,12 +38,28 @@ grep '  board.dtb$' "$tools/SHA256SUMS" | sha256sum -c -
     --features arm64-prepare --example arm64_prepare)
 prepare="$CARGO_TARGET_DIR/debug/examples/arm64_prepare"
 "$prepare" "$work/board"
+"$prepare" "$work/board" --stage | grep -F 'Offline RAM readback passed.'
+rc=0
+"$prepare" "$work/board" --stage --initialize 2>"$work/conflict.log" || rc=$?
+test "$rc" = 2
+grep -F 'cannot be used with' "$work/conflict.log"
+
+# Mutate private copies one at a time, leaving the authenticated board intact.
 mkdir "$work/rejected"
-ln Image initramfs.cpio "$work/rejected/"
-cp board.dtb "$work/rejected/"
-printf '\0' | dd of="$work/rejected/board.dtb" conv=notrunc status=none
-if "$prepare" "$work/rejected" 2>"$work/rejection.log"; then
-    echo 'accepted a modified board' >&2
-    exit 1
-fi
-grep -F 'digest mismatch for board.dtb' "$work/rejection.log"
+cp Image initramfs.cpio board.dtb "$work/rejected/"
+for blob in Image initramfs.cpio board.dtb; do
+    python3 -IB - "$work/rejected/$blob" <<'PY'
+import sys
+with open(sys.argv[1], "r+b") as f:
+    first = f.read(1)[0]
+    f.seek(0)
+    f.write(bytes([first ^ 1]))
+PY
+    if "$prepare" "$work/rejected" --stage 2>"$work/$blob.log"; then
+        echo "accepted a modified $blob" >&2
+        exit 1
+    fi
+    grep -F "digest mismatch for $blob" "$work/$blob.log"
+    cp "$blob" "$work/rejected/"
+done
+grep -E '  (Image|initramfs\.cpio|board\.dtb)$' "$tools/SHA256SUMS" | sha256sum -c -
