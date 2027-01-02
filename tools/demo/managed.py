@@ -166,6 +166,27 @@ def peers(exclude):
     return held
 
 
+def available(root, exclude=None):
+    h = Host.read(root)
+    other = peers(exclude)
+    return replace(h, available_mib=h.available_mib-other, disk_free_mib=h.disk_free_mib-other)
+
+
+@contextlib.contextmanager
+def transient(args):
+    """A one-shot also shares the package's admission transaction."""
+    validate(args)
+    directory(STATE)
+    with lock(STATE) as transaction:
+        require(transaction is not None, "Another local command is active. Try again")
+        folder = STATE/args.name
+        directory(folder)
+        with lock(folder) as owner:
+            require(owner is not None and record(folder) is None,
+                    "This name is in use. Check app status or choose another name")
+            yield
+
+
 def peer(sock):
     _, uid, _ = struct.unpack("3i", sock.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
     require(uid == os.getuid(), "Wrong session owner")
@@ -374,11 +395,7 @@ def supervise(first, folder, owner_fd, args):
         info = root.stat()
         state = dict(session=sid, inode=[info.st_dev, info.st_ino], reserved=0, count=0, changing=True)
         save(folder, state)
-        def host():
-            h = Host.read(root)
-            other = peers(folder)
-            return replace(h, available_mib=h.available_mib-other, disk_free_mib=h.disk_free_mib-other)
-        cfg, initial, gate, config = prepare(args, root, host)
+        cfg, initial, gate, config = prepare(args, root, lambda: available(root, folder))
         config.owner_fds = (owner_fd,)
         state["image"] = digest(config.archive)
         state["contract"] = contract(cfg)

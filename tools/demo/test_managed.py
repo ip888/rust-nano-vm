@@ -171,3 +171,16 @@ class Ownership(unittest.TestCase):
             r.remove()
             self.assertEqual(s.gate.used, 284)
         self.assertEqual(s.gate.used, 0)
+
+    def test_once_shares_the_same_package_locks(self):
+        import simple
+        args = simple.parser().parse_args(["run", "sample", "--once"])
+        with patch("managed.STATE", self.root):
+            with managed.transient(args):
+                with self.assertRaisesRegex(RuntimeError, "active"):
+                    with managed.transient(args):
+                        self.fail("nested launch")
+            managed.save(self.root/"sample", dict(reserved=256))
+            with self.assertRaisesRegex(RuntimeError, "in use"):
+                with managed.transient(args):
+                    self.fail("duplicate guest")

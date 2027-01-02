@@ -162,8 +162,8 @@ def proof(row):
     return row
 
 
-def once(args, root, progress):
-    cfg, initial, gate, config = prepare(args, root)
+def once(args, root, progress, read_host):
+    cfg, initial, gate, config = prepare(args, root, read_host)
     result = {}
     def control(api, app, memory):
         s = session.Session(api, cfg, args.name == "sample" or args.warm_seed, root, initial, gate,
@@ -219,7 +219,12 @@ def main(argv):
                 with tempfile.TemporaryDirectory(dir="/var/tmp", prefix="nvm-app-") as folder:
                     root = Path(folder)
                     with session.wall_limit(args.timeout):
-                        output = install(args, root) if args.action == "setup" else once(args, root, progress)
+                        if args.action == "setup":
+                            output = install(args, root)
+                        else:
+                            import managed
+                            with managed.transient(args):
+                                output = once(args, root, progress, lambda: managed.available(root))
                 code = 0
             else:
                 import managed
