@@ -162,6 +162,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let tokens = Arc::new(ApiTokens::from_env());
+    let private = std::env::var_os("NANOVM_PRIVATE_SOCKET");
+    if private.is_some()
+        && (tokens.is_empty() || std::env::var_os("NANOVM_CONTROL_PLANE_ADDR").is_some())
+    {
+        return Err("private sessions require authentication and no TCP address".into());
+    }
     if tokens.is_empty() {
         // Previously, an empty NANOVM_API_TOKENS silently fell through
         // to anonymous Admin on every endpoint (threat-model G15). A
@@ -482,12 +488,73 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .layer(Extension(readiness))
         .with_state(state);
 
+    if let Some(path) = private {
+        #[cfg(target_os = "linux")]
+        return serve_private(std::path::Path::new(&path), app).await;
+        #[cfg(not(target_os = "linux"))]
+        {
+            drop(path);
+            return Err("private guest sessions require Linux".into());
+        }
+    }
     let listener = TcpListener::bind(&addr).await?;
     info!(%addr, "nanovm-control-plane listening");
 
     axum::serve(listener, app)
         .with_graceful_shutdown(shutdown_signal())
         .await?;
+    Ok(())
+}
+
+/// Local package only. Never fall back to a network listener. The parent
+/// keeps a dedicated stdin pipe open and owns cleanup of the socket directory.
+#[cfg(target_os = "linux")]
+async fn serve_private(
+    path: &std::path::Path,
+    app: axum::Router,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use hyper_util::{rt::TokioIo, service::TowerToHyperService};
+    use std::{io::Read, os::unix::fs::MetadataExt};
+    let dir = path
+        .parent()
+        .ok_or("missing socket directory")?
+        .symlink_metadata()?;
+    let uid = std::fs::metadata("/proc/self")?.uid();
+    if !path.is_absolute() || !dir.is_dir() || dir.uid() != uid || dir.mode() & 0o077 != 0 {
+        return Err("expected an absolute socket path in a private directory".into());
+    }
+    let listener = tokio::net::UnixListener::bind(path)?;
+    let (send, mut closed) = tokio::sync::oneshot::channel();
+    std::thread::spawn(move || {
+        let _ = std::io::stdin().read(&mut [0]);
+        let _ = send.send(());
+    });
+    let mut clients = tokio::task::JoinSet::new();
+    let shutdown = shutdown_signal();
+    tokio::pin!(shutdown);
+    info!("nanovm-control-plane listening on private Unix socket");
+    loop {
+        tokio::select! {
+            _ = &mut shutdown => break,
+            _ = &mut closed => break,
+            Some(result) = clients.join_next() => { result?; },
+            incoming = listener.accept(), if clients.len() < 16 => {
+                let (stream, _) = incoming?;
+                if stream.peer_cred()?.uid() != uid {
+                    continue;
+                }
+                let service = TowerToHyperService::new(app.clone());
+                clients.spawn(async move {
+                    if hyper::server::conn::http1::Builder::new().keep_alive(false)
+                        .serve_connection(TokioIo::new(stream), service).await.is_err() {
+                        warn!("private API connection closed before completion");
+                    }
+                });
+            }
+        }
+    }
+    drop(listener);
+    clients.shutdown().await;
     Ok(())
 }
 
@@ -548,8 +615,12 @@ fn build_hypervisor() -> Result<BackendChoice, Box<dyn std::error::Error>> {
                     cpu_quota_pct = ?cfg.default_cpu_quota_pct,
                     "backend: fleet (process-fleet via nanovm-jailer)"
                 );
-                let fleet = nanovm_fleet::ProcessFleet::new(cfg)
-                    .map_err(|e| -> Box<dyn std::error::Error> { Box::new(e) })?;
+                let fleet = if std::env::var_os("NANOVM_PRIVATE_SOCKET").is_some() {
+                    nanovm_fleet::ProcessFleet::new_local(cfg)
+                } else {
+                    nanovm_fleet::ProcessFleet::new(cfg)
+                }
+                .map_err(|e| -> Box<dyn std::error::Error> { Box::new(e) })?;
                 (std::sync::Arc::new(fleet), "fleet")
             }
             other => {

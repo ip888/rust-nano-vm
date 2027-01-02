@@ -12,7 +12,7 @@ kernel="$cache/linux-6.12-oci"
 test -s "$kernel/.config"
 test -s "$kernel/arch/x86/boot/bzImage"
 mkdir "$stage/local" "$stage/sample"
-install -m 0644 "$root"/tools/demo/{session,local_setup,smoke,recovery,static_image,binary,admission,dynamic_elf,local_oci}.py \
+install -m 0644 "$root"/tools/demo/{session,simple,managed,local_setup,smoke,recovery,static_image,binary,admission,dynamic_elf,local_oci}.py \
   "$root"/tools/demo/guest-{init,clock}.sh "$stage/local/"
 install -m 0644 "$kernel/arch/x86/boot/bzImage" "$stage/guest/kernel"
 install -m 0644 "$kernel/.config" "$stage/guest/kernel.config"

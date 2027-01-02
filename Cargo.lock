@@ -884,6 +884,8 @@ dependencies = [
  "getrandom 0.4.4",
  "hmac 0.13.0",
  "http-body-util",
+ "hyper",
+ "hyper-util",
  "nanovm-fleet",
  "nanovm-jailer",
  "reqwest",
@@ -1859,6 +1861,7 @@ dependencies = [
 name = "nanovm-fleet"
 version = "0.0.3"
 dependencies = [
+ "nanovm-jailer",
  "rustix",
  "serde",
  "serde_json",
