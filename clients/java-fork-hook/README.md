@@ -71,3 +71,8 @@ The watcher reads the ID after registration and on each wake-up. It still
 checks every 50 ms while idle and falls back to polling if the watch cannot
 be registered or becomes invalid. Events may be coalesced. Always wait for
 the matching acknowledgment before giving a restored guest work.
+
+Register a `ForkHookDoneWriter` to publish acknowledgments after recovery
+listeners succeed. If the current ID may already be present on startup,
+use `startIncludingCurrent()`. A fresh start in that mode can deliver the
+same ID again, so make recovery listeners safe to repeat.

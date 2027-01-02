@@ -145,11 +145,11 @@ public final class ForkIdWatcher implements AutoCloseable {
      */
     @Override
     public synchronized void close() {
-        stopped = true;
         Thread t = worker;
         if (t == null) {
             return;
         }
+        stopped = true;
         t.interrupt();
         try {
             t.join(Duration.ofSeconds(2).toMillis());

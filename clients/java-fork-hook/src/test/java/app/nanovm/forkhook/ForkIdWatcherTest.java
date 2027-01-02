@@ -22,6 +22,27 @@ import org.junit.jupiter.api.io.TempDir;
 final class ForkIdWatcherTest {
 
     @Test
+    void repeatedCloseDoesNotDisableNextStart(@TempDir Path tmp) throws Exception {
+        Path target = tmp.resolve("fork_id");
+        Files.writeString(target, "existing-id");
+        for (ForkIdWatcher watcher :
+                List.of(ForkIdWatcher.of(target), ForkIdWatcher.withNotifications(target))) {
+            List<String> seen = new CopyOnWriteArrayList<>();
+            watcher.addListener(e -> seen.add(e.forkId()));
+            watcher.close();
+            for (int i = 1; i <= 2; i++) {
+                int expected = i;
+                try (watcher) {
+                    watcher.startIncludingCurrent();
+                    waitUntil(() -> seen.size() == expected, Duration.ofSeconds(3));
+                }
+                watcher.close();
+            }
+            assertEquals(List.of("existing-id", "existing-id"), seen);
+        }
+    }
+
+    @Test
     void notificationModeHandlesAtomicReplacementAndRestart(@TempDir Path tmp) throws Exception {
         Path target = tmp.resolve("fork_id");
         Files.writeString(target, "original");
