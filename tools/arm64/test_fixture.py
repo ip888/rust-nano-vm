@@ -51,6 +51,7 @@ class Contract(unittest.TestCase):
                 ("/interrupt-controller@8000000", "phandle", "1 2"),
                 ("/interrupt-controller@8000000", "status", "disabled"),
                 ("/timer", "status", "disabled"), ("/psci", "status", "disabled"),
+                ("/timer", "status", "okay "),
                 ("/timer", "interrupt-parent", "abcd"), ("/timer", "always-on", "1"),
                 ("/timer", "interrupts-extended", "1 1 d 4"),
                 ("/psci", "method", "smc"), ("/timer", "interrupts", "1 d 4"),
@@ -61,7 +62,7 @@ class Contract(unittest.TestCase):
                     bad = Path(tmp) / "bad.dtb"
                     shutil.copyfile(original, bad)
                     fmt = "s" if key in ("method", "status") else "x"
-                    subprocess.run(["fdtput", "-t", fmt, str(bad), node, key, *value.split()], check=True)
+                    subprocess.run(["fdtput", "-t", fmt, str(bad), node, key, *([value] if fmt == "s" else value.split())], check=True)
                     with self.assertRaises(ValueError):
                         validate(bad, 4096)
 

@@ -6,7 +6,7 @@ import sys
 
 def validate(tree, initrd_size):
     def get(node, key, kind="x"):
-        return subprocess.check_output(["fdtget", "-t", kind, str(tree), node, key], text=True).strip()
+        return subprocess.check_output(["fdtget", "-t", kind, str(tree), node, key], text=True).removesuffix("\n")
 
     def cells(node, key):
         return tuple(int(n, 16) for n in get(node, key).split())
