@@ -430,3 +430,20 @@ async fn expected_peer_uid_mismatch_closes_connection() {
         "{error}"
     );
 }
+
+#[tokio::test]
+async fn worker_rejects_truncated_prefix_and_body() {
+    for partial in [&[0, 0][..], &[0, 0, 0, 4, b'{']] {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut child, socket) = spawn_worker(&tmp).await;
+        let mut stream = connect(&socket).await;
+        assert_eq!(roundtrip(&mut stream, Request::Ping).await, Response::Pong);
+        stream.write_all(partial).await.unwrap();
+        stream.shutdown().await.unwrap();
+        let status = timeout(Duration::from_secs(3), child.wait())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!status.success());
+    }
+}

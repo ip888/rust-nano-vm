@@ -25,13 +25,12 @@ pub enum FrameError {
     /// (connection reset, broken pipe, etc.).
     #[error("io: {0}")]
     Io(#[from] std::io::Error),
-    /// The peer announced a frame larger than the configured cap.
-    /// Treated as adversarial — we don't allocate and don't read.
-    #[error("frame too large: announced {announced} bytes, cap {cap}")]
+    /// The encoded payload exceeds the frame limit.
+    #[error("frame too large: at least {announced} bytes, cap {cap}")]
     FrameTooLarge {
-        /// Bytes the peer announced in the length prefix.
+        /// Announced input length or lower bound at the first rejected write.
         announced: usize,
-        /// Configured cap for this reader.
+        /// Configured payload cap.
         cap: usize,
     },
     /// JSON deserialization failed. Indicates a peer protocol bug
@@ -39,6 +38,30 @@ pub enum FrameError {
     /// match the schema, etc.).
     #[error("malformed JSON payload: {0}")]
     BadJson(#[from] serde_json::Error),
+}
+
+// Serialize before touching the transport. A byte array expands to JSON
+// integers, so limiting the raw file size alone cannot bound a frame.
+#[derive(Default)]
+struct Payload {
+    bytes: Vec<u8>,
+    overflow: Option<usize>,
+}
+
+impl std::io::Write for Payload {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let len = self.bytes.len().saturating_add(buf.len());
+        if len > DEFAULT_MAX_FRAME_BYTES {
+            self.overflow = Some(len);
+            return Err(std::io::ErrorKind::InvalidData.into());
+        }
+        self.bytes.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
 }
 
 /// Write a single frame to `w`: 4-byte big-endian length, then the
@@ -50,10 +73,16 @@ where
     W: AsyncWrite + Unpin,
     T: Serialize + ?Sized,
 {
-    let payload = serde_json::to_vec(value)?;
-    // u32::MAX caps the wire-format frame size at ~4 GiB; in practice
-    // we'll hit DEFAULT_MAX_FRAME_BYTES at 4 MiB long before that, but
-    // be defensive in case a caller turns the cap up.
+    let mut frame = Payload::default();
+    let result = serde_json::to_writer(&mut frame, value);
+    if let Some(announced) = frame.overflow {
+        return Err(FrameError::FrameTooLarge {
+            announced,
+            cap: DEFAULT_MAX_FRAME_BYTES,
+        });
+    }
+    result?;
+    let payload = frame.bytes;
     let len = u32::try_from(payload.len()).map_err(|_| FrameError::FrameTooLarge {
         announced: payload.len(),
         cap: u32::MAX as usize,
@@ -80,8 +109,34 @@ where
     R: AsyncRead + Unpin,
     T: DeserializeOwned,
 {
+    read_optional(r, cap)
+        .await?
+        .ok_or_else(|| FrameError::Io(std::io::ErrorKind::UnexpectedEof.into()))
+}
+
+/// Return `None` only for clean EOF between frames. A truncated prefix
+/// or body is always an I/O error.
+pub async fn read_frame_or_eof<R, T>(r: &mut R) -> Result<Option<T>, FrameError>
+where
+    R: AsyncRead + Unpin,
+    T: DeserializeOwned,
+{
+    read_optional(r, DEFAULT_MAX_FRAME_BYTES).await
+}
+
+async fn read_optional<R, T>(r: &mut R, cap: usize) -> Result<Option<T>, FrameError>
+where
+    R: AsyncRead + Unpin,
+    T: DeserializeOwned,
+{
     let mut len_buf = [0u8; 4];
-    r.read_exact(&mut len_buf).await?;
+    let count = r.read(&mut len_buf).await?;
+    if count == 0 {
+        return Ok(None);
+    }
+    if count < len_buf.len() {
+        r.read_exact(&mut len_buf[count..]).await?;
+    }
     let announced = u32::from_be_bytes(len_buf) as usize;
     if announced > cap {
         return Err(FrameError::FrameTooLarge { announced, cap });
@@ -89,7 +144,7 @@ where
     let mut payload = vec![0u8; announced];
     r.read_exact(&mut payload).await?;
     let value = serde_json::from_slice(&payload)?;
-    Ok(value)
+    Ok(Some(value))
 }
 
 #[cfg(test)]
@@ -144,13 +199,48 @@ mod tests {
         // Craft a length-prefix that lies: claim 8 MiB, cap at 1 KiB.
         let mut buf = Vec::<u8>::new();
         buf.extend_from_slice(&(8u32 * 1024 * 1024).to_be_bytes());
-        // Note: we don't include payload bytes — the reader should
-        // refuse to allocate before it ever reads them.
+        buf.push(42);
         let mut cursor = std::io::Cursor::new(buf);
         let err = read_frame_with_cap::<_, Request>(&mut cursor, 1024)
             .await
             .unwrap_err();
         assert!(matches!(err, FrameError::FrameTooLarge { .. }));
+        assert_eq!(cursor.position(), 4);
+    }
+
+    #[tokio::test]
+    async fn writer_limits_encoded_bytes_before_sending_any_prefix() {
+        let mut buf = Vec::new();
+        let mut text = "x".repeat(DEFAULT_MAX_FRAME_BYTES - 2);
+        write_frame(&mut buf, &text).await.unwrap();
+        assert_eq!(buf.len(), DEFAULT_MAX_FRAME_BYTES + 4);
+        assert_eq!(
+            read_frame::<_, String>(&mut buf.as_slice()).await.unwrap(),
+            text
+        );
+        buf.clear();
+        text.push('x');
+        assert!(matches!(
+            write_frame(&mut buf, &text).await,
+            Err(FrameError::FrameTooLarge { .. })
+        ));
+        assert!(buf.is_empty());
+        let file = Request::WriteFile {
+            id: VmId(1),
+            path: "/tmp/test".into(),
+            content: vec![255; DEFAULT_MAX_FRAME_BYTES / 4],
+            mode: 0o600,
+        };
+        assert!(matches!(
+            write_frame(&mut buf, &file).await,
+            Err(FrameError::FrameTooLarge { .. })
+        ));
+        assert!(buf.is_empty());
+        write_frame(&mut buf, &Request::Ping).await.unwrap();
+        assert_eq!(
+            read_frame::<_, Request>(&mut buf.as_slice()).await.unwrap(),
+            Request::Ping
+        );
     }
 
     #[tokio::test]

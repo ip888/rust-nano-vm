@@ -75,11 +75,9 @@ use vm_core::{
 
 pub mod framing;
 
-/// Default frame-length cap. 4 MiB easily covers a `WriteFile` with a
-/// ~3 MiB payload (the largest realistic single-shot file the agent
-/// API exposes today) plus the JSON envelope overhead. Bigger writes
-/// are an explicit signal to use a streaming RPC, not a single
-/// `write_file` request.
+/// Maximum encoded JSON payload for reads and writes. Each byte in a
+/// `WriteFile` array can take four bytes including a comma. Allow room
+/// for the envelope and escaped path as well.
 pub const DEFAULT_MAX_FRAME_BYTES: usize = 4 * 1024 * 1024;
 
 /// One control-plane → child request. Every variant maps to one
