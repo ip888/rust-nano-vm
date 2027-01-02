@@ -69,6 +69,35 @@ class StaticImage(unittest.TestCase):
             image.pack(self.manifest, self.app, self.bb, self.output,
                        sha256=hashlib.sha256(elf()).hexdigest())
 
+    def test_direct_binary_matches_manifest_and_reads_app_once(self):
+        self.manifest.write_text(json.dumps({"binary": "app", "guest_port": 8080}))
+        self.pack()
+        other = self.root / "direct"
+        agent = self.root / "agent"
+        agent.write_bytes(elf())
+        with patch.object(image, "BUSYBOX", hashlib.sha256(b"test-only").hexdigest()), \
+                patch.object(image, "file_bytes", wraps=image.file_bytes) as reads:
+            image.pack_binary(self.app, 8080, agent, self.bb, other,
+                              sha256=hashlib.sha256(elf()).hexdigest())
+            self.assertEqual([c.args[0] for c in reads.call_args_list], [self.app, agent, self.bb])
+        self.assertEqual((other / "guest.cpio.gz").read_bytes(),
+                         (self.output / "guest.cpio.gz").read_bytes())
+
+    def test_direct_binary_checks_before_output(self):
+        def pack():
+            image.pack_binary(self.app, 8080, self.app, self.bb, self.output, sha256="0"*64)
+        with patch.object(image, "BUSYBOX", hashlib.sha256(b"test-only").hexdigest()):
+            with self.assertRaisesRegex(ValueError, "SHA-256"):
+                pack()
+            self.app.chmod(0o4777)
+            with self.assertRaisesRegex(ValueError, "world-writable"):
+                pack()
+            self.app.unlink()
+            self.app.symlink_to(self.fixture)
+            with self.assertRaisesRegex(OSError, "symlink"):
+                pack()
+        self.assertFalse(self.output.exists())
+
     def test_binary_permissions(self):
         for mode in (0o4755, 0o2755, 0o777):
             self.app.chmod(mode)

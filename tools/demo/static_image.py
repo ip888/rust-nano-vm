@@ -161,6 +161,10 @@ def inputs(manifest, agent, busybox, runtime=None, oci=None):
             libraries = resolve(app, runtime)
     finally:
         os.close(folder)
+    return with_runtime(cfg, app, data, agent, busybox, libraries)
+
+
+def with_runtime(cfg, app, data, agent, busybox, libraries):
     agent = file_bytes(agent, 16 * MIB)
     static_elf(agent)
     bb = file_bytes(busybox, 4 * MIB)
@@ -210,6 +214,18 @@ def archive(stream, cfg, app, data, agent, bb, libraries=None):
 
 def pack(manifest, agent, busybox, output, runtime=None, oci=None, *, sha256=None):
     values = inputs(manifest, agent, busybox, runtime, oci)
+    return write_image(values, output, sha256)
+
+
+def pack_binary(binary, port, agent, busybox, output, *, sha256):
+    """Use the same checked bytes for validation, digest and archive without a staging copy."""
+    cfg = parse(json.dumps({"binary": binary.name, "guest_port": port}))
+    app = file_bytes(binary, 32 * MIB, executable=True)
+    static_elf(app)
+    return write_image(with_runtime(cfg, app, {}, agent, busybox, {}), output, sha256)
+
+
+def write_image(values, output, sha256):
     if sha256 is not None:
         check(hashlib.sha256(values[1]).hexdigest() == sha256, "binary SHA-256 mismatch")
     parent = directory(output.parent)
