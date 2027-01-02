@@ -426,6 +426,8 @@ struct VsockBackend {
 
 #[cfg(feature = "kvm")]
 impl VsockBackend {
+    // The tick is only a wake-up hint. Every waiter rechecks its own
+    // predicate, so even a missed increment cannot corrupt device state.
     /// Snapshot the event tick. Pair with [`wait_for_event`] to park
     /// a reader until a device cycle advances it, without missing the
     /// edge that might have landed between the check and the wait.
@@ -434,7 +436,7 @@ impl VsockBackend {
             .event
             .0
             .lock()
-            .expect("vm-kvm: vsock event mutex poisoned")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// Park the caller until the event tick advances past `since`, or
@@ -446,12 +448,12 @@ impl VsockBackend {
             .event
             .0
             .lock()
-            .expect("vm-kvm: vsock event mutex poisoned");
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let (g, _) = self
             .event
             .1
             .wait_timeout_while(g, timeout, |tick| *tick == since)
-            .expect("vm-kvm: vsock event mutex poisoned");
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         *g
     }
 
@@ -464,7 +466,7 @@ impl VsockBackend {
             .event
             .0
             .lock()
-            .expect("vm-kvm: vsock event mutex poisoned");
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         *g = g.wrapping_add(1);
         self.event.1.notify_all();
     }
@@ -514,19 +516,20 @@ impl VsockBackend {
         (offset < VSOCK_MMIO_SIZE).then_some(offset)
     }
 
-    fn lock_device(&self) -> std::sync::MutexGuard<'_, virtio_vsock::VsockDevice> {
+    fn lock_device(&self) -> VmResult<std::sync::MutexGuard<'_, virtio_vsock::VsockDevice>> {
         self.device
             .lock()
-            .expect("vm-kvm: vsock device mutex poisoned")
+            .map_err(|_| VmError::Backend("vm-kvm: vsock device mutex poisoned".into()))
     }
 
     /// Service a guest MMIO read from the register window into `data`.
-    fn read(&self, offset: u64, data: &mut [u8]) {
-        let val = self.lock_device().mmio_read(offset, data.len());
+    fn read(&self, offset: u64, data: &mut [u8]) -> VmResult<()> {
+        let val = self.lock_device()?.mmio_read(offset, data.len());
         let bytes = val.to_le_bytes();
         for (i, slot) in data.iter_mut().enumerate() {
             *slot = bytes.get(i).copied().unwrap_or(0);
         }
+        Ok(())
     }
 
     /// Service a guest MMIO write to the register window. A write that
@@ -539,7 +542,7 @@ impl VsockBackend {
         }
         let value = u64::from_le_bytes(buf);
 
-        let mut device = self.lock_device();
+        let mut device = self.lock_device()?;
         let notified = device.mmio_write(offset, data.len(), value);
         if notified.is_none() {
             return Ok(());
@@ -572,15 +575,15 @@ impl VsockBackend {
 
     /// The id of the guest agent's connection once it has connected, or
     /// `None` if no connection is established yet.
-    fn established_connection(&self) -> Option<virtio_vsock::ConnectionId> {
-        self.lock_device().established_connection()
+    fn established_connection(&self) -> VmResult<Option<virtio_vsock::ConnectionId>> {
+        Ok(self.lock_device()?.established_connection())
     }
 
     /// Frame already-encoded `bytes` to the guest on `conn`, then run a
     /// device cycle so the data lands in the guest's rx ring and inject
     /// the IRQ if any buffer completed.
     fn host_send(&self, conn: virtio_vsock::ConnectionId, bytes: &[u8]) -> VmResult<()> {
-        let mut device = self.lock_device();
+        let mut device = self.lock_device()?;
         if !device.send(conn, bytes) {
             return Err(VmError::Backend(
                 "vm-kvm: vsock send on a non-established connection".into(),
@@ -601,13 +604,13 @@ impl VsockBackend {
     /// Append any guest→host stream payloads received so far to `buf`.
     /// The vCPU thread fills the inbound queue as the guest sends; this
     /// drains it. Returns the number of bytes appended.
-    fn drain_inbound(&self, buf: &mut Vec<u8>) -> usize {
-        let mut device = self.lock_device();
+    fn drain_inbound(&self, buf: &mut Vec<u8>) -> VmResult<usize> {
+        let mut device = self.lock_device()?;
         let before = buf.len();
         while let Some((_conn, data)) = device.recv() {
             buf.extend_from_slice(&data);
         }
-        buf.len() - before
+        Ok(buf.len() - before)
     }
 
     /// Inject an edge on the device's IRQ line. GSI 5 is a legacy ISA
@@ -645,7 +648,7 @@ fn exec_over_vsock(backend: &VsockBackend, req: GuestExecRequest) -> VmResult<Gu
     let connect_deadline = Instant::now() + Duration::from_secs(15);
     let conn = loop {
         let tick = backend.event_tick();
-        if let Some(c) = backend.established_connection() {
+        if let Some(c) = backend.established_connection()? {
             break c;
         }
         let remaining = connect_deadline.saturating_duration_since(Instant::now());
@@ -686,7 +689,7 @@ fn exec_over_vsock(backend: &VsockBackend, req: GuestExecRequest) -> VmResult<Gu
     let mut buf = Vec::new();
     loop {
         let tick = backend.event_tick();
-        backend.drain_inbound(&mut buf);
+        backend.drain_inbound(&mut buf)?;
         match proto::frame::decode_response(&buf) {
             Ok((resp, _consumed)) => return response_to_exec_result(resp),
             Err(e) if e.is_incomplete() => {
@@ -775,7 +778,7 @@ fn rpc_oneshot(
         // Snapshot before the check so a device cycle that lands
         // between the check and the park still wakes us.
         let tick = backend.event_tick();
-        if let Some(c) = backend.established_connection() {
+        if let Some(c) = backend.established_connection().map_err(transport)? {
             break c;
         }
         let remaining = connect_deadline.saturating_duration_since(Instant::now());
@@ -817,7 +820,7 @@ fn rpc_oneshot(
     let mut buf = Vec::new();
     loop {
         let tick = backend.event_tick();
-        backend.drain_inbound(&mut buf);
+        backend.drain_inbound(&mut buf).map_err(transport)?;
         match proto::frame::decode_response(&buf) {
             Ok((resp, _consumed)) => return rpc_response_body(resp, request.id, reading),
             Err(e) if e.is_incomplete() => {
@@ -1119,7 +1122,10 @@ impl vm_core::ExecStream for KvmExecStream {
                     // more inbound data (or 250 ms, whichever first,
                     // in case an edge was lost).
                     let tick = self.backend.event_tick();
-                    self.backend.drain_inbound(&mut self.buf);
+                    if let Err(error) = self.backend.drain_inbound(&mut self.buf) {
+                        self.done = true;
+                        return Err(error);
+                    }
                     self.backend
                         .wait_for_event(tick, Duration::from_millis(250));
                 }
@@ -1150,7 +1156,7 @@ fn exec_stream_over_vsock(
     let connect_deadline = Instant::now() + Duration::from_secs(15);
     let conn = loop {
         let tick = backend.event_tick();
-        if let Some(c) = backend.established_connection() {
+        if let Some(c) = backend.established_connection()? {
             break c;
         }
         let remaining = connect_deadline.saturating_duration_since(Instant::now());
@@ -1336,11 +1342,11 @@ impl KvmHypervisor {
     pub fn vsock_status(&self, id: VmId) -> VmResult<Option<u32>> {
         let inner = self.lock_inner()?;
         let vm = inner.vms.get(&id).ok_or(VmError::UnknownVm(id))?;
-        Ok(vm
-            .runtime
+        vm.runtime
             .vsock
             .as_ref()
-            .map(|b| b.device.lock().map(|d| d.transport().status()).unwrap_or(0)))
+            .map(|b| b.lock_device().map(|d| d.transport().status()))
+            .transpose()
     }
 
     /// Non-KVM build: returns [`VmError::Unsupported`].
@@ -1363,12 +1369,11 @@ impl KvmHypervisor {
     pub fn vsock_driver_ok(&self, id: VmId) -> VmResult<Option<bool>> {
         let inner = self.lock_inner()?;
         let vm = inner.vms.get(&id).ok_or(VmError::UnknownVm(id))?;
-        Ok(vm.runtime.vsock.as_ref().map(|b| {
-            b.device
-                .lock()
-                .map(|d| d.transport().driver_ok())
-                .unwrap_or(false)
-        }))
+        vm.runtime
+            .vsock
+            .as_ref()
+            .map(|b| b.lock_device().map(|d| d.transport().driver_ok()))
+            .transpose()
     }
 
     /// Non-KVM build: returns [`VmError::Unsupported`].
@@ -2269,7 +2274,7 @@ impl Hypervisor for KvmHypervisor {
                          is not supported; wait for the RPC to complete",
                     ));
                 }
-                let mut device = backend.lock_device();
+                let mut device = backend.lock_device()?;
                 // Firecracker-style snapshot: drop every live vsock
                 // connection and queue a VIRTIO_VSOCK_EVENT_TRANSPORT_RESET
                 // for the restored guest. Listeners stay. See
@@ -2369,7 +2374,7 @@ impl Hypervisor for KvmHypervisor {
             // path uses for the fork.
             if let Some(backend) = vm.runtime.vsock.as_ref() {
                 let mem = GuestRamMem(&vm.runtime.boot_plan.guest_mem);
-                let mut device = backend.lock_device();
+                let mut device = backend.lock_device()?;
                 if device.transport_reset_pending() {
                     match device.process(&mem) {
                         Ok(raised) => {
@@ -2484,7 +2489,7 @@ impl Hypervisor for KvmHypervisor {
         let mut vsock_reset_irq_ok = false;
         if let Some(backend) = runtime.vsock.as_ref() {
             let mem = GuestRamMem(&runtime.boot_plan.guest_mem);
-            let mut device = backend.lock_device();
+            let mut device = backend.lock_device()?;
             if device.transport_reset_pending() {
                 vsock_reset_was_pending = true;
                 match device.process(&mem) {
@@ -2568,7 +2573,7 @@ impl Hypervisor for KvmHypervisor {
                     let established = runtime
                         .vsock
                         .as_ref()
-                        .map(|b| b.established_connection().is_some())
+                        .map(|b| b.established_connection().is_ok_and(|conn| conn.is_some()))
                         .unwrap_or(false);
                     Self::shutdown_runtime(thread, runtime, self.kick_signal);
                     return Err(VmError::Backend(format!(
@@ -3163,7 +3168,7 @@ fn run_vcpu_loop(
                 data.fill(0);
                 if let Some(backend) = vsock.as_ref() {
                     if let Some(offset) = backend.window_offset(addr) {
-                        backend.read(offset, data);
+                        backend.read(offset, data)?;
                     }
                 }
                 // virtio-net MMIO window dispatch. The free function
@@ -3472,6 +3477,65 @@ const VSOCK_DEFAULT_BUF_ALLOC: u32 = 64 * 1024;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "kvm")]
+    #[test]
+    #[ignore = "requires /dev/kvm"]
+    fn poisoned_vsock_rejects_device_access_without_poisoning_registry() {
+        use std::time::Duration;
+        let hv = KvmHypervisor::new().unwrap();
+        let cfg = VmConfig {
+            vcpus: 1,
+            memory_mib: 4,
+            flat_binary: Some(vec![0xeb, 0xfe]),
+            ..VmConfig::default()
+        };
+        let id = hv.create_vm(&cfg).unwrap().id;
+        let sibling = hv.create_vm(&cfg).unwrap().id;
+        hv.start(sibling).unwrap();
+        let backend = {
+            let mut inner = hv.lock_inner().unwrap();
+            let runtime = &mut inner.vms.get_mut(&id).unwrap().runtime;
+            let b = VsockBackend {
+                device: Arc::new(Mutex::new(virtio_vsock::VsockDevice::new(
+                    3,
+                    Default::default(),
+                ))),
+                guest_mem: runtime.boot_plan.guest_mem.clone(),
+                vm_fd: Arc::clone(&runtime.vm_fd),
+                irq: VSOCK_MMIO_IRQ,
+                rpc_in_flight: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                event: Arc::new((Mutex::new(0), Condvar::new())),
+            };
+            runtime.vsock = Some(b.clone());
+            b
+        };
+        thread::scope(|s| {
+            assert!(s
+                .spawn(|| {
+                    let _tick = backend.event.0.lock().unwrap();
+                    let _device = backend.lock_device().unwrap();
+                    panic!("inject vsock poison");
+                })
+                .join()
+                .is_err());
+        });
+        let tick = backend.event_tick();
+        backend.signal_event();
+        assert_eq!(backend.wait_for_event(tick, Duration::ZERO), tick + 1);
+        assert!(matches!(hv.vsock_status(id), Err(VmError::Backend(_))));
+        assert!(hv.vsock_driver_ok(id).is_err());
+        assert!(backend.read(0, &mut [0; 4]).is_err());
+        assert!(backend.write(0, &[0; 4]).is_err());
+        assert!(backend.established_connection().is_err());
+        assert!(backend.drain_inbound(&mut vec![]).is_err());
+        assert!(post_fork_reseed(&backend, "test").is_err());
+        assert!(!backend.rpc_in_flight.load(Ordering::SeqCst));
+        drop(backend);
+        hv.destroy(id).unwrap();
+        assert_eq!(hv.state(sibling).unwrap(), VmState::Running);
+        hv.destroy(sibling).unwrap();
+    }
 
     #[cfg(feature = "kvm")]
     #[test]
