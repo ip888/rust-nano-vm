@@ -256,6 +256,7 @@ pub struct ProcessFleet {
     /// name the per-VM cgroup (`nanovm-vm-<id>`), so it must be
     /// unique across the lifetime of the control plane.
     next_vm_id: AtomicU64,
+    local_controller: Option<u32>,
     /// Fleet-global snapshot id source. Worker-local counters are independent
     /// in every subprocess and therefore cannot be exposed directly.
     next_snapshot_id: AtomicU64,
@@ -328,11 +329,41 @@ impl Drop for ProcessFleet {
     }
 }
 
+// Mirror the jailer. Delegation moves the controller into an init leaf,
+// but only inherited parents should have those trailing leaves stripped.
+fn worker_cgroup(explicit: Option<&Path>, inherited: Option<&Path>, id: u64) -> Option<PathBuf> {
+    use nanovm_jailer::{child_cgroup_path, strip_init_leaf_segments};
+    match explicit {
+        Some(parent) => Some(child_cgroup_path(parent, id)),
+        None => Some(child_cgroup_path(&strip_init_leaf_segments(inherited?), id)),
+    }
+}
+
+fn jailer_id(controller: Option<u32>, vm: VmId) -> VmResult<u64> {
+    let Some(pid) = controller else {
+        return Ok(vm.0);
+    };
+    let worker =
+        u32::try_from(vm.0).map_err(|_| VmError::Backend("local worker ID exhausted".into()))?;
+    Ok((u64::from(pid) << 32) | u64::from(worker))
+}
+
 impl ProcessFleet {
     /// Construct a fleet from a [`FleetConfig`]. Spawns its own
     /// multi-thread tokio runtime for IPC work; the caller doesn't
     /// have to already be inside an async context.
     pub fn new(config: FleetConfig) -> Result<Self, std::io::Error> {
+        Self::build(config, None)
+    }
+
+    /// One private controller per local app process. Separate jailer cgroups
+    /// for simultaneous processes sharing a PID namespace and cgroup parent.
+    /// Public VM IDs and socket paths stay unchanged.
+    pub fn new_local(config: FleetConfig) -> Result<Self, std::io::Error> {
+        Self::build(config, Some(std::process::id()))
+    }
+
+    fn build(config: FleetConfig, local_controller: Option<u32>) -> Result<Self, std::io::Error> {
         // Two worker threads is enough for IPC roundtrips — the
         // hot path is one short JSON message per VM op, and the
         // sync-trait bridge serializes per VM anyway. Bumping
@@ -352,6 +383,7 @@ impl ProcessFleet {
             snapshot_owner: RwLock::new(HashMap::new()),
             snapshot_routing: Mutex::new(()),
             next_vm_id: AtomicU64::new(1),
+            local_controller,
             next_snapshot_id: AtomicU64::new(1),
             runtime,
             warm_pool: Mutex::new(std::collections::VecDeque::new()),
@@ -441,9 +473,15 @@ impl ProcessFleet {
         let snapshot_dir = self
             .snapshot_namespace
             .join(format!("vm-{}-snapshots", vm_id.0));
-        let cgroup_dir = self
-            .cgroup_parent_path()
-            .map(|parent| parent.join(format!("nanovm-vm-{}", vm_id.0)));
+        let jailer_id = jailer_id(self.local_controller, vm_id)?;
+        let cgroup_dir = worker_cgroup(
+            self.config.cgroup_parent.as_deref(),
+            nanovm_jailer::own_cgroup_path()
+                .ok()
+                .as_deref()
+                .map(Path::new),
+            jailer_id,
+        );
         // A killed orchestrator cannot run `Worker::Drop`. Retry can
         // safely remove an empty cgroup left by that worker; cgroup v2
         // refuses `rmdir` while any process still belongs to it.
@@ -468,7 +506,7 @@ impl ProcessFleet {
 
         let mut cmd = Command::new(&self.config.jailer_binary);
         cmd.arg("--vm-id")
-            .arg(vm_id.0.to_string())
+            .arg(jailer_id.to_string())
             .arg("--socket")
             .arg(&socket)
             .arg("--vmm-child-binary")
@@ -545,24 +583,6 @@ impl ProcessFleet {
                 }
                 Err(e)
             }
-        }
-    }
-
-    fn cgroup_parent_path(&self) -> Option<PathBuf> {
-        const CGROUP_ROOT: &str = "/sys/fs/cgroup";
-        let parent = self.config.cgroup_parent.clone().or_else(|| {
-            std::fs::read_to_string("/proc/self/cgroup")
-                .ok()
-                .and_then(|text| {
-                    text.lines()
-                        .find_map(|line| line.strip_prefix("0::"))
-                        .map(PathBuf::from)
-                })
-        })?;
-        if parent.starts_with(CGROUP_ROOT) {
-            Some(parent)
-        } else {
-            Some(Path::new(CGROUP_ROOT).join(parent.to_string_lossy().trim_start_matches('/')))
         }
     }
 
@@ -1328,6 +1348,29 @@ mod tests {
         .await
         .unwrap();
         assert!(result.unwrap_err().to_string().contains("timed out"));
+    }
+
+    #[test]
+    fn cleanup_matches_jailer_for_delegated_and_explicit_parents() {
+        let leaf = Path::new("/slice/nanovm-jailer-init/nanovm-jailer-init");
+        assert_eq!(
+            worker_cgroup(None, Some(leaf), 7).unwrap(),
+            Path::new("/sys/fs/cgroup/slice/nanovm-vm-7")
+        );
+        assert_eq!(
+            worker_cgroup(Some(leaf), None, 7).unwrap(),
+            nanovm_jailer::child_cgroup_path(leaf, 7)
+        );
+        assert_eq!(worker_cgroup(None, None, 7), None);
+    }
+
+    #[test]
+    fn local_jailer_ids_are_process_scoped() {
+        let id = jailer_id(Some(42), VmId(2)).unwrap();
+        assert_ne!(id, jailer_id(Some(43), VmId(2)).unwrap());
+        assert_ne!(id, jailer_id(Some(42), VmId(3)).unwrap());
+        assert_eq!(jailer_id(None, VmId(2)).unwrap(), 2);
+        assert!(jailer_id(Some(42), VmId(1 << 32)).is_err());
     }
 
     #[test]

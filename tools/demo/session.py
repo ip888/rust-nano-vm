@@ -200,7 +200,7 @@ class Session:
             self.api(f"/vms/{vm}", "DELETE")
         self.events("snapshot", parent_ready_us=before-start, snapshot_us=elapsed)
 
-    def worker(self, cancel):
+    def worker(self, cancel, *, retain=None):
         deadline = time.monotonic() + 45
 
         def api(*args, **kwargs):
@@ -213,6 +213,7 @@ class Session:
         require(oom_count() == self.initial, "host OOM")
         start = now()
         vm = api(f"/snapshots/{self.snapshot}/fork", "POST")["vm"]["id"]
+        kept = False
         try:
             forked = now()
             identity = read(api, vm, "/run/nanovm/fork_id").strip()
@@ -239,10 +240,15 @@ class Session:
             result_us = now() - start
             if self.gate:
                 self.gate.observe("local", worker_peak(vm))
-            return dict(fork_id=identity.decode(), fork_api_us=forked-start, ready_us=ready-start,
-                        result_us=result_us, **output)
+            result = dict(fork_id=identity.decode(), fork_api_us=forked-start, ready_us=ready-start,
+                          result_us=result_us, **output)
+            if retain is not None:
+                retain(vm, result)
+                kept = True
+            return result
         finally:
-            self.api(f"/vms/{vm}", "DELETE")
+            if not kept:
+                self.api(f"/vms/{vm}", "DELETE")
 
     def scale(self, workers):
         require(self.snapshot is not None, "run snapshot before scale")
@@ -355,6 +361,7 @@ if __name__ == "__main__":
     signal.signal(signal.SIGTERM, signal.default_int_handler)
     signal.signal(signal.SIGHUP, signal.default_int_handler)
     if sys.argv[1:2] == ["--app"]:
+        signal.signal(signal.SIGINT, signal.default_int_handler)
         from simple import main as simple_main
         sys.exit(simple_main(sys.argv[2:]))
     try:
