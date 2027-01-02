@@ -12,9 +12,10 @@
 //! `UFFDIO_REGISTER`, `UFFDIO_COPY`, polling) is wired in a later Linux-only
 //! integration step.
 
+use std::collections::BTreeMap;
 use thiserror::Error;
 
-use crate::{BackingFileHeader, BACKING_HDR_LEN};
+use crate::{BackingFileHeader, MEMORY_DATA_OFFSET};
 
 /// `UFFD_API` value used by `UFFDIO_API` negotiation (`linux/userfaultfd.h`).
 pub const UFFD_API: u64 = 0xAA;
@@ -73,6 +74,9 @@ pub enum CowFaultAction {
 #[derive(Debug, Clone, Error, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum RuntimeError {
+    /// The supplied header failed its version or geometry checks.
+    #[error("invalid snapshot backing header")]
+    InvalidHeader,
     /// Guest base address is not page aligned.
     #[error("guest base address 0x{base_addr:016x} is not aligned to page size {page_size}")]
     MisalignedBase {
@@ -110,19 +114,30 @@ pub struct CowPager {
     base_addr: u64,
     page_size: u32,
     page_count: u64,
-    resident: Vec<bool>,
+    // Allocate bitmap words on demand. Header values alone must never
+    // trigger an allocation proportional to the declared memory size.
+    resident: BTreeMap<usize, u64>,
 }
 
 impl CowPager {
     /// Build a pager from guest memory base + snapshot backing geometry.
     pub fn new(base_addr: u64, backing: BackingFileHeader) -> Result<Self, RuntimeError> {
+        backing
+            .validate()
+            .map_err(|_| RuntimeError::InvalidHeader)?;
+        base_addr
+            .checked_add(backing.memory_bytes)
+            .ok_or(RuntimeError::ArithmeticOverflow)?;
+        MEMORY_DATA_OFFSET
+            .checked_add(backing.memory_bytes)
+            .ok_or(RuntimeError::ArithmeticOverflow)?;
         if !base_addr.is_multiple_of(backing.page_size as u64) {
             return Err(RuntimeError::MisalignedBase {
                 base_addr,
                 page_size: backing.page_size,
             });
         }
-        let resident_len: usize =
+        let _: usize =
             backing
                 .page_count
                 .try_into()
@@ -133,7 +148,7 @@ impl CowPager {
             base_addr,
             page_size: backing.page_size,
             page_count: backing.page_count,
-            resident: vec![false; resident_len],
+            resident: BTreeMap::new(),
         })
     }
 
@@ -177,18 +192,20 @@ impl CowPager {
             .map_err(|_| RuntimeError::PageCountTooLarge {
                 page_count: self.page_count,
             })?;
-        if self.resident[idx] {
+        let mask = 1u64 << (idx % 64);
+        let word = self.resident.entry(idx / 64).or_default();
+        if *word & mask != 0 {
             return Ok(CowFaultAction::AlreadyMapped {
                 page_index,
                 guest_page_addr,
             });
         }
-        self.resident[idx] = true;
+        *word |= mask;
 
         let data_offset = page_index
             .checked_mul(page_size_u64)
             .ok_or(RuntimeError::ArithmeticOverflow)?;
-        let backing_offset = (BACKING_HDR_LEN as u64)
+        let backing_offset = MEMORY_DATA_OFFSET
             .checked_add(data_offset)
             .ok_or(RuntimeError::ArithmeticOverflow)?;
         Ok(CowFaultAction::PopulateFromBacking {
@@ -201,7 +218,10 @@ impl CowPager {
 
     /// Number of pages already marked resident by prior faults.
     pub fn resident_pages(&self) -> usize {
-        self.resident.iter().filter(|&&b| b).count()
+        self.resident
+            .values()
+            .map(|word| word.count_ones() as usize)
+            .sum()
     }
 }
 
@@ -211,6 +231,64 @@ mod tests {
 
     fn sample_backing() -> BackingFileHeader {
         BackingFileHeader::new(4096, 4).expect("valid geometry")
+    }
+
+    #[test]
+    fn resolves_padded_image_and_distinct_bitmap_words() {
+        let header = BackingFileHeader::new(4096, 65).unwrap();
+        let mut image = header.to_bytes().to_vec();
+        image.resize(MEMORY_DATA_OFFSET as usize, 0);
+        for index in 0..65 {
+            image.extend_from_slice(&[index + 1; 4096]);
+        }
+        let mut pager = CowPager::new(0, BackingFileHeader::from_bytes(&image).unwrap()).unwrap();
+        for page in [0, 63, 64] {
+            let address = page * 4096 + 4095;
+            let CowFaultAction::PopulateFromBacking {
+                backing_offset,
+                len,
+                ..
+            } = pager.handle_fault(address).unwrap()
+            else {
+                panic!("first fault must populate")
+            };
+            let start = backing_offset as usize;
+            assert_eq!(image[start..start + len as usize], [page as u8 + 1; 4096]);
+            assert!(matches!(
+                pager.handle_fault(address).unwrap(),
+                CowFaultAction::AlreadyMapped { .. }
+            ));
+        }
+        assert_eq!(pager.resident_pages(), 3);
+    }
+
+    #[test]
+    fn rejects_invalid_headers_and_overflow_before_tracking_faults() {
+        let mut header = sample_backing();
+        header.page_size = 0;
+        assert!(matches!(
+            CowPager::new(0, header),
+            Err(RuntimeError::InvalidHeader)
+        ));
+        let mut inconsistent = sample_backing();
+        inconsistent.memory_bytes += 1;
+        assert!(matches!(
+            CowPager::new(0, inconsistent),
+            Err(RuntimeError::InvalidHeader)
+        ));
+        assert!(matches!(
+            CowPager::new(u64::MAX - 4095, sample_backing()),
+            Err(RuntimeError::ArithmeticOverflow)
+        ));
+        let oversized = BackingFileHeader::new(1, u64::MAX).unwrap();
+        assert!(matches!(
+            CowPager::new(0, oversized),
+            Err(RuntimeError::ArithmeticOverflow)
+        ));
+        let sparse = BackingFileHeader::new(4096, 1 << 30).unwrap();
+        let mut pager = CowPager::new(0, sparse).unwrap();
+        pager.handle_fault((1 << 42) - 1).unwrap();
+        assert_eq!(pager.resident.len(), 1);
     }
 
     #[test]
@@ -242,7 +320,7 @@ mod tests {
             CowFaultAction::PopulateFromBacking {
                 page_index: 1,
                 guest_page_addr: 0x4000_1000,
-                backing_offset: BACKING_HDR_LEN as u64 + 4096,
+                backing_offset: MEMORY_DATA_OFFSET + 4096,
                 len: 4096,
             }
         );
@@ -268,7 +346,7 @@ mod tests {
             CowFaultAction::PopulateFromBacking {
                 page_index: 0,
                 guest_page_addr: 0x8000_0000,
-                backing_offset: BACKING_HDR_LEN as u64,
+                backing_offset: MEMORY_DATA_OFFSET,
                 len: 4096,
             }
         );
