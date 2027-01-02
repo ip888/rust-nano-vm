@@ -100,8 +100,9 @@ impl BootPlan {
         }
         // Only complete address/size pairs before the structure count.
         if !dtb[reserve as usize..structure as usize]
-            .chunks_exact(16)
-            .any(|pair| pair == [0; 16])
+            .as_chunks::<16>()
+            .0
+            .contains(&[0; 16])
         {
             return Err("unterminated DTB reservation map");
         }
