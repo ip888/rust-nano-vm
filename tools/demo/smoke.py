@@ -301,6 +301,8 @@ def _run_private(args, memory, kind, exercise, initial_oom, external, templates,
                                   pass_fds=getattr(args, "owner_fds", ()),
                                   stderr=output, start_new_session=True)
         try:
+            if private and getattr(args, "on_start", None):
+                args.on_start(server.pid)
             while b"nanovm-control-plane listening" not in log.read_bytes():
                 require(server.poll() is None and time.monotonic() - start < 10, "server startup failed")
                 time.sleep(0.05)
