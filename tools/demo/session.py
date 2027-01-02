@@ -24,7 +24,7 @@ from binary import check_no_ack, check_row, now, verify_app, wait
 from local_setup import setup
 from recovery import read
 from smoke import headroom, oom_count, require, run_private, sync_clock
-from static_image import MIB, file_bytes, name, pack
+from static_image import pack, pack_binary
 
 ROOT = Path(__file__).resolve().parent.parent
 BUSYBOX = ROOT / "guest/busybox"
@@ -81,16 +81,10 @@ def prepare(args, root):
     require(args.budget_mib is None or 1 <= args.budget_mib <= 65536,
             "choose --budget-mib between 1 and 65536")
     require(BUSYBOX.exists(), "run ./nanovm local setup first")
-    manifest = args.manifest or ROOT / "sample/rust.json"
     if args.binary:
-        binary = name(args.binary.name)
-        payload = file_bytes(args.binary, 32 * MIB, executable=True)
-        source = root / "input"
-        source.mkdir()
-        (source / binary).write_bytes(payload)
-        manifest = source / ".app.json"
-        manifest.write_text(json.dumps({"binary": binary, "guest_port":
-                                        args.port if args.port is not None else 8080}))
+        return pack_binary(args.binary, args.port if args.port is not None else 8080,
+                           ROOT / "guest/nanovm-agent", BUSYBOX, root / "image", sha256=args.sha256)
+    manifest = args.manifest or ROOT / "sample/rust.json"
     oci = (args.oci_layout, args.oci_digest) if args.oci_layout else None
     cfg = pack(manifest, ROOT / "guest/nanovm-agent", BUSYBOX, root / "image",
                args.runtime_dir, oci, sha256=args.sha256)
