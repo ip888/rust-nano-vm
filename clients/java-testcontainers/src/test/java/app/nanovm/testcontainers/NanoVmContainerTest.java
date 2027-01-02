@@ -19,8 +19,13 @@ import java.util.Base64;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.Test;
 import org.testcontainers.images.builder.Transferable;
 
@@ -207,8 +212,84 @@ final class NanoVmContainerTest {
         }
     }
 
+    @Test
+    void restartRetriesFailedStopBeforeForkingAgain() throws Exception {
+        try (FakeControlPlane server = new FakeControlPlane();
+                NanoVmContainer container =
+                        NanoVmContainer.builder()
+                                .controlPlaneUrl(server.uri().toString())
+                                .apiToken("test-token")
+                                .snapshotId(7)
+                                .build()) {
+            container.start();
+            server.rejectDelete = true;
+            assertThrows(RuntimeException.class, container::stop);
+            assertThrows(IllegalStateException.class, container::start);
+            assertEquals(1, server.requests("POST /v1/snapshots/7/fork"));
+            server.rejectDelete = false;
+            container.start();
+            assertEquals(3, server.requests("DELETE /v1/vms/41"));
+            assertEquals(2, server.requests("POST /v1/snapshots/7/fork"));
+            container.stop();
+            assertEquals(0, server.requests("DELETE /v1/snapshots/7"));
+        }
+    }
+
+    @Test
+    void interruptedReadinessCompletesCleanupAndRestoresInterrupt() throws Exception {
+        for (NanoVmWaitStrategy wait :
+                List.of(
+                        NanoVmWait.forHttp("/ready").forPort(8080),
+                        NanoVmWait.forExec("/bin/true"))) {
+            try (FakeControlPlane server = new FakeControlPlane();
+                    NanoVmContainer container =
+                            NanoVmContainer.builder()
+                                    .controlPlaneUrl(server.uri().toString())
+                                    .apiToken("test-token")
+                                    .snapshotId(7)
+                                    .withExposedPorts(8080)
+                                    .waitingFor(wait)
+                                    .build()) {
+                server.blockProbe = true;
+                AtomicBoolean interrupted = new AtomicBoolean();
+                AtomicReference<RuntimeException> failure = new AtomicReference<>();
+                Thread caller =
+                        new Thread(
+                                () -> {
+                                    try {
+                                        container.start();
+                                    } catch (RuntimeException error) {
+                                        failure.set(error);
+                                        interrupted.set(Thread.currentThread().isInterrupted());
+                                    }
+                                });
+                caller.start();
+                try {
+                    assertTrue(server.probeEntered.await(5, TimeUnit.SECONDS));
+                    caller.interrupt();
+                    caller.join(5000);
+                    assertTrue(!caller.isAlive());
+                    assertTrue(interrupted.get());
+                    assertTrue(failure.get() instanceof IllegalStateException);
+                    assertEquals(0, failure.get().getSuppressed().length);
+                    assertEquals(1, server.requests("DELETE /v1/vms/41"));
+                    assertEquals(0, server.requests("DELETE /v1/snapshots/7"));
+                } finally {
+                    server.releaseProbe.countDown();
+                    caller.interrupt();
+                    caller.join(5000);
+                }
+            }
+        }
+    }
+
     private static final class FakeControlPlane implements AutoCloseable {
         private final HttpServer server;
+        private final ExecutorService executor = Executors.newCachedThreadPool();
+        private final CountDownLatch probeEntered = new CountDownLatch(1);
+        private final CountDownLatch releaseProbe = new CountDownLatch(1);
+        private volatile boolean blockProbe;
+        private volatile boolean rejectDelete;
         private final Map<String, AtomicInteger> requests = new ConcurrentHashMap<>();
         private volatile String lastCreateBody = "";
         private volatile String non2xxBody = "";
@@ -216,7 +297,7 @@ final class NanoVmContainerTest {
 
         private FakeControlPlane() throws IOException {
             server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
-            server.setExecutor(Executors.newCachedThreadPool());
+            server.setExecutor(executor);
             server.createContext("/", this::handle);
             server.start();
         }
@@ -244,6 +325,18 @@ final class NanoVmContainerTest {
             byte[] body = exchange.getRequestBody().readAllBytes();
             if (method.equals("POST") && path.equals("/v1/vms")) {
                 lastCreateBody = new String(body, StandardCharsets.UTF_8);
+            }
+            if (blockProbe && (path.endsWith("/ready") || path.endsWith("/exec"))) {
+                probeEntered.countDown();
+                try {
+                    releaseProbe.await(10, TimeUnit.SECONDS);
+                } catch (InterruptedException error) {
+                    Thread.currentThread().interrupt();
+                }
+            }
+            if (method.equals("DELETE") && rejectDelete) {
+                respond(exchange, 500, "{\"error\":{\"code\":\"internal\",\"message\":\"retry\"}}");
+                return;
             }
             if (method.equals("DELETE")) {
                 respond(exchange, 204, null);
@@ -359,6 +452,7 @@ final class NanoVmContainerTest {
         @Override
         public void close() {
             server.stop(0);
+            executor.shutdownNow();
         }
     }
 }

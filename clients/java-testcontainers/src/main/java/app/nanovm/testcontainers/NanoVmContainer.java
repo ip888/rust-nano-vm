@@ -90,7 +90,16 @@ public final class NanoVmContainer implements Startable {
                 }
                 started = true;
             } catch (RuntimeException failure) {
-                cleanupAfterFailedStart(failure);
+                // An interrupted readiness probe restores the flag. Let the
+                // synchronous SDK wait for cleanup before passing it back.
+                boolean interrupted = Thread.interrupted();
+                try {
+                    cleanupAfterFailedStart(failure);
+                } finally {
+                    if (interrupted) {
+                        Thread.currentThread().interrupt();
+                    }
+                }
                 throw failure;
             }
         }
@@ -99,12 +108,14 @@ public final class NanoVmContainer implements Startable {
     @Override
     public void stop() {
         synchronized (lifecycleMonitor) {
+            // Retain failed cleanup handles, but never treat them as a
+            // successfully started VM on the next call to start().
+            started = false;
             RuntimeException failure = null;
             if (activeVm != null) {
                 try {
                     client.destroyVm(activeVm.id());
                     activeVm = null;
-                    started = false;
                 } catch (RuntimeException error) {
                     failure = error;
                 }
