@@ -4,9 +4,13 @@ package app.nanovm.forkhook;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardWatchEventKinds;
+import java.nio.file.WatchKey;
+import java.nio.file.WatchService;
 import java.time.Duration;
 import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 
 /**
@@ -36,12 +40,24 @@ public final class ForkIdWatcher implements AutoCloseable {
 
     private final Path path;
     private final Duration pollInterval;
+    private final boolean notifications;
     private final List<ForkListener> listeners = new CopyOnWriteArrayList<>();
     private final AtomicReference<String> last = new AtomicReference<>();
     private volatile Thread worker;
     private volatile boolean stopped;
+    private volatile boolean watchingDirectory;
+
+    /** Observable registration state for lifecycle tests, never an acknowledgment. */
+    boolean watchingDirectory() {
+        return watchingDirectory;
+    }
 
     private ForkIdWatcher(Path path, Duration pollInterval) {
+        this(path, pollInterval, false);
+    }
+
+    private ForkIdWatcher(Path path, Duration pollInterval, boolean notifications) {
+        this.notifications = notifications;
         this.path = path;
         this.pollInterval = pollInterval;
     }
@@ -50,6 +66,15 @@ public final class ForkIdWatcher implements AutoCloseable {
     public static ForkIdWatcher ofDefault() {
         String override = System.getProperty("nanovm.forkIdPath");
         return of(Path.of(override != null ? override : DEFAULT_PATH));
+    }
+
+    /**
+     * Opt in to directory notifications as a wake-up hint. Still check the latest ID every 50 ms
+     * when idle. Missing directories and unsupported watches fall back to polling. This may create
+     * an extra provider thread and file descriptors in the guest.
+     */
+    public static ForkIdWatcher withNotifications(Path path) {
+        return new ForkIdWatcher(path, DEFAULT_POLL, true);
     }
 
     /** Watch a specific file. */
@@ -126,11 +151,11 @@ public final class ForkIdWatcher implements AutoCloseable {
      */
     @Override
     public synchronized void close() {
-        stopped = true;
         Thread t = worker;
         if (t == null) {
             return;
         }
+        stopped = true;
         t.interrupt();
         try {
             t.join(Duration.ofSeconds(2).toMillis());
@@ -145,6 +170,35 @@ public final class ForkIdWatcher implements AutoCloseable {
     }
 
     private void runLoop() {
+        try {
+            if (notifications) {
+                try (WatchService watch = path.getFileSystem().newWatchService()) {
+                    Path parent = path.toAbsolutePath().getParent();
+                    if (parent != null) {
+                        parent.register(
+                                watch,
+                                StandardWatchEventKinds.ENTRY_CREATE,
+                                StandardWatchEventKinds.ENTRY_MODIFY);
+                        watchingDirectory = true;
+                        try {
+                            observeChanges(watch);
+                        } finally {
+                            watchingDirectory = false;
+                        }
+                    }
+                } catch (IOException
+                        | UnsupportedOperationException
+                        | SecurityException unavailable) {
+                    // The directory can be missing during boot. Poll without a watch.
+                }
+            }
+            observeChanges(null);
+        } catch (InterruptedException ex) {
+            Thread.currentThread().interrupt();
+        }
+    }
+
+    private void observeChanges(WatchService watch) throws InterruptedException {
         long pollNanos = pollInterval.toNanos();
         while (!stopped) {
             String current = readOrNull(path);
@@ -162,11 +216,17 @@ public final class ForkIdWatcher implements AutoCloseable {
                     fire(new ForkEvent(current));
                 }
             }
-            try {
-                Thread.sleep(pollNanos / 1_000_000, (int) (pollNanos % 1_000_000));
-            } catch (InterruptedException ex) {
-                Thread.currentThread().interrupt();
-                return;
+            if (watch == null) {
+                TimeUnit.NANOSECONDS.sleep(pollNanos);
+            } else {
+                WatchKey key = watch.poll(pollNanos, TimeUnit.NANOSECONDS);
+                if (key != null) {
+                    // Trust only the bounded file read, including on event overflow.
+                    key.pollEvents();
+                    if (!key.reset()) {
+                        return; // Directory removed. Close the watch and resume polling.
+                    }
+                }
             }
         }
     }

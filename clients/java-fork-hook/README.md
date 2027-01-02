@@ -58,3 +58,21 @@ SecureRandom fresh = SecureRandomReseeder.freshSHA1PRNG();
 
 - JDK 17+ (for `DrbgParameters` and `Files.readString`).
 - The nanovm guest-agent in your rootfs (it writes `/run/nanovm/fork_id`).
+
+### Optional directory notifications
+
+Use `ForkIdWatcher.withNotifications(Path.of(ForkIdWatcher.DEFAULT_PATH))`
+in place of `ofDefault()` to request earlier wake-ups on file replacement.
+Pass the actual guest path explicitly. Register the same listeners and close
+the watcher on shutdown. This option can add a provider thread, descriptors
+and CPU work. Measure the full guest lifecycle before adopting it.
+
+The watcher reads the ID after registration and on each wake-up. It still
+checks every 50 ms while idle and falls back to polling if the watch cannot
+be registered or becomes invalid. Events may be coalesced. Always wait for
+the matching acknowledgment before giving a restored guest work.
+
+Register a `ForkHookDoneWriter` to publish acknowledgments after recovery
+listeners succeed. If the current ID may already be present on startup,
+use `startIncludingCurrent()`. A fresh start in that mode can deliver the
+same ID again, so make recovery listeners safe to repeat.
