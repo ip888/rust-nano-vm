@@ -593,6 +593,27 @@ mod tests {
     }
 
     #[test]
+    fn indirect_tail_leaves_cursors_and_payload_intact_for_repair() {
+        let ram = FakeRam::new(0x4000);
+        ram.poke(0x2000, b"abc");
+        write_desc(&ram, 0, 0x2000, 3, VIRTQ_DESC_F_NEXT, 1);
+        // The indirect table itself contains another indirect descriptor.
+        write_desc(&ram, 1, DESC + 32, 16, VIRTQ_DESC_F_INDIRECT, 0);
+        write_desc(&ram, 2, 0x2100, 16, VIRTQ_DESC_F_INDIRECT, 0);
+        publish_avail(&ram, 0, 0, 1);
+        let mut q = SplitQueue::new(&cfg()).unwrap();
+        assert_eq!(q.pop_avail(&ram), Err(QueueError::IndirectUnsupported));
+        assert_eq!((q.next_avail_idx(), q.next_used_idx()), (0, 0));
+        assert_eq!(ram.peek(0x2000, 3), b"abc");
+        ram.poke(0x2100, b"def");
+        write_desc(&ram, 1, 0x2100, 3, 0, 0);
+        let chain = q.pop_avail(&ram).unwrap().unwrap();
+        assert_eq!(chain.read_readable(&ram).unwrap(), b"abcdef");
+        assert_eq!((q.next_avail_idx(), q.next_used_idx()), (1, 0));
+        assert_eq!(q.pop_avail(&ram).unwrap(), None);
+    }
+
+    #[test]
     fn out_of_bounds_buffer_address_surfaces_as_error() {
         let ram = FakeRam::new(0x4000);
         // Buffer past the end of RAM.
