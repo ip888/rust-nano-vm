@@ -76,41 +76,44 @@ UTF-8, malformed base64 and short keys fail configuration.
 
 ### Generating a key
 
-```sh
-openssl rand -base64 48 > /etc/nanovm/snapshot-signing.key
-chmod 0400 /etc/nanovm/snapshot-signing.key
-```
+Use a private directory owned by the service account. Run this once as
+that account in a shell with tracing disabled. Keep the existing key if
+the file already exists.
 
-48 random bytes → 64 characters of base64 → 48 bytes of key material.
-The minimum accepted length is 32 bytes decoded; the snapshot crate
-rejects shorter keys at startup.
+```sh
+(
+  set -eC
+  umask 077
+  openssl rand -base64 48 > /etc/nanovm/snapshot-signing.key
+  chmod 0400 /etc/nanovm/snapshot-signing.key
+)
+```
 
 ### Wiring the key into the deployment
 
+In a service startup script, stop before launching the server if the
+key cannot be read or contains only whitespace.
+
 ```sh
-export NANOVM_SNAPSHOT_SIGNING_KEY="$(cat /etc/nanovm/snapshot-signing.key)"
-nanovm-control-plane
+set +x
+NANOVM_SNAPSHOT_SIGNING_KEY=$(cat /etc/nanovm/snapshot-signing.key) || exit 1
+case "$NANOVM_SNAPSHOT_SIGNING_KEY" in
+  *[![:space:]]*) export NANOVM_SNAPSHOT_SIGNING_KEY ;;
+  *) exit 1 ;;
+esac
+exec nanovm-control-plane
 ```
 
-On Kubernetes the Helm chart's `extraEnvFrom` is the cleanest path:
-reference a Secret that every replica mounts. Every replica MUST see
-the same key — a get on one replica against a put from another with
-a mismatched key fails closed.
+Use the same secret for all replicas accessing a store. Keep the key
+and its backups separate from snapshot storage.
 
 ### Rotating the key
 
-HMAC keys rotate by re-signing. Operationally:
-
-1. Set `NANOVM_SNAPSHOT_SIGNING_KEY` to the new key on a single
-   replica with write access to the snapshot store.
-2. `GET` → `PUT` every snapshot id. Each round-trip verifies with
-   the old key (fail-closed if the operator forgot to seed the
-   old key first) and re-signs with the new key.
-3. Roll every other replica onto the new key.
-
-`SnapshotStore::put` is the only producer of signed manifests; the
-control plane has no public endpoint that writes directly to the
-backing file, so step 2 is sufficient.
+The store accepts one key at a time. There is no in-place rotation
+command. Switching the key alone makes old signed snapshots unreadable.
+Plan an offline migration with separate old-key verification and new-key
+publication to a fresh store. Verify the complete inventory and test
+restore before cutover. Keep the old key and store protected for rollback.
 
 ### Backward and forward compatibility
 
