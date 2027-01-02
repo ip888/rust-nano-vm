@@ -256,6 +256,7 @@ pub struct ProcessFleet {
     /// name the per-VM cgroup (`nanovm-vm-<id>`), so it must be
     /// unique across the lifetime of the control plane.
     next_vm_id: AtomicU64,
+    local_controller: Option<u32>,
     /// Fleet-global snapshot id source. Worker-local counters are independent
     /// in every subprocess and therefore cannot be exposed directly.
     next_snapshot_id: AtomicU64,
@@ -328,11 +329,31 @@ impl Drop for ProcessFleet {
     }
 }
 
+fn jailer_id(controller: Option<u32>, vm: VmId) -> VmResult<u64> {
+    let Some(pid) = controller else {
+        return Ok(vm.0);
+    };
+    let worker =
+        u32::try_from(vm.0).map_err(|_| VmError::Backend("local worker ID exhausted".into()))?;
+    Ok((u64::from(pid) << 32) | u64::from(worker))
+}
+
 impl ProcessFleet {
     /// Construct a fleet from a [`FleetConfig`]. Spawns its own
     /// multi-thread tokio runtime for IPC work; the caller doesn't
     /// have to already be inside an async context.
     pub fn new(config: FleetConfig) -> Result<Self, std::io::Error> {
+        Self::build(config, None)
+    }
+
+    /// One private controller per local app process. Separate jailer cgroups
+    /// for simultaneous processes sharing a PID namespace and cgroup parent.
+    /// Public VM IDs and socket paths stay unchanged.
+    pub fn new_local(config: FleetConfig) -> Result<Self, std::io::Error> {
+        Self::build(config, Some(std::process::id()))
+    }
+
+    fn build(config: FleetConfig, local_controller: Option<u32>) -> Result<Self, std::io::Error> {
         // Two worker threads is enough for IPC roundtrips — the
         // hot path is one short JSON message per VM op, and the
         // sync-trait bridge serializes per VM anyway. Bumping
@@ -352,6 +373,7 @@ impl ProcessFleet {
             snapshot_owner: RwLock::new(HashMap::new()),
             snapshot_routing: Mutex::new(()),
             next_vm_id: AtomicU64::new(1),
+            local_controller,
             next_snapshot_id: AtomicU64::new(1),
             runtime,
             warm_pool: Mutex::new(std::collections::VecDeque::new()),
@@ -441,9 +463,10 @@ impl ProcessFleet {
         let snapshot_dir = self
             .snapshot_namespace
             .join(format!("vm-{}-snapshots", vm_id.0));
+        let jailer_id = jailer_id(self.local_controller, vm_id)?;
         let cgroup_dir = self
             .cgroup_parent_path()
-            .map(|parent| parent.join(format!("nanovm-vm-{}", vm_id.0)));
+            .map(|parent| parent.join(format!("nanovm-vm-{jailer_id}")));
         // A killed orchestrator cannot run `Worker::Drop`. Retry can
         // safely remove an empty cgroup left by that worker; cgroup v2
         // refuses `rmdir` while any process still belongs to it.
@@ -468,7 +491,7 @@ impl ProcessFleet {
 
         let mut cmd = Command::new(&self.config.jailer_binary);
         cmd.arg("--vm-id")
-            .arg(vm_id.0.to_string())
+            .arg(jailer_id.to_string())
             .arg("--socket")
             .arg(&socket)
             .arg("--vmm-child-binary")
@@ -1328,6 +1351,15 @@ mod tests {
         .await
         .unwrap();
         assert!(result.unwrap_err().to_string().contains("timed out"));
+    }
+
+    #[test]
+    fn local_jailer_ids_are_process_scoped() {
+        let id = jailer_id(Some(42), VmId(2)).unwrap();
+        assert_ne!(id, jailer_id(Some(43), VmId(2)).unwrap());
+        assert_ne!(id, jailer_id(Some(42), VmId(3)).unwrap());
+        assert_eq!(jailer_id(None, VmId(2)).unwrap(), 2);
+        assert!(jailer_id(Some(42), VmId(1 << 32)).is_err());
     }
 
     #[test]
