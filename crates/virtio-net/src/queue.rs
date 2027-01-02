@@ -703,6 +703,80 @@ mod tests {
     }
 
     #[test]
+    fn indirect_tail_drops_one_chain_then_processes_next_slot() {
+        use virtio_queue::DESC_F_INDIRECT;
+        for rx in [false, true] {
+            let mut raw = fresh_mem();
+            let mut mem = SliceGuestMemory::new(BASE, &mut raw);
+            let (_, mock) = new_device();
+            let flags = if rx { DESC_F_WRITE } else { 0 };
+            let frame = vec![0x55; 60];
+            let mut payload = VirtioNetHdr::no_offload().to_bytes().to_vec();
+            payload.extend_from_slice(&frame);
+            // The first direct segment is large enough on its own. Do not
+            // deliver it when the next descriptor uses an unsupported table.
+            let first = Descriptor {
+                addr: BUF_BASE,
+                len: payload.len() as u32,
+                flags,
+                next: 0,
+            };
+            let valid = Descriptor {
+                addr: BUF_BASE + 256,
+                ..first
+            };
+            let table = Descriptor {
+                addr: BUF_BASE + 512,
+                len: DESC_SIZE as u32,
+                flags: DESC_F_INDIRECT,
+                next: 0,
+            };
+            mem.write(table.addr, &table.to_bytes()).unwrap();
+            write_desc(
+                &mut mem,
+                0,
+                Descriptor {
+                    flags: flags | DESC_F_NEXT,
+                    next: 1,
+                    ..first
+                },
+            );
+            write_desc(&mut mem, 1, table);
+            write_desc(&mut mem, 2, valid);
+            let mut sentinel = payload.clone();
+            sentinel[VIRTIO_NET_HDR_LEN..].fill(0xaa);
+            mem.write(first.addr, &sentinel).unwrap();
+            write_avail_head(&mut mem, 0, 0);
+            write_avail_head(&mut mem, 1, 2);
+            set_avail_idx(&mut mem, 2);
+
+            let mut cursor = QueueCursor::default();
+            let stats = if rx {
+                mock.inject_rx(vec![0xff; 60]);
+                mock.inject_rx(frame.clone());
+                process_rx(&fresh_cfg(), &mut cursor, &mut mem, &*mock).unwrap()
+            } else {
+                mem.write(valid.addr, &payload).unwrap();
+                process_tx(&fresh_cfg(), &mut cursor, &mut mem, &*mock).unwrap()
+            };
+            assert_eq!((stats.completed_chains, stats.frames_moved), (2, 1));
+            assert_eq!((cursor.last_seen_avail, read_used_idx(&mem)), (2, 2));
+            assert_eq!(read_used_elem(&mem, 0), (0, 0));
+            assert_eq!(read_used_elem(&mem, 1), (2, if rx { valid.len } else { 0 }));
+            let mut bytes = vec![0u8; payload.len()];
+            mem.read(first.addr, &mut bytes).unwrap();
+            assert_eq!(bytes, sentinel);
+            if rx {
+                mem.read(valid.addr, &mut bytes).unwrap();
+                assert_eq!(&bytes[VIRTIO_NET_HDR_LEN..], frame);
+            } else {
+                assert_eq!(mock.pop_tx(), Some(frame));
+                assert_eq!(mock.pop_tx(), None);
+            }
+        }
+    }
+
+    #[test]
     fn tx_single_descriptor_frame_goes_to_backend() {
         let mut raw = fresh_mem();
         let mut mem = SliceGuestMemory::new(BASE, &mut raw);
