@@ -22,6 +22,49 @@ import org.junit.jupiter.api.io.TempDir;
 final class ForkIdWatcherTest {
 
     @Test
+    void notificationModeHandlesAtomicReplacementAndRestart(@TempDir Path tmp) throws Exception {
+        Path target = tmp.resolve("fork_id");
+        Files.writeString(target, "original");
+        List<String> seen = new CopyOnWriteArrayList<>();
+        ForkIdWatcher watcher =
+                ForkIdWatcher.withNotifications(target).addListener(e -> seen.add(e.forkId()));
+        try (watcher) {
+            watcher.start();
+            atomicRewrite(target, "next");
+            waitUntil(() -> seen.size() == 1, Duration.ofSeconds(3));
+            atomicRewrite(target, "next");
+            Files.writeString(tmp.resolve("unrelated"), "ignored");
+            atomicRewrite(target, "last");
+            waitUntil(() -> seen.size() == 2, Duration.ofSeconds(3));
+        }
+        try (watcher) {
+            watcher.startIncludingCurrent();
+            waitUntil(() -> seen.size() == 3, Duration.ofSeconds(3));
+        }
+        assertEquals(List.of("next", "last", "last"), seen);
+    }
+
+    @Test
+    void missingOrReplacedWatchDirectoryDoesNotLoseLatestId(@TempDir Path tmp) throws Exception {
+        Path parent = tmp.resolve("agent");
+        Path target = parent.resolve("fork_id");
+        List<String> seen = new CopyOnWriteArrayList<>();
+        try (ForkIdWatcher watcher = ForkIdWatcher.withNotifications(target)) {
+            watcher.addListener(e -> seen.add(e.forkId()));
+            watcher.start();
+            Files.createDirectory(parent);
+            atomicRewrite(target, "first");
+            waitUntil(() -> seen.size() == 1, Duration.ofSeconds(3));
+            Files.delete(target);
+            Files.delete(parent);
+            Files.createDirectory(parent);
+            atomicRewrite(target, "second");
+            waitUntil(() -> seen.size() == 2, Duration.ofSeconds(3));
+        }
+        assertEquals(List.of("first", "second"), seen);
+    }
+
+    @Test
     void firesListenerOnEachAtomicRewrite(@TempDir Path tmp) throws Exception {
         Path target = tmp.resolve("fork_id");
         Files.writeString(target, "fork-0\n");
