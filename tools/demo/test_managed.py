@@ -56,3 +56,43 @@ class Ownership(unittest.TestCase):
         os.chmod(other, 0o755)
         with self.assertRaises(RuntimeError):
             managed.directory(other)
+
+    def test_resize_rejects_ambiguous_width_before_creating_state(self):
+        import simple
+        for number in ("0", "3", "-1", "65537"):
+            args = simple.parser().parse_args(["scale", "demo", "--instances", number])
+            with self.assertRaisesRegex(RuntimeError, "instances"):
+                simple.validate(args)
+
+    def test_failed_increment_and_client_disconnect_preserve_old_guest(self):
+        import socket
+        from unittest.mock import Mock
+        s = Mock()
+        s.gate.additional.return_value = dict(available_slots=3, next_mib=256)
+        s.gate.used = 256
+        s.cfg = dict(memory_mib=192)
+        resident = managed.Resident(s, self.root, {})
+        old = Mock()
+        resident.live = [(1, {}, old)]
+        resident.status = lambda: dict(ready=len(resident.live), admitted=len(resident.live),
+                                       app="demo", session="original")
+        restored = Mock()
+        def add():
+            if len(resident.live) == 2:
+                raise RuntimeError("invalid acknowledgment")
+            resident.live.append((2, {}, restored))
+        resident.add = add
+        client, server = socket.socketpair()
+        with client, server, patch("managed.session.doctor"):
+            code, report = resident.resize(server, 4, 2)
+            self.assertEqual((code, report["ready"], report["requested"]), (1, 1, 4))
+            restored.close.assert_called_once()
+            old.close.assert_not_called()
+            self.assertEqual(managed.record(self.root)["reserved"], 256)
+            client.close()
+            self.assertEqual(resident.resize(server, 2, 2)[0], 124)
+            self.assertEqual(len(resident.live), 1)
+            with self.assertRaises(RuntimeError):
+                resident.resize(server, True, 1)
+            code, report = resident.resize(server, 8, 1)
+            self.assertEqual((code, report["ready"], report["reason"]), (75, 1, "workers"))
