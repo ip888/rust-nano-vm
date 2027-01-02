@@ -615,8 +615,12 @@ fn build_hypervisor() -> Result<BackendChoice, Box<dyn std::error::Error>> {
                     cpu_quota_pct = ?cfg.default_cpu_quota_pct,
                     "backend: fleet (process-fleet via nanovm-jailer)"
                 );
-                let fleet = nanovm_fleet::ProcessFleet::new(cfg)
-                    .map_err(|e| -> Box<dyn std::error::Error> { Box::new(e) })?;
+                let fleet = if std::env::var_os("NANOVM_PRIVATE_SOCKET").is_some() {
+                    nanovm_fleet::ProcessFleet::new_local(cfg)
+                } else {
+                    nanovm_fleet::ProcessFleet::new(cfg)
+                }
+                .map_err(|e| -> Box<dyn std::error::Error> { Box::new(e) })?;
                 (std::sync::Arc::new(fleet), "fleet")
             }
             other => {

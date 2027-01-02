@@ -22,7 +22,9 @@ from static_image import BUSYBOX, MIB, file_bytes
 ROOT = session.ROOT
 EXAMPLES = """From a verified Linux x86-64 package:
   ./nanovm app setup --download
-  ./nanovm app run sample --once
+  ./nanovm app run sample
+  ./nanovm app status
+  ./nanovm app stop sample
   ./nanovm app run web --manifest web.json --sha256 ELF_SHA256 --allow-loopback --once
 Only trusted snapshot-safe guests. No public ports. Use --json for scripts."""
 
@@ -52,9 +54,14 @@ def parser():
     run.add_argument("--oci-digest", help="pinned sha256:... OCI manifest digest")
     run.add_argument("--warm-seed", action="store_true", help="check the exact bundled worker protocol for a trusted file manifest")
     run.add_argument("--allow-loopback", action="store_true", help="allow a temporary loopback TCP proxy for a trusted HTTP guest")
-    run.add_argument("--once", action="store_true", required=True, help="verify one result and stop")
+    run.add_argument("--once", action="store_true", help="verify one result and stop")
     run.add_argument("--budget-mib", type=int, help="memory budget including worker overhead")
-    for cmd in (install, run):
+    status = commands.add_parser("status", help="check live apps in this package", allow_abbrev=False)
+    status.add_argument("name", nargs="?")
+    stop = commands.add_parser("stop", help="stop one local app and remove its saved state", allow_abbrev=False)
+    stop.add_argument("name")
+    for cmd in (install, run, status, stop):
+        cmd.add_argument("--timeout", type=int, default=90, help="command deadline in seconds (1 to 300)")
         cmd.add_argument("--json", action="store_true", help="one JSON result on stdout")
         cmd.add_argument("--non-interactive", action="store_true", help="never prompt (default)")
     return cli
@@ -63,7 +70,7 @@ def parser():
 def verify():
     required = {"nanovm", "nanovm-control-plane", "nanovm-vmm-child", "nanovm-jailer",
                 "guest/kernel", "guest/nanovm-agent", "sample/worker", "sample/rust.json",
-                "sample/fixture.txt", "local/session.py", "local/simple.py"}
+                "sample/fixture.txt", "local/session.py", "local/simple.py", "local/managed.py"}
     required.update("local/" + item for item in (
         "admission.py", "binary.py", "dynamic_elf.py", "guest-clock.sh", "guest-init.sh",
         "local_oci.py", "local_setup.py", "recovery.py", "smoke.py", "static_image.py"))
@@ -112,10 +119,10 @@ def install(args, root):
             "Allow the pinned download with setup --download or use setup --package PATH")
     session.setup(session.BUSYBOX, args.package, allow_download=args.download)
     return dict(event="setup", installed=not installed, verified=True, cpus=cpus,
-                host=state["host"], message="Ready. Run ./nanovm app run sample --once")
+                host=state["host"], message="Ready. Run ./nanovm app run sample")
 
 
-def prepare(args, root):
+def prepare(args, root, read_host=None):
     validate(args)
     require(session.BUSYBOX.exists(), "Run ./nanovm app setup --download first")
     require(hashlib.sha256(file_bytes(session.BUSYBOX, 4*MIB)).hexdigest() == BUSYBOX,
@@ -129,7 +136,7 @@ def prepare(args, root):
     memory = cfg["memory_mib"]
     cpus = session.admission_width(len(os.sched_getaffinity(0)))
     budget = args.budget_mib if args.budget_mib is not None else cpus * (memory+64)
-    gate = Admission({"local": memory}, cpus, budget, lambda: Host.read(root))
+    gate = Admission({"local": memory}, cpus, budget, read_host or (lambda: Host.read(root)))
     require(gate.initial == initial, "Host OOM during preparation")
     capacity(gate)
     host_check(root, memory)
@@ -196,13 +203,20 @@ def main(argv):
         args = parser().parse_args(argv)
         require(platform.system() == "Linux" and platform.machine() == "x86_64" and os.geteuid() != 0,
                 "Use a regular Linux x86-64 account with KVM access")
+        require(1 <= args.timeout <= 300, "Choose --timeout between 1 and 300 seconds")
         progress("Checking local files and available resources…")
         verify()
-        with tempfile.TemporaryDirectory(dir="/var/tmp", prefix="nvm-app-") as folder:
-            with open(os.devnull, "w") as log, contextlib.redirect_stdout(log):
-                root = Path(folder)
-                output = install(args, root) if args.action == "setup" else once(args, root, progress)
-        code = 0
+        with open(os.devnull, "w") as log, contextlib.redirect_stdout(log):
+            if args.action == "setup" or getattr(args, "once", False):
+                with tempfile.TemporaryDirectory(dir="/var/tmp", prefix="nvm-app-") as folder:
+                    root = Path(folder)
+                    with session.wall_limit(args.timeout):
+                        output = install(args, root) if args.action == "setup" else once(args, root, progress)
+                code = 0
+            else:
+                import managed
+                with session.wall_limit(args.timeout):
+                    code, output = managed.command(args, progress)
     except (KeyboardInterrupt, Exception) as exc:
         code, output = failure(exc)
     if machine:
