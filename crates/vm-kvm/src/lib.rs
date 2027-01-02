@@ -3309,6 +3309,7 @@ fn pause_and_capture(vcpu: &VcpuFd, control: &VcpuControl, msr_indices: &[u32]) 
 const SERIAL_TAIL_BYTES: usize = 16 * 1024;
 
 #[cfg(feature = "kvm")]
+#[derive(Debug)]
 struct SerialBuffer {
     bytes: std::collections::VecDeque<u8>,
     bounded: bool,
