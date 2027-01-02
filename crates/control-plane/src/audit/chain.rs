@@ -129,6 +129,7 @@ pub(super) struct Chain {
     path: PathBuf,
     head: Head,
     size: u64,
+    segments: usize,
     failed: bool,
 }
 
@@ -184,6 +185,7 @@ impl Chain {
             path,
             head,
             size,
+            segments: count.max(1),
             failed: false,
         })
     }
@@ -192,7 +194,7 @@ impl Chain {
         let log = Self::open(root, false)?;
         if rotate {
             check(log.size > 0, "active audit segment already empty")?;
-            let next = fs::read_dir(root)?.count() + 1;
+            let next = log.segments + 1;
             check(next <= MAX_SEGMENTS, "audit segment limit reached")?;
             log.file.sync_all()?;
             // O_EXCL publishes an empty final segment atomically. No rename
@@ -208,6 +210,13 @@ impl Chain {
             "audit appends stopped pending verified restart",
         )?;
         let (next, bytes) = self.head.encode(event)?;
+        // Serialization accepts deeper nesting than replay. Also reject
+        // numeric values that would not round-trip to the same canonical bytes.
+        let decoded: Row = serde_json::from_slice(&bytes)?;
+        check(
+            serde_json::to_vec(&decoded)? == bytes[..bytes.len() - 1],
+            "audit record cannot be replayed",
+        )?;
         self.failed = true;
         let meta = self.file.metadata()?;
         validate(&meta, false)?;
@@ -327,6 +336,11 @@ mod tests {
             .append(&json!({"field":"a".repeat(MAX_LINE)}))
             .is_err());
         assert!(chain.append(&json!(false)).is_err());
+        let deep = (0..130).fold(Value::Null, |v, _| Value::Array(vec![v]));
+        let mut event = json!({});
+        event["nested"] = deep;
+        assert!(chain.append(&event).is_err());
+        assert_eq!(chain.file.metadata().unwrap().len(), 0);
         chain.append(&json!({"valid":true})).unwrap();
         drop(chain);
         assert_eq!(AuditLog::check_chain(dir.path(), false).unwrap().0, 1);
