@@ -832,7 +832,15 @@ async fn wait_for_socket_and_open(socket: &Path, timeout: Duration) -> VmResult<
 /// around the Worker ensures we never have two roundtrips
 /// in flight on the same stream.
 async fn roundtrip_on(stream: &mut UnixStream, req: Request) -> std::io::Result<Response> {
-    write_frame(stream, &req).await.map_err(framing_to_io)?;
+    // Serialization overflow leaves the stream untouched. Report this
+    // like a rejected operation so the caller keeps the VM and snapshots.
+    match write_frame(stream, &req).await {
+        Ok(()) => {}
+        Err(error @ vmm_ipc::framing::FrameError::FrameTooLarge { .. }) => {
+            return Ok(Response::error(ErrorCode::BadRequest, error.to_string()));
+        }
+        Err(error) => return Err(framing_to_io(error)),
+    }
     let resp: Response = read_frame(stream).await.map_err(framing_to_io)?;
     Ok(resp)
 }

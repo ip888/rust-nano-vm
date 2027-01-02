@@ -453,3 +453,51 @@ async fn fleet_supports_a_current_thread_caller() {
     let vm = fleet.create_vm(&VmConfig::default()).unwrap();
     fleet.destroy(vm.id).unwrap();
 }
+
+#[test]
+fn oversized_messages_preserve_vm_and_snapshot_routes() {
+    let dir = tempfile::tempdir().unwrap();
+    let fleet = make_fleet(dir.path());
+    let id = fleet.create_vm(&VmConfig::default()).unwrap().id;
+    fleet.start(id).unwrap();
+    let snap = fleet.snapshot(id).unwrap();
+    let check = || {
+        assert_eq!(fleet.state(id).unwrap(), VmState::Running);
+        assert!(fleet.list_snapshots().unwrap().contains(&snap));
+        assert_eq!(fleet.snapshot_meta(snap).unwrap().id, snap);
+    };
+    let request_error = fleet
+        .write_file(
+            id,
+            "/tmp/test".into(),
+            vec![255; vmm_ipc::DEFAULT_MAX_FRAME_BYTES / 4],
+            0o600,
+        )
+        .unwrap_err();
+    assert!(request_error.to_string().contains("frame too large"));
+    check();
+
+    // The mock runs the command locally. A zero byte takes two bytes
+    // in the JSON array, including its separator.
+    let response_error = fleet
+        .exec_in_guest(
+            id,
+            vm_core::GuestExecRequest {
+                program: "head".into(),
+                args: vec![
+                    "-c".into(),
+                    (vmm_ipc::DEFAULT_MAX_FRAME_BYTES / 2).to_string(),
+                    "/dev/zero".into(),
+                ],
+                cwd: None,
+                env: vec![],
+                timeout_ms: None,
+            },
+        )
+        .unwrap_err();
+    assert!(response_error
+        .to_string()
+        .contains("response exceeded IPC limit"));
+    check();
+    fleet.destroy(id).unwrap();
+}

@@ -111,8 +111,7 @@ async fn main() -> anyhow::Result<()> {
     let (reader, writer) = stream.into_split();
 
     // Drive the serve loop, but bail out cleanly on Ctrl-C / SIGTERM
-    // mid-conversation. The transport closing under us is handled
-    // inside serve as a clean shutdown.
+    // mid-conversation. Only EOF between frames is a clean disconnect.
     tokio::select! {
         result = nanovm_vmm_child::serve(hv, reader, writer) => {
             result?;

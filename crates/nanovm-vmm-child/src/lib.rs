@@ -14,7 +14,7 @@ use std::sync::Arc;
 
 use tokio::io::{AsyncRead, AsyncWrite};
 use vm_core::Hypervisor;
-use vmm_ipc::framing::{read_frame, write_frame, FrameError};
+use vmm_ipc::framing::{read_frame_or_eof, write_frame, FrameError};
 use vmm_ipc::{Request, Response};
 
 /// Run the request/response loop over a connected stream pair until
@@ -35,16 +35,9 @@ where
     W: AsyncWrite + Unpin,
 {
     loop {
-        let req = match read_frame::<_, Request>(&mut reader).await {
-            Ok(r) => r,
-            // A clean disconnect (EOF after a complete shutdown
-            // round-trip) lands here too. The caller treats both
-            // shapes the same: the worker exits.
-            Err(FrameError::Io(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
-                tracing::info!("peer disconnected, exiting serve loop");
-                return Ok(());
-            }
-            Err(e) => return Err(e),
+        let Some(req) = read_frame_or_eof::<_, Request>(&mut reader).await? else {
+            tracing::info!("peer disconnected, exiting serve loop");
+            return Ok(());
         };
         let is_shutdown = matches!(req, Request::Shutdown);
         tracing::debug!(?req, "request");
@@ -54,7 +47,19 @@ where
         } else {
             tracing::trace!(?resp, "response");
         }
-        write_frame(&mut writer, &resp).await?;
+        match write_frame(&mut writer, &resp).await {
+            Ok(()) => {}
+            // No prefix was sent. Send one small error instead. The
+            // operation may already have run, so never replay it here.
+            Err(error @ FrameError::FrameTooLarge { .. }) => {
+                let response = Response::error(
+                    vmm_ipc::ErrorCode::Backend,
+                    format!("operation completed but response exceeded IPC limit: {error}"),
+                );
+                write_frame(&mut writer, &response).await?;
+            }
+            Err(error) => return Err(error),
+        }
         if is_shutdown {
             tracing::info!("shutdown requested, exiting serve loop");
             return Ok(());
