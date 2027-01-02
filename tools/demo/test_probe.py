@@ -75,7 +75,7 @@ class ProbeTests(unittest.TestCase):
                     cancel = threading.Event()
                     client, server = socket.socketpair()
                     conn = HTTPConnection("localhost")
-                    conn.connect = lambda: setattr(conn, "sock", client)
+                    conn.sock = client
 
                     def dribble():
                         with server:
@@ -104,3 +104,37 @@ class ProbeTests(unittest.TestCase):
                         self.assertEqual(client.fileno(), -1)
                     finally:
                         writer.join()
+
+    def test_blocked_connect_obeys_cancellation_and_deadline(self):
+        import errno
+        from http.client import HTTPConnection
+        import time
+        from unittest.mock import patch
+        from smoke import UnixConnection, file_response
+
+        for unix in (False, True):
+            for cancelling in (False, True):
+                with self.subTest(unix=unix, cancelling=cancelling), \
+                        patch("smoke.socket.socket") as create, \
+                        patch("smoke.selectors.DefaultSelector") as selector:
+                    conn = (UnixConnection("localhost", unix_path="/unused") if unix
+                            else HTTPConnection("127.0.0.1"))
+                    sock = create.return_value
+                    sock.connect_ex.return_value = errno.EINPROGRESS
+                    cancel = threading.Event()
+
+                    def pending(seconds):
+                        self.assertLessEqual(seconds, .025)
+                        if cancelling:
+                            cancel.set()
+                        time.sleep(seconds)
+                        return []
+
+                    selector.return_value.__enter__.return_value.select.side_effect = pending
+                    start = time.monotonic()
+                    with self.assertRaises(CancelledError if cancelling else TimeoutError):
+                        file_response(conn, None, start + (2 if cancelling else .08), cancel)
+                    self.assertLess(time.monotonic()-start, .8)
+                    sock.setblocking.assert_called_once_with(False)
+                    sock.close.assert_called_once()
+                    sock.dup.assert_not_called()

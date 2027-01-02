@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Authenticated, local-only KVM acceptance for the catalogue templates."""
 import argparse
+import errno
+import selectors
 from concurrent.futures import CancelledError
 from io import BytesIO
 import threading
@@ -48,6 +50,32 @@ class UnixConnection(HTTPConnection):
             raise
 
 
+def connect_probe(conn, deadline, check):
+    """Only local numeric IPv4 or Unix endpoints. Never block on DNS or a full backlog."""
+    unix = isinstance(conn, UnixConnection)
+    if not unix:
+        require(conn.host == "127.0.0.1", "expected a loopback probe")
+    address = conn.path if unix else (conn.host, conn.port)
+    sock = conn.sock = socket.socket(socket.AF_UNIX if unix else socket.AF_INET)
+    sock.setblocking(False)
+    check()
+    error = sock.connect_ex(address)
+    if error in (errno.EINPROGRESS, errno.EINTR, errno.EALREADY):
+        with selectors.DefaultSelector() as selector:
+            selector.register(sock, selectors.EVENT_WRITE)
+            while True:
+                check()
+                if selector.select(max(0, min(.025, deadline - time.monotonic()))):
+                    error = sock.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR)
+                    break
+    # Linux Unix sockets return EAGAIN immediately on a full queue. No
+    # request was sent and there is no pending connection to wait for.
+    if error:
+        raise OSError(error, os.strerror(error))
+    check()
+    sock.settimeout(max(.001, deadline - time.monotonic()))
+
+
 def file_response(conn, request, deadline, cancel):
     """Bound the entire local probe, including trickling headers and error bodies."""
     def check():
@@ -69,7 +97,8 @@ def file_response(conn, request, deadline, cancel):
 
     try:
         check()
-        conn.connect()
+        if conn.sock is None:
+            connect_probe(conn, deadline, check)
         # HTTPConnection may detach its socket as soon as the headers arrive.
         with conn.sock.dup() as handle:
             watchdog = threading.Thread(target=interrupt, args=(handle,))
