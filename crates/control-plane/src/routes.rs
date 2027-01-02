@@ -2011,7 +2011,13 @@ async fn read_file(
     let vm_id = VmId(id);
     state.ownership.require_vm_access(vm_id, &org)?;
     let Query(q) = query.map_err(|e| ApiError::Bad(e.to_string()))?;
-    let content = state.hypervisor.read_file(vm_id, q.path)?;
+    let content = state
+        .hypervisor
+        .read_file(vm_id, q.path)
+        .map_err(|error| match error {
+            vm_core::VmError::GuestFile(kind) if q.probe_v1 => ApiError::ReadProbe(kind),
+            other => ApiError::Vm(other),
+        })?;
     Ok(Json(FileReadResponse { content }))
 }
 

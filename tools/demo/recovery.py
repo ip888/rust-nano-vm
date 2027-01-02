@@ -1,6 +1,10 @@
 #!/usr/bin/env python3
 """Exercise one warm slot, guest tmpfs isolation and snapshot deletion on KVM."""
 import argparse
+from concurrent.futures import CancelledError
+import json
+from urllib.error import HTTPError
+from urllib.parse import urlencode
 from pathlib import Path
 import signal
 import time
@@ -12,6 +16,45 @@ FILE = "/tmp/catalogue-recovery"
 
 def read(api, vm, path):
     return bytes(api(f"/vms/{vm}/files?path={path}")["content"])
+
+
+def wait_file(api, vm, path, timeout, cancel=None):
+    """Only a typed missing path is pending. Keep the original lease deadline."""
+    deadline = time.monotonic() + timeout
+    query = urlencode({"path": path, "probe_v1": "true"})
+    while True:
+        left = deadline - time.monotonic()
+        if left <= 0:
+            raise TimeoutError("guest file deadline")
+        if cancel is not None and cancel.is_set():
+            raise CancelledError()
+        try:
+            result = api(f"/vms/{vm}/files?{query}", timeout=left)
+        except HTTPError as exc:
+            if exc.code != 409:
+                raise
+            with exc:
+                body = exc.read(4097)
+            if len(body) > 4096:
+                raise
+            try:
+                data = json.loads(body)
+            except (UnicodeError, ValueError):
+                raise exc from None
+            detail = data.get("error") if isinstance(data, dict) else None
+            if not isinstance(detail, dict) or detail.get("code") != "guest_file_pending_v1":
+                raise
+            delay = max(0, min(0.05, deadline - time.monotonic()))
+            if cancel is None:
+                time.sleep(delay)
+            else:
+                cancel.wait(delay)
+        else:
+            if time.monotonic() >= deadline:
+                raise TimeoutError("late guest file response")
+            if cancel is not None and cancel.is_set():
+                raise CancelledError()
+            return bytes(result["content"])
 
 
 def write(api, vm, value):

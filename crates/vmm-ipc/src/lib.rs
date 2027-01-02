@@ -282,6 +282,9 @@ pub enum Response {
         code: ErrorCode,
         /// Human-readable detail.
         message: String,
+        /// Optional additive detail. Older readers still see Backend.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        guest_file_v1: Option<vm_core::GuestFileError>,
     },
 }
 
@@ -315,6 +318,7 @@ impl Response {
         Self::Error {
             code,
             message: message.into(),
+            guest_file_v1: None,
         }
     }
 
@@ -332,6 +336,13 @@ impl Response {
 impl From<&vm_core::VmError> for Response {
     fn from(err: &vm_core::VmError) -> Self {
         use vm_core::VmError;
+        if let VmError::GuestFile(kind) = err {
+            return Self::Error {
+                code: ErrorCode::Backend,
+                message: err.to_string(),
+                guest_file_v1: Some(*kind),
+            };
+        }
         let code = match err {
             VmError::UnknownVm(_) => ErrorCode::UnknownVm,
             VmError::UnknownSnapshot(_) => ErrorCode::UnknownSnapshot,
@@ -416,6 +427,23 @@ mod tests {
     }
 
     #[test]
+    fn guest_file_detail_is_additive_and_redacted() {
+        use vm_core::{GuestFileError::Missing, VmError};
+        let response = Response::from(&VmError::GuestFile(Missing));
+        let mut wire = serde_json::to_value(response).unwrap();
+        assert_eq!(wire["code"], "backend");
+        assert_eq!(wire["guest_file_v1"], "missing");
+        wire.as_object_mut().unwrap().remove("guest_file_v1");
+        assert!(matches!(
+            serde_json::from_value::<Response>(wire).unwrap(),
+            Response::Error {
+                guest_file_v1: None,
+                ..
+            }
+        ));
+    }
+
+    #[test]
     fn response_variants_round_trip() {
         let cases = [
             Response::Pong,
@@ -439,6 +467,7 @@ mod tests {
             Response::Error {
                 code: ErrorCode::UnknownVm,
                 message: "no such vm".into(),
+                guest_file_v1: None,
             },
         ];
         for r in cases {

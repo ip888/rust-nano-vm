@@ -37,6 +37,8 @@ use vm_core::VmError;
 /// Error returned from a handler.
 #[derive(Debug)]
 pub(crate) enum ApiError {
+    /// Explicit probe of a file on an authorized VM.
+    ReadProbe(vm_core::GuestFileError),
     /// Failure surfaced by the hypervisor backend.
     Vm(VmError),
     /// The request body failed JSON decoding (malformed JSON, wrong shape,
@@ -221,6 +223,18 @@ impl IntoResponse for ApiError {
             return (StatusCode::PAYMENT_REQUIRED, body).into_response();
         }
         let (status, code, message) = match self {
+            ApiError::ReadProbe(kind) => {
+                use vm_core::GuestFileError as File;
+                let (status, code) = match kind {
+                    File::Missing => (StatusCode::CONFLICT, "guest_file_pending_v1"),
+                    File::Permission => (StatusCode::FORBIDDEN, "guest_file_forbidden_v1"),
+                    File::Timeout => (StatusCode::GATEWAY_TIMEOUT, "guest_file_timeout_v1"),
+                    File::Io => (StatusCode::INTERNAL_SERVER_ERROR, "guest_file_io_v1"),
+                    File::Transport => (StatusCode::BAD_GATEWAY, "guest_file_transport_v1"),
+                    File::Unknown => (StatusCode::INTERNAL_SERVER_ERROR, "guest_file_unknown_v1"),
+                };
+                (status, code, "guest file unavailable".to_owned())
+            }
             ApiError::Vm(e) => {
                 let detail = e.to_string();
                 match e {
@@ -245,7 +259,9 @@ impl IntoResponse for ApiError {
                         (StatusCode::CONFLICT, "invalid_transition", detail)
                     }
                     VmError::Unsupported(_) => (StatusCode::NOT_IMPLEMENTED, "unsupported", detail),
-                    VmError::Backend(_) => (StatusCode::INTERNAL_SERVER_ERROR, "backend", detail),
+                    VmError::GuestFile(_) | VmError::Backend(_) => {
+                        (StatusCode::INTERNAL_SERVER_ERROR, "backend", detail)
+                    }
                     // `VmError` is #[non_exhaustive]; any future variant falls
                     // back to 500 until we add a dedicated mapping.
                     _ => (StatusCode::INTERNAL_SERVER_ERROR, "internal", detail),
@@ -284,5 +300,38 @@ impl IntoResponse for ApiError {
             error: ErrorBody { code, message },
         });
         (status, body).into_response()
+    }
+}
+
+#[cfg(test)]
+mod probe_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn only_missing_is_pending_and_legacy_stays_backend() {
+        use vm_core::GuestFileError::*;
+        for (kind, status, code) in [
+            (Missing, 409, "pending"),
+            (Permission, 403, "forbidden"),
+            (Io, 500, "io"),
+            (Timeout, 504, "timeout"),
+            (Transport, 502, "transport"),
+            (Unknown, 500, "unknown"),
+        ] {
+            let response = ApiError::ReadProbe(kind).into_response();
+            assert_eq!(response.status(), status);
+            let bytes = axum::body::to_bytes(response.into_body(), 1024)
+                .await
+                .unwrap();
+            let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(value["error"]["code"], format!("guest_file_{code}_v1"));
+            assert_eq!(value["error"]["message"], "guest file unavailable");
+            assert_eq!(
+                ApiError::Vm(VmError::GuestFile(kind))
+                    .into_response()
+                    .status(),
+                500
+            );
+        }
     }
 }
