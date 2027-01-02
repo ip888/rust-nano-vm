@@ -45,6 +45,9 @@ class Ownership(unittest.TestCase):
             managed.save(app, dict(reserved=256))
             self.assertEqual(managed.peers(None), 256)
             self.assertEqual(managed.peers(app), 0)
+            managed.save(app, dict(changing=True, reserved=256))
+            with self.assertRaises(managed.Busy):
+                managed.peers(None)
 
     def test_symlink_and_unsafe_mode_rejected(self):
         alias = self.root/"alias"
@@ -103,6 +106,7 @@ class Ownership(unittest.TestCase):
         from unittest.mock import Mock
         s = Mock()
         s.gate.additional.return_value = dict(available_slots=3, next_mib=256)
+        s.gate.status.return_value = dict(next_mib=300)
         s.gate.used = 256
         s.gate.budget = 1024
         s.cfg = dict(memory_mib=192)
@@ -114,6 +118,9 @@ class Ownership(unittest.TestCase):
         restored = Mock()
         def add():
             if len(resident.live) == 2:
+                state = managed.record(self.root)
+                self.assertTrue(state["changing"])
+                self.assertEqual(state["reserved"], 1200)
                 raise RuntimeError("invalid acknowledgment")
             resident.live.append((2, {}, restored))
         resident.add = add
@@ -124,6 +131,7 @@ class Ownership(unittest.TestCase):
             restored.close.assert_called_once()
             old.close.assert_not_called()
             self.assertEqual(managed.record(self.root)["reserved"], 256)
+            self.assertFalse(managed.record(self.root)["changing"])
             client.close()
             self.assertEqual(resident.resize(server, 2, 2)[0], 124)
             self.assertEqual(len(resident.live), 1)

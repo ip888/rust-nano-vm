@@ -158,6 +158,8 @@ def peers(exclude):
         directory(folder)
         state = record(folder)
         if state is not None:
+            if isinstance(state, dict) and state.get("changing"):
+                raise Busy(dict(reason="session", status="BUSY", retryable=True, retry_after_ms=500))
             cost = state.get("reserved") if isinstance(state, dict) else None
             require(type(cost) is int and 0 <= cost <= 65536, "Invalid session reservation")
             held += cost
@@ -241,7 +243,7 @@ class Resident:
                     message=f"{name} is running. {count} of {count} ready. Stop with ./nanovm app stop {name}")
 
     def persist(self):
-        self.state.update(reserved=self.s.gate.used, count=len(self.live))
+        self.state.update(reserved=self.s.gate.used, count=len(self.live), changing=False)
         save(self.folder, self.state)
 
     def resize(self, conn, target, timeout):
@@ -268,11 +270,18 @@ class Resident:
                 session.doctor(self.s.root, self.s.cfg["memory_mib"], target)
                 # Publish a conservative claim even if the CLI disappears
                 # and releases the package command lock during restore.
-                self.state["reserved"] = self.s.gate.used + (target-current)*state["next_mib"]
-                save(self.folder, self.state)
+                def claim(cost):
+                    self.state.update(changing=True, reserved=max(self.s.gate.used, target*cost))
+                    save(self.folder, self.state)
+                claim(state["next_mib"])
                 while len(self.live) < target:
                     check_client()
-                    self.add()
+                    try:
+                        self.add()
+                    finally:
+                        # observe() may have raised every guest's cost, even
+                        # when this worker failed. Keep peers out until persist.
+                        claim(self.s.gate.status("local")["next_mib"])
                 result = self.status()
                 check_client()
             else:
@@ -363,7 +372,7 @@ def supervise(first, folder, owner_fd, args):
         root.mkdir(mode=0o700)
         (root/".owner").write_bytes(marker(folder, sid))
         info = root.stat()
-        state = dict(session=sid, inode=[info.st_dev, info.st_ino], reserved=0, count=0)
+        state = dict(session=sid, inode=[info.st_dev, info.st_ino], reserved=0, count=0, changing=True)
         save(folder, state)
         def host():
             h = Host.read(root)

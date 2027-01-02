@@ -184,7 +184,8 @@ def failure(exc):
     if isinstance(exc, Busy):
         s = exc.status
         reason = s["reason"]
-        advice = {"ram": "Free memory", "disk": "Free disk space", "pressure": "Wait for host pressure to settle",
+        advice = {"session": "Check app status after the other operation finishes",
+                  "ram": "Free memory", "disk": "Free disk space", "pressure": "Wait for host pressure to settle",
                   "workers": "Choose fewer instances", "budget": "Use fewer instances or a larger memory budget"}
         return 75, dict(event="capacity", capacity=s, requested=1, admitted=0, ready=0, reason=reason,
                         message=f"{advice.get(reason, 'Wait for capacity')} and try again.")
