@@ -2170,6 +2170,14 @@ impl Hypervisor for KvmHypervisor {
                 // machine on retry and release any bound host ports now.
                 vm.state = VmState::Stopped;
                 Self::release_port_proxies(vm);
+                // Rebuilding evaluates the new runtime before dropping the
+                // old one. Release single-queue TAP ownership before retry.
+                #[cfg(feature = "virtio-net-smoltcp")]
+                {
+                    vm.runtime.net_wake_driver = None;
+                    vm.runtime.net_smoltcp = None;
+                }
+                vm.runtime.net = None;
                 vm.last_run_error = Some(error.to_string());
                 return Err(error);
             }
@@ -3477,11 +3485,23 @@ mod tests {
         let sibling = hv.create_vm(&cfg).unwrap().id;
         let id = hv.create_vm(&cfg).unwrap().id;
         hv.start(sibling).unwrap();
+        // Flat guests normally have no NIC. Attach a mock to exercise
+        // backend release without requiring a privileged host TAP.
+        {
+            let mut inner = hv.lock_inner().unwrap();
+            let runtime = &mut inner.vms.get_mut(&id).unwrap().runtime;
+            runtime.net = Some(virtio_net_dev::NetBackend::with_mock_backend(
+                [2, 0, 0, 0, 0, 1],
+                runtime.boot_plan.guest_mem.clone(),
+                Arc::clone(&runtime.vm_fd),
+            ));
+        }
         FAIL_NEXT_SPAWN.set(true);
         let error = hv.start(id).unwrap_err();
         assert!(matches!(&error, VmError::Backend(msg) if msg.contains("spawn vCPU thread")));
         assert_eq!(hv.state(id).unwrap(), VmState::Stopped);
         assert_eq!(hv.last_run_error(id).unwrap(), Some(error.to_string()));
+        assert!(hv.lock_inner().unwrap().vms[&id].runtime.net.is_none());
         assert_eq!(hv.state(sibling).unwrap(), VmState::Running);
         hv.start(id).unwrap();
         assert_eq!(hv.state(id).unwrap(), VmState::Running);
