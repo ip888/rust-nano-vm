@@ -20,7 +20,24 @@ def validate(tree, initrd_size):
     expect("/", "compatible", "nanovm,arm64-v1")
     expect("/", "#address-cells", (2,))
     expect("/", "#size-cells", (2,))
-    expect("/", "interrupt-parent", cells(gic, "phandle"))
+    def properties(node):
+        return set(subprocess.check_output(["fdtget", "-p", str(tree), node], text=True).splitlines())
+
+    parent = cells(gic, "phandle")
+    if len(parent) != 1 or parent[0] in (0, 0xffffffff):
+        raise ValueError("GIC requires one valid phandle")
+    expect("/", "interrupt-parent", parent)
+    for node in (gic, "/timer", "/psci", "/cpus/cpu@0", "/pl011@9000000", "/virtio_mmio@a000000"):
+        keys = properties(node)
+        if "status" in keys and get(node, "status", "s") not in ("ok", "okay"):
+            raise ValueError(f"{node} disabled")
+        if "interrupt-parent" in keys:
+            expect(node, "interrupt-parent", parent)
+        if "interrupts-extended" in keys:
+            raise ValueError(f"{node} overrides the board interrupt routing")
+    if "always-on" not in properties("/timer"):
+        raise ValueError("timer must be always-on")
+    expect("/timer", "always-on", ())
     expect("/memory@40000000", "reg", (0, 0x40000000, 0, 256 << 20))
     expect("/cpus/cpu@0", "reg", (0,))
     expect("/cpus/cpu@0", "enable-method", "psci")
