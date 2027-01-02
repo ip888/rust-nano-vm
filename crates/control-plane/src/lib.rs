@@ -66,6 +66,7 @@ mod request_id;
 mod routes;
 mod sandbox;
 mod snapshot_export;
+mod snapshot_stage;
 pub mod snapshot_store;
 mod time;
 pub mod vm_runtime_cap;

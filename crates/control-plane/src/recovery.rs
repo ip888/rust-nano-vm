@@ -705,13 +705,12 @@ pub(crate) fn reconcile(
             continue;
         }
 
-        let target = recovery_temp_dir(durable_id);
         let snapshot_store = state
             .snapshot_store()
             .expect("available snapshot inventory requires a store");
         let adopted: Result<SnapshotId, (RecoveryDecision, String)> =
-            match snapshot_store.get(durable_id, &target) {
-                Ok(()) => match snapshot::Manifest::read_from_dir(&target) {
+            match crate::snapshot_stage::download(snapshot_store.as_ref(), durable_id) {
+                Ok(stage) => match snapshot::Manifest::read_from_dir(stage.path()) {
                     Ok(manifest) if manifest.snapshot_id != durable_id => Err((
                         RecoveryDecision::Unrecoverable,
                         format!(
@@ -721,7 +720,7 @@ pub(crate) fn reconcile(
                     )),
                     Ok(_) => state
                         .hypervisor()
-                        .snapshot_adopt(&target)
+                        .snapshot_adopt(stage.path())
                         .map_err(|error| (RecoveryDecision::Unrecoverable, error.to_string())),
                     Err(error) => Err((RecoveryDecision::Unrecoverable, error.to_string())),
                 },
@@ -731,7 +730,6 @@ pub(crate) fn reconcile(
                 )),
                 Err(error) => Err((RecoveryDecision::Unrecoverable, error.to_string())),
             };
-        let _ = fs::remove_dir_all(&target);
 
         match adopted {
             Ok(local_id) => {
@@ -1012,14 +1010,6 @@ fn recover_desired_state(
         "recreated with fresh backend state and endpoints".to_owned(),
         Some(handle),
     )
-}
-
-fn recovery_temp_dir(snapshot_id: u64) -> PathBuf {
-    let sequence = TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
-    std::env::temp_dir().join(format!(
-        "nanovm-recovery-{}-{snapshot_id}-{sequence}",
-        std::process::id()
-    ))
 }
 
 #[cfg(test)]
