@@ -118,11 +118,15 @@ def steps(args):
                 yield parse_step(line)
 
 
+class DeadlineExceeded(RuntimeError):
+    pass
+
+
 @contextlib.contextmanager
 def wall_limit(seconds):
     """A private CLI operation runs on the Linux supervisor's main thread."""
     def expired(*_):
-        raise RuntimeError("Guest response timed out. Check the app readiness contract")
+        raise DeadlineExceeded("Guest response timed out. Check the app readiness contract")
     previous, _ = signal.getitimer(signal.ITIMER_REAL)
     if previous and previous <= seconds:
         yield

@@ -69,6 +69,11 @@ def save(folder, data):
         os.close(fd)
 
 
+def marker(folder, sid):
+    info = folder.lstat()
+    return f"{info.st_dev}/{info.st_ino}/{folder.name}/{sid}".encode()
+
+
 def cleanup(folder, state):
     """Only reclaim the marked directory from this exact session."""
     if state is None:
@@ -80,7 +85,7 @@ def cleanup(folder, state):
         info = root.lstat()
         require(stat.S_ISDIR(info.st_mode) and info.st_uid == os.getuid()
                 and not info.st_mode & 0o077 and [info.st_dev, info.st_ino] == state["inode"]
-                and file_bytes(root/".owner", 128) == (folder.name + "/" + sid).encode(),
+                and file_bytes(root/".owner", 128) == marker(folder, sid),
                 "Session ownership mismatch. Refusing cleanup")
         shutil.rmtree(root)
     (folder/"state.json").unlink()
@@ -94,8 +99,10 @@ def peers(exclude):
             continue
         directory(folder)
         state = record(folder)
-        if state:
-            held += state["reserved"]
+        if state is not None:
+            cost = state.get("reserved") if isinstance(state, dict) else None
+            require(type(cost) is int and 0 <= cost <= 65536, "Invalid session reservation")
+            held += cost
     return held
 
 
@@ -173,20 +180,23 @@ class Resident:
         with socket.socket(socket.AF_UNIX) as listener:
             listener.bind(str(self.folder/"owner.sock"))
             listener.listen(4)
-            listener.settimeout(2)
             self.add()
             self.persist()
             send(first, (0, self.status()))
             first.close()
+            check_at = time.monotonic() + 2
             while True:
-                try:
-                    conn, _ = listener.accept()
-                except TimeoutError:
+                if time.monotonic() >= check_at:
                     host = Host.read(self.s.root)
                     require(host.oom_kills == self.s.initial and host.memory_full_avg10 <= 12
                             and host.available_mib >= 660 and host.swap_free_mib >= 2400
                             and host.disk_free_mib >= 1200, "Unsafe host pressure")
                     self.s.api("/vms", timeout=5)
+                    check_at = time.monotonic() + 2
+                listener.settimeout(max(0.01, check_at - time.monotonic()))
+                try:
+                    conn, _ = listener.accept()
+                except TimeoutError:
                     continue
                 try:
                     conn.settimeout(5)
@@ -215,7 +225,7 @@ def supervise(first, folder, owner_fd, args):
         sid = secrets.token_hex(16)
         root = Path("/var/tmp")/("nvm-app-" + sid)
         root.mkdir(mode=0o700)
-        (root/".owner").write_text(folder.name + "/" + sid)
+        (root/".owner").write_bytes(marker(folder, sid))
         info = root.stat()
         state = dict(session=sid, inode=[info.st_dev, info.st_ino], reserved=0, count=0)
         save(folder, state)
@@ -246,8 +256,19 @@ def supervise(first, folder, owner_fd, args):
         cleanup(folder, state)
     except Exception as exc:
         reply = failure(exc)
+    os.close(owner_fd)
     if stop or first.fileno() != -1:
         send(stop or first, reply)
+
+
+def reap(pid):
+    deadline = time.monotonic() + 30
+    while not os.waitpid(pid, os.WNOHANG)[0]:
+        if time.monotonic() >= deadline:
+            # Only the still-unreaped child. The controller loses its pipe.
+            os.kill(pid, signal.SIGKILL)
+            raise RuntimeError("Shutdown deadline exceeded. Run app status to reconcile")
+        time.sleep(0.05)
 
 
 def launch(folder, fd, transaction, args):
@@ -274,10 +295,10 @@ def launch(folder, fd, transaction, args):
         except BaseException:
             # This is our unreaped direct child, never a PID loaded from disk.
             os.kill(pid, signal.SIGTERM)
-            os.waitpid(pid, 0)
+            reap(pid)
             raise
         if reply[0]:
-            os.waitpid(pid, 0)
+            reap(pid)
         return reply
 
 

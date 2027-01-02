@@ -185,7 +185,7 @@ def failure(exc):
         return 130, dict(event="cancelled", message="Interrupted. Check app status before retrying.")
     if isinstance(exc, HTTPError):
         return 1, dict(event="error", message=f"Local guest operation failed (HTTP {exc.code}). Check your app.")
-    if isinstance(exc, TimeoutError):
+    if isinstance(exc, (TimeoutError, session.DeadlineExceeded)):
         return 124, dict(event="timeout", message="Deadline exceeded. Check app status.")
     if isinstance(exc, FileNotFoundError):
         return 1, dict(event="error", message="File missing. Check your input paths and the extracted package.")
@@ -215,7 +215,8 @@ def main(argv):
                 code = 0
             else:
                 import managed
-                code, output = managed.command(args, progress)
+                with session.wall_limit(args.timeout):
+                    code, output = managed.command(args, progress)
     except (KeyboardInterrupt, Exception) as exc:
         code, output = failure(exc)
     if machine:
