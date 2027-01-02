@@ -23,7 +23,7 @@ ROOT = session.ROOT
 EXAMPLES = """From a verified Linux x86-64 package:
   ./nanovm app setup --download
   ./nanovm app run sample --once
-  ./nanovm app run web --manifest web.json --sha256 ELF_SHA256 --once
+  ./nanovm app run web --manifest web.json --sha256 ELF_SHA256 --allow-loopback --once
 Only trusted snapshot-safe guests. No public ports. Use --json for scripts."""
 
 
@@ -153,7 +153,7 @@ def once(args, root, progress):
     result = {}
     def control(api, app, memory):
         s = session.Session(api, cfg, args.name == "sample" or args.warm_seed, root, initial, gate,
-                            lambda event, **fields: result.update(fields))
+                            lambda event, **fields: result.update(fields), private=True)
         progress("Starting the app and saving its warm state…")
         cancel = threading.Event()
         with s.reserve(cancel):

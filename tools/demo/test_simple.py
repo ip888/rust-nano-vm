@@ -6,6 +6,8 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
+import time
+import signal
 from unittest.mock import patch
 
 import simple
@@ -40,6 +42,14 @@ class SimpleTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "download"):
                 simple.session.setup(Path(d)/"gone", allow_download=False)
             download.assert_not_called()
+
+    @unittest.skipUnless(hasattr(signal, "setitimer"), "Linux package deadline")
+    def test_slow_body_cannot_reset_deadline(self):
+        with self.assertRaisesRegex(RuntimeError, "timed out"):
+            with simple.session.wall_limit(0.05):
+                for _ in range(100):
+                    time.sleep(0.01)
+        self.assertEqual(signal.getitimer(signal.ITIMER_REAL)[0], 0)
 
     def test_safe_output(self):
         row = {"ready": "private", "http": 200}
