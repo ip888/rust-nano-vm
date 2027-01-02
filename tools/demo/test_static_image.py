@@ -89,7 +89,7 @@ class StaticImage(unittest.TestCase):
         with patch.object(image, "BUSYBOX", hashlib.sha256(b"test-only").hexdigest()):
             with self.assertRaisesRegex(ValueError, "SHA-256"):
                 pack()
-            self.app.chmod(0o4777)
+            self.app.chmod(stat.S_ISUID | 0o700)
             with self.assertRaisesRegex(ValueError, "world-writable"):
                 pack()
             self.app.unlink()
