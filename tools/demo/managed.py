@@ -2,6 +2,7 @@
 import contextlib
 from dataclasses import replace
 import fcntl
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -74,6 +75,57 @@ def marker(folder, sid):
     return f"{info.st_dev}/{info.st_ino}/{folder.name}/{sid}".encode()
 
 
+def contract(cfg):
+    # Includes memory and readiness settings that are not part of the cpio.
+    # Keep arguments out of the state file.
+    return hashlib.sha256(json.dumps(cfg, sort_keys=True).encode()).hexdigest()
+
+
+def controller_scope(pid):
+    # Private fleet IDs use this process's PID in the high 32 bits.
+    route = next(line[3:] for line in Path(f"/proc/{pid}/cgroup").read_text().splitlines()
+                 if line.startswith("0::"))
+    parent = Path("/sys/fs/cgroup")/route.lstrip("/")
+    while parent.name == "nanovm-jailer-init":
+        parent = parent.parent
+    require(parent.resolve() == parent and parent.is_relative_to("/sys/fs/cgroup"),
+            "Unexpected controller cgroup")
+    info = parent.stat()
+    return dict(pid=pid, parent=str(parent), inode=[info.st_dev, info.st_ino])
+
+
+def reclaim_leaves(scope):
+    """Never signal a process or recursively clear a cgroup."""
+    if scope is None:
+        return
+    pid = scope["pid"]
+    parent = Path(scope["parent"])
+    require(type(pid) is int and 0 < pid < 1 << 22 and parent.resolve() == parent
+            and parent.is_relative_to("/sys/fs/cgroup"), "Invalid controller scope")
+    if not parent.exists():
+        return
+    info = parent.stat()
+    require([info.st_dev, info.st_ino] == scope["inode"], "Controller cgroup changed")
+    # Refuse to touch a namespace that a live controller might have reused.
+    require(not Path(f"/proc/{pid}").exists(), "Controller still present. Retry status")
+    for leaf in parent.iterdir():
+        if not leaf.name.startswith("nanovm-vm-"):
+            continue
+        suffix = leaf.name.removeprefix("nanovm-vm-")
+        if not re.fullmatch("[1-9][0-9]{0,19}", suffix) or int(suffix) >> 32 != pid:
+            continue
+        try:
+            info = leaf.lstat()
+            require(stat.S_ISDIR(info.st_mode) and info.st_uid == os.getuid(),
+                    "Unexpected worker cgroup owner")
+            require((leaf/"cgroup.procs").read_text() == "" and not Path(f"/proc/{pid}").exists(),
+                    "Worker still present. Retry status")
+            # cgroup v2 also rejects rmdir if a process joined during cleanup.
+            leaf.rmdir()
+        except FileNotFoundError:
+            continue
+
+
 def cleanup(folder, state):
     """Only reclaim the marked directory from this exact session."""
     if state is None:
@@ -87,6 +139,11 @@ def cleanup(folder, state):
                 and not info.st_mode & 0o077 and [info.st_dev, info.st_ino] == state["inode"]
                 and file_bytes(root/".owner", 128) == marker(folder, sid),
                 "Session ownership mismatch. Refusing cleanup")
+        scope = state.get("controller")
+        if scope is not None:
+            require(json.loads(file_bytes(root/".controller", 4096)) == scope,
+                    "Controller ownership mismatch")
+            reclaim_leaves(scope)
         shutil.rmtree(root)
     (folder/"state.json").unlink()
     (folder/"owner.sock").unlink(missing_ok=True)
@@ -155,11 +212,17 @@ class Resident:
         for vm, row, _ in self.live:
             identity = read(self.s.api, vm, "/run/nanovm/fork_id").strip().decode()
             require(identity == row["fork_id"], "Guest identity changed. Stop this app")
-            verify_app(self.s.api, vm)
+            if self.s.cfg["fork_ack"]:
+                ack = read(self.s.api, vm, "/tmp/fork-ack").strip().decode()
+                require(ack == identity, "Wrong live fork acknowledgment")
             if self.s.sample:
+                verify_app(self.s.api, vm)
                 output = json.loads(read(self.s.api, vm, "/tmp/out1"))
                 require(output["count"] == 1 and output["seed"] == self.s.seed
                         and output["fixture"] == "WarmSeed", "Guest result changed")
+            else:
+                # Prove current readiness. A live PID can stop serving.
+                row = proof(dict(row, ready=self.s.ready(self.s.api, vm)))
             results.append(row)
         count = len(results)
         name = self.folder.name
@@ -236,6 +299,14 @@ def supervise(first, folder, owner_fd, args):
         cfg, initial, gate, config = prepare(args, root, host)
         config.owner_fds = (owner_fd,)
         state["image"] = digest(config.archive)
+        state["contract"] = contract(cfg)
+
+        def started(pid):
+            scope = controller_scope(pid)
+            (root/".controller").write_text(json.dumps(scope))
+            state["controller"] = scope
+            save(folder, state)
+        config.on_start = started
         state["budget"] = args.budget_mib
         state["sample"] = args.name == "sample" or args.warm_seed
 
@@ -331,6 +402,7 @@ def one(args, name, transaction, progress):
                 cfg = session.prepare(args, Path(work))
                 require(not cfg.get("guest_port") or args.allow_loopback, "HTTP requires --allow-loopback")
                 require(digest(Path(work)/"image/guest.cpio.gz") == state["image"]
+                        and contract(cfg) == state.get("contract")
                         and args.budget_mib == state["budget"]
                         and (args.name == "sample" or args.warm_seed) == state["sample"],
                         "This name already has different inputs. Stop it or choose another name")

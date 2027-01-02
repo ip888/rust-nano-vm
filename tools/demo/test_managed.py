@@ -60,3 +60,33 @@ class Ownership(unittest.TestCase):
             metadata.return_value.st_mode = stat.S_IFDIR | 0o710
             with self.assertRaises(RuntimeError):
                 managed.directory(other)
+
+    def test_contract_covers_manifest_settings(self):
+        cfg = dict(memory_mib=192, guest_port=8080, ready_file="ready", fork_ack=True)
+        for key, value in dict(memory_mib=512, guest_port=8081, ready_file="changed", fork_ack=False).items():
+            self.assertNotEqual(managed.contract(cfg), managed.contract({**cfg, key: value}))
+
+    def test_live_probe_replaces_cached_readiness(self):
+        from unittest.mock import Mock
+        s = Mock()
+        s.api.return_value = dict(vms=[dict(id=1, state="running")])
+        s.cfg = dict(fork_ack=False)
+        s.sample = False
+        s.ids = {b"new"}
+        s.ready.return_value = "current"
+        r = managed.Resident(s, self.root, dict(session="unique"))
+        r.live = [(1, dict(fork_id="new", response_sha256="stale"), None)]
+        with patch("managed.read", return_value=b"new"):
+            self.assertEqual(r.status()["results"][0]["response_sha256"],
+                             managed.proof(dict(ready="current"))["response_sha256"])
+            s.ready.side_effect = RuntimeError("gone")
+            with self.assertRaisesRegex(RuntimeError, "gone"):
+                r.status()
+
+    def test_reclaim_refuses_other_filesystems_and_live_controllers(self):
+        import os
+        with self.assertRaisesRegex(RuntimeError, "scope"):
+            managed.reclaim_leaves(dict(parent=str(self.root), pid=14))
+        scope = managed.controller_scope(os.getpid())
+        with self.assertRaisesRegex(RuntimeError, "present"):
+            managed.reclaim_leaves(scope)
