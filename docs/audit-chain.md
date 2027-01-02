@@ -16,7 +16,9 @@ at one. Local paths over 4096 bytes are replaced with `[oversized path]`
 and flagged with `path_truncated`. Invalid or oversized events are rejected
 before writing and do not disable subsequent valid appends. The initial previous digest is 64 zeros. Replay verifies every
 canonical line in contiguous numbered files, including terminated newlines,
-with a 64 KiB limit per line and a maximum of 4096 segments. Preserve
+with a 64 KiB limit per line including its newline and a maximum of
+4096 segments. There is no byte or record limit per segment. Monitor
+disk use and allow time to replay the complete history at startup. Preserve
 original bytes and file modes. The chain starts at migration. Do not
 concatenate legacy history or remove a prefix to reclaim space.
 
@@ -30,8 +32,22 @@ target/debug/nanovm-audit check "$NANOVM_AUDIT_CHAIN_DIR"
 target/debug/nanovm-audit rotate "$NANOVM_AUDIT_CHAIN_DIR"
 ```
 
-Compare the verified sequence and digest with a trusted checkpoint at the
-same sequence. Retain the new verified tip outside this host. Rotation
+Save the output (`v1 SEQUENCE DIGEST`) independently of the writer.
+For a previous nonempty checkpoint, supply its positive sequence and
+64-character lowercase digest from trusted storage, even after rotation.
+
+```sh
+target/debug/nanovm-audit check "$NANOVM_AUDIT_CHAIN_DIR" \
+  --trusted-seq "$SAVED_SEQUENCE" --trusted-digest "$SAVED_DIGEST"
+```
+
+This checks the retained prefix at that sequence, verifies any later
+records and prints the current tip. It rejects a shorter history or a
+different digest at the checkpoint. Losing events written after the
+checkpoint can still leave a valid suffix. Retain new tips independently.
+These options apply only to `check` and never modify the chain.
+
+Rotation
 checks all segments and atomically creates the next empty file under the
 same directory lock. It syncs the file and directory. It refuses an empty
 active segment. After an interrupted rotation inspect the directory and run
