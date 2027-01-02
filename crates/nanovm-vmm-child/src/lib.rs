@@ -47,7 +47,19 @@ where
         } else {
             tracing::trace!(?resp, "response");
         }
-        write_frame(&mut writer, &resp).await?;
+        match write_frame(&mut writer, &resp).await {
+            Ok(()) => {}
+            // No prefix was sent. Send one small error instead. The
+            // operation may already have run, so never replay it here.
+            Err(error @ FrameError::FrameTooLarge { .. }) => {
+                let response = Response::error(
+                    vmm_ipc::ErrorCode::Backend,
+                    format!("operation completed but response exceeded IPC limit: {error}"),
+                );
+                write_frame(&mut writer, &response).await?;
+            }
+            Err(error) => return Err(error),
+        }
         if is_shutdown {
             tracing::info!("shutdown requested, exiting serve loop");
             return Ok(());
