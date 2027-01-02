@@ -69,7 +69,8 @@ The [Linux download above](#quick-start-from-the-linux-download) still uses
 `local`. The following commands require a trusted source-built package
 with `local/managed.py`. They are unavailable in v0.0.4-rc2.
 From the verified extraction, allow one pinned BusyBox download and run
-the sample. Use the same directory to inspect or stop your guests.
+the sample. This path needs at least 4 GiB of free swap. Use the same
+directory to inspect or stop your guests.
 
 ```bash
 ./nanovm app setup --download

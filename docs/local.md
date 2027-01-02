@@ -39,7 +39,8 @@ This section requires a development package containing `local/managed.py`.
 The public v0.0.4-rc2 archive supports the foreground commands above.
 Use a trusted archive and verify its SHA-256 against a separately obtained
 digest **before** extraction. Use the private directory and Linux x86-64
-prerequisites above. For two guests allow two available CPUs and extra free
+prerequisites above. Admission requires at least 4 GiB of free swap, even
+with ample RAM. For two guests allow two available CPUs and extra free
 memory and disk. ARM64 Linux, macOS and Windows cannot run these local
 KVM commands. Portable checks do not boot guests.
 
