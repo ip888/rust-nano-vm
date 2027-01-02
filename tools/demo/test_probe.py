@@ -66,7 +66,7 @@ class ProbeTests(unittest.TestCase):
         from http.client import HTTPConnection
         import socket
         import time
-        from urllib.request import Request
+        from types import SimpleNamespace
         from smoke import file_response
 
         for prefix in (b"200 OK\r\nX-Slow: ", b"200 OK\r\n\r\n", b"409 Conflict\r\n\r\n"):
@@ -96,7 +96,9 @@ class ProbeTests(unittest.TestCase):
                     start = time.monotonic()
                     try:
                         with self.assertRaises(CancelledError if cancelling else TimeoutError):
-                            file_response(conn, Request("http://localhost/files"),
+                            request = SimpleNamespace(selector="/files", full_url="socketpair",
+                                                      header_items=lambda: [])
+                            file_response(conn, request,
                                           start + (2 if cancelling else .1), cancel)
                         self.assertLess(time.monotonic() - start, .8)
                         self.assertEqual(client.fileno(), -1)
