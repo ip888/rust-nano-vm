@@ -1,20 +1,26 @@
 //! Verify all v1 segments or start a new segment with the writer stopped.
+use clap::{Parser, ValueEnum};
 use control_plane::AuditLog;
-use std::{env, io, path::Path};
+use std::{io, path::PathBuf};
+
+#[derive(Clone, ValueEnum)]
+enum Operation {
+    Check,
+    Rotate,
+}
+
+/// Verify a private v1 audit directory with the writer stopped.
+#[derive(Parser)]
+#[command(name = "nanovm-audit", bin_name = "nanovm-audit")]
+struct Options {
+    operation: Operation,
+    directory: PathBuf,
+}
 
 fn main() -> io::Result<()> {
-    let mut args = env::args_os().skip(1);
-    let invalid = || io::Error::other("usage: nanovm-audit check|rotate DIRECTORY");
-    let rotate = match args.next().as_deref().and_then(|v| v.to_str()) {
-        Some("check") => false,
-        Some("rotate") => true,
-        _ => return Err(invalid()),
-    };
-    let root = args.next().ok_or_else(invalid)?;
-    if args.next().is_some() {
-        return Err(invalid());
-    }
-    let (seq, digest) = AuditLog::check_chain(Path::new(&root), rotate)?;
+    let options = Options::parse();
+    let rotate = matches!(options.operation, Operation::Rotate);
+    let (seq, digest) = AuditLog::check_chain(&options.directory, rotate)?;
     println!("v1 {seq} {digest}");
     Ok(())
 }
