@@ -208,33 +208,20 @@ pub(crate) async fn import_snapshot(
     .map_err(|e| ApiError::InternalDyn(format!("import task panicked: {e}")))?;
     let import_guard = download.map_err(|e| store_err_to_api(e, &display_uri))?;
 
-    let hv = state.hypervisor().clone();
-    let adopted = tokio::task::spawn_blocking(move || hv.snapshot_adopt(import_guard.path()))
-        .await
-        .map_err(|e| ApiError::InternalDyn(format!("adopt task panicked: {e}")))?;
-    let local_id = adopted.map_err(ApiError::from)?;
-
-    // Record ownership so the importing org sees the snapshot in
-    // `/v1/snapshots` lists and can `restore` / `fork` / `delete` it.
-    // Without this the adopted snapshot lands in the default-org
-    // bucket and isn't reachable from a non-operator caller.
-    state.ownership().record_snapshot(local_id, org.clone());
-    if let Some(recovery) = state.recovery_store() {
-        if let Err(error) =
-            recovery.record_durable_snapshot(local_id, SnapshotId(src_snap_id), &org)
-        {
-            return Err(match state.hypervisor().delete_snapshot(local_id) {
-                Ok(()) => {
-                    state.ownership().forget_snapshot(local_id);
-                    ApiError::InternalDyn(error.to_string())
-                }
-                Err(rollback) => ApiError::InternalDyn(format!(
-                    "recovery journal write failed: {error}; imported snapshot cleanup also \
-                     failed: {rollback}"
-                )),
-            });
+    let local_id = crate::snapshot_stage::adopt(state, import_guard, move |state, local_id| {
+        state
+            .ownership()
+            .try_record_snapshot(local_id, &org)
+            .map_err(|error| ApiError::InternalDyn(format!("snapshot ownership: {error}")))?;
+        if let Some(recovery) = state.recovery_store() {
+            recovery
+                .record_durable_snapshot(local_id, SnapshotId(src_snap_id), &org)
+                .map_err(|error| ApiError::InternalDyn(error.to_string()))?;
         }
-    }
+        Ok(())
+    })
+    .await
+    .map_err(|e| ApiError::InternalDyn(format!("adopt task panicked: {e}")))??;
 
     Ok((
         StatusCode::CREATED,
