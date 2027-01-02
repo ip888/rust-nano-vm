@@ -46,6 +46,14 @@ class Contract(unittest.TestCase):
                 validate(original, 4097)
             for node, key, value in [
                 ("/interrupt-controller@8000000", "reg", "0 8000000 0 10000 0 8000000 0 20000"),
+                ("/interrupt-controller@8000000", "phandle", "0"),
+                ("/interrupt-controller@8000000", "phandle", "ffffffff"),
+                ("/interrupt-controller@8000000", "phandle", "1 2"),
+                ("/interrupt-controller@8000000", "status", "disabled"),
+                ("/timer", "status", "disabled"), ("/psci", "status", "disabled"),
+                ("/timer", "status", "okay "),
+                ("/timer", "interrupt-parent", "abcd"), ("/timer", "always-on", "1"),
+                ("/timer", "interrupts-extended", "1 1 d 4"),
                 ("/psci", "method", "smc"), ("/timer", "interrupts", "1 d 4"),
                 ("/virtio_mmio@a000000", "interrupts", "0 1 4"),
                 ("/memory@40000000", "reg", "0 40000000 0 1000"),
@@ -53,7 +61,11 @@ class Contract(unittest.TestCase):
                 with self.subTest(node=node):
                     bad = Path(tmp) / "bad.dtb"
                     shutil.copyfile(original, bad)
-                    fmt = "s" if key == "method" else "x"
-                    subprocess.run(["fdtput", "-t", fmt, str(bad), node, key, *value.split()], check=True)
+                    fmt = "s" if key in ("method", "status") else "x"
+                    subprocess.run(["fdtput", "-t", fmt, str(bad), node, key, *([value] if fmt == "s" else value.split())], check=True)
                     with self.assertRaises(ValueError):
                         validate(bad, 4096)
+
+            subprocess.run(["fdtput", "-d", str(original), "/timer", "always-on"], check=True)
+            with self.assertRaisesRegex(ValueError, "always-on"):
+                validate(original, 4096)
