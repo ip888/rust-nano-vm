@@ -97,6 +97,7 @@ use vmm_sys_util::signal::{register_signal_handler, Killable};
 #[derive(Debug)]
 pub struct KvmHypervisor {
     kvm: Kvm,
+    bounded_serial: bool,
     inner: Mutex<Inner>,
     kick_signal: c_int,
     /// MSR indices to capture in a snapshot, queried once from the kernel.
@@ -316,7 +317,7 @@ struct KvmVmRuntime {
     vm_fd: Arc<VmFd>,
     boot_plan: KvmBootPlan,
     entry_point: GuestAddress,
-    serial_output: Arc<Mutex<Vec<u8>>>,
+    serial_output: Arc<Mutex<SerialBuffer>>,
     /// When `true`, the vCPU starts in 16-bit real mode at
     /// `CS:IP = 0000:0000`. Used by [`VmConfig::flat_binary`].
     /// `false` selects the existing protected-mode Linux boot path.
@@ -1286,6 +1287,7 @@ impl KvmHypervisor {
         let msr_indices = Arc::new(vmstate::snapshotable_msr_indices(&kvm)?);
         Ok(Self {
             kvm,
+            bounded_serial: false,
             inner: Mutex::new(Inner::default()),
             kick_signal: vcpu_kick_signal()?,
             msr_indices,
@@ -1299,7 +1301,16 @@ impl KvmHypervisor {
         Self::default()
     }
 
-    /// Snapshot the bytes the guest has emitted to the serial port
+    /// Retain only the diagnostic tail for future VMs. The fleet worker
+    /// has no full transcript API. Direct users keep full capture by default.
+    #[cfg(feature = "kvm")]
+    #[must_use]
+    pub fn with_serial_tail(mut self) -> Self {
+        self.bounded_serial = true;
+        self
+    }
+
+    /// Snapshot the retained bytes the guest has emitted to the serial port
     /// (COM1, `0x3f8`) so far. Returns an empty `Vec` if the VM has
     /// not written anything; returns [`VmError::UnknownVm`] if `id`
     /// is not tracked. Used by tests / integration harnesses that
@@ -1313,7 +1324,7 @@ impl KvmHypervisor {
             .serial_output
             .lock()
             .map_err(|_| VmError::Backend("vm-kvm: serial output mutex poisoned".into()))?;
-        Ok(buf.clone())
+        Ok(buf.tail(usize::MAX))
     }
 
     /// Non-KVM build: returns [`VmError::Unsupported`].
@@ -1771,7 +1782,7 @@ impl KvmHypervisor {
             vm_fd,
             boot_plan,
             entry_point,
-            serial_output: Arc::new(Mutex::new(Vec::new())),
+            serial_output: Arc::new(Mutex::new(SerialBuffer::new(self.bounded_serial))),
             real_mode: false,
             vsock,
             net,
@@ -1823,7 +1834,7 @@ impl KvmHypervisor {
             vm_fd,
             boot_plan,
             entry_point: GuestAddress(0),
-            serial_output: Arc::new(Mutex::new(Vec::new())),
+            serial_output: Arc::new(Mutex::new(SerialBuffer::new(self.bounded_serial))),
             real_mode: true,
             // Real-mode flat binaries don't get virtio devices.
             vsock: None,
@@ -1955,11 +1966,7 @@ impl KvmHypervisor {
         let Ok(buf) = runtime.serial_output.lock() else {
             return Vec::new();
         };
-        if buf.len() <= max_bytes {
-            buf.clone()
-        } else {
-            buf[buf.len() - max_bytes..].to_vec()
-        }
+        buf.tail(max_bytes)
     }
 
     fn shutdown_runtime(thread: KvmVcpuThread, runtime: KvmVmRuntime, kick_signal: c_int) {
@@ -2176,7 +2183,7 @@ impl KvmHypervisor {
             vm_fd,
             boot_plan,
             entry_point: GuestAddress(0),
-            serial_output: Arc::new(Mutex::new(Vec::new())),
+            serial_output: Arc::new(Mutex::new(SerialBuffer::new(self.bounded_serial))),
             real_mode: false,
             vsock,
             net,
@@ -2607,7 +2614,7 @@ impl Hypervisor for KvmHypervisor {
                     // and the TRANSPORT_RESET delivery trail so we can
                     // tell apart "vCPU never ran" from "vCPU ran but
                     // the reset event / its IRQ did not land".
-                    let serial_tail = Self::drain_serial_tail(&runtime, 16 * 1024);
+                    let serial_tail = Self::drain_serial_tail(&runtime, SERIAL_TAIL_BYTES);
                     let vm_entries = thread.control.vm_entries.load(Ordering::Relaxed);
                     let last_exit_kind = thread.control.last_exit_kind.load(Ordering::Relaxed);
                     let established = runtime
@@ -2652,7 +2659,7 @@ impl Hypervisor for KvmHypervisor {
         if config.expect_fork_hook {
             if let (Some(backend), Some(fork_id)) = (&runtime.vsock, &fork_id) {
                 if let Err(e) = wait_for_fork_hook(backend, fork_id, config.fork_hook_timeout) {
-                    let serial_tail = Self::drain_serial_tail(&runtime, 16 * 1024);
+                    let serial_tail = Self::drain_serial_tail(&runtime, SERIAL_TAIL_BYTES);
                     Self::shutdown_runtime(thread, runtime, self.kick_signal);
                     return Err(VmError::Backend(format!(
                         "vm-kvm: fork-hook gate failed, restore aborted: {e}\n\
@@ -3137,7 +3144,7 @@ fn register_guest_memory(vm_fd: &VmFd, guest_mem: &GuestMemoryMmap) -> VmResult<
 #[cfg(feature = "kvm")]
 fn run_vcpu_loop(
     mut vcpu: VcpuFd,
-    serial_output: Arc<Mutex<Vec<u8>>>,
+    serial_output: Arc<Mutex<SerialBuffer>>,
     control: Arc<VcpuControl>,
     vsock: Option<VsockBackend>,
     net: Option<virtio_net_dev::NetBackend>,
@@ -3299,7 +3306,44 @@ fn pause_and_capture(vcpu: &VcpuFd, control: &VcpuControl, msr_indices: &[u32]) 
 }
 
 #[cfg(feature = "kvm")]
-fn handle_io_out(port: u16, data: &[u8], serial_output: &Arc<Mutex<Vec<u8>>>) -> VmResult<()> {
+const SERIAL_TAIL_BYTES: usize = 16 * 1024;
+
+#[cfg(feature = "kvm")]
+#[derive(Debug)]
+struct SerialBuffer {
+    bytes: std::collections::VecDeque<u8>,
+    bounded: bool,
+}
+
+#[cfg(feature = "kvm")]
+impl SerialBuffer {
+    fn new(bounded: bool) -> Self {
+        Self {
+            bytes: Default::default(),
+            bounded,
+        }
+    }
+
+    fn extend_from_slice(&mut self, data: &[u8]) {
+        let mut incoming = data;
+        if self.bounded {
+            incoming = &data[data.len().saturating_sub(SERIAL_TAIL_BYTES)..];
+            let excess = (self.bytes.len() + incoming.len()).saturating_sub(SERIAL_TAIL_BYTES);
+            self.bytes.drain(..excess);
+        }
+        self.bytes.extend(incoming.iter().copied());
+    }
+
+    fn tail(&self, limit: usize) -> Vec<u8> {
+        self.bytes
+            .range(self.bytes.len().saturating_sub(limit)..)
+            .copied()
+            .collect()
+    }
+}
+
+#[cfg(feature = "kvm")]
+fn handle_io_out(port: u16, data: &[u8], serial_output: &Arc<Mutex<SerialBuffer>>) -> VmResult<()> {
     if port == SERIAL_PORT_BASE {
         static SERIAL_STDERR: OnceLock<bool> = OnceLock::new();
         let serial_stderr = SERIAL_STDERR.get_or_init(|| {
@@ -3475,6 +3519,30 @@ const VSOCK_DEFAULT_BUF_ALLOC: u32 = 64 * 1024;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "kvm")]
+    #[test]
+    fn bounded_serial_wraps_without_changing_full_capture() {
+        let mut tail = SerialBuffer::new(true);
+        let mut full = SerialBuffer::new(false);
+        let data: Vec<u8> = (0..5 * SERIAL_TAIL_BYTES)
+            .map(|i| (i % 251) as u8)
+            .collect();
+        for chunk in data.chunks(7) {
+            tail.extend_from_slice(chunk);
+            full.extend_from_slice(chunk);
+        }
+        assert_eq!(
+            tail.tail(usize::MAX),
+            data[data.len() - SERIAL_TAIL_BYTES..]
+        );
+        assert_eq!(full.tail(usize::MAX), data);
+        assert_eq!(tail.tail(17), full.tail(17));
+        assert!(tail.tail(0).is_empty());
+        tail.extend_from_slice(&data);
+        assert_eq!(tail.tail(usize::MAX), full.tail(SERIAL_TAIL_BYTES));
+        assert!(tail.bytes.capacity() <= SERIAL_TAIL_BYTES);
+    }
 
     #[cfg(feature = "kvm")]
     #[test]
