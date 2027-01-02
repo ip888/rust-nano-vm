@@ -85,6 +85,16 @@ impl AuditLog {
         chain::Chain::inspect(root, rotate)
     }
 
+    /// Verify the entire local history, including any records following
+    /// a separately retained nonempty v1 checkpoint. Returns the current tip.
+    pub fn check_chain_from_tip(
+        root: &Path,
+        seq: u64,
+        digest: &str,
+    ) -> std::io::Result<(u64, String)> {
+        chain::Chain::verify_tip(root, seq, digest)
+    }
+
     /// Server entry point. Never fall back to legacy mode on a v1 error.
     pub fn configured() -> std::io::Result<Self> {
         let Some(root) = std::env::var_os("NANOVM_AUDIT_CHAIN_DIR") else {
