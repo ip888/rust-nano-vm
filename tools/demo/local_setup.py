@@ -34,7 +34,7 @@ def extract(package):
     raise ValueError("missing BusyBox payload")
 
 
-def setup(target: Path, package=None):
+def setup(target: Path, package=None, *, allow_download=True):
     if target.exists():
         check(hashlib.sha256(file_bytes(target, 4 * MIB)).hexdigest() == BUSYBOX,
               "existing guest/busybox differs. Use a fresh extraction")
@@ -42,6 +42,7 @@ def setup(target: Path, package=None):
     if package:
         blob = file_bytes(package, 4 * MIB)
     else:
+        check(allow_download, "Use setup --download to allow the pinned download")
         # Only this HTTPS origin. Do not follow package redirects.
         client = build_opener(NoRedirect(), HTTPSHandler(context=ssl.create_default_context()))
         with client.open("https://deb.debian.org/debian/pool/main/b/busybox/busybox-static_1.37.0-6+b9_amd64.deb",

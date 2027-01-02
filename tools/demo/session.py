@@ -118,8 +118,35 @@ def steps(args):
                 yield parse_step(line)
 
 
+class DeadlineExceeded(RuntimeError):
+    pass
+
+
+@contextlib.contextmanager
+def wall_limit(seconds):
+    """A private CLI operation runs on the Linux supervisor's main thread."""
+    def expired(*_):
+        raise DeadlineExceeded("Guest response timed out. Check the app readiness contract")
+    previous, _ = signal.getitimer(signal.ITIMER_REAL)
+    if previous and previous <= seconds:
+        yield
+        return
+    start = time.monotonic()
+    handler = signal.signal(signal.SIGALRM, expired)
+    try:
+        signal.setitimer(signal.ITIMER_REAL, seconds)
+        yield
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, handler)
+        if previous:
+            signal.setitimer(signal.ITIMER_REAL, max(0.000001, previous - (time.monotonic() - start)))
+
+
 class Session:
-    def __init__(self, api, cfg, sample, root, initial, gate=None):
+    def __init__(self, api, cfg, sample, root, initial, gate=None, events=None, private=False):
+        self.private = private
+        self.events = events or emit
         self.gate = gate
         self.api, self.cfg, self.sample = api, cfg, sample
         self.root, self.initial = root, initial
@@ -130,8 +157,9 @@ class Session:
 
     def ready(self, api, vm):
         if self.port:
-            data = wait(lambda: api(f"/vms/{vm}/ports/{self.port}", raw_http=True), 15,
-                        f"GET / on guest port {self.port} must return HTTP 200 within 15 seconds")
+            with wall_limit(15) if self.private else contextlib.nullcontext():
+                data = wait(lambda: api(f"/vms/{vm}/ports/{self.port}", raw_http=True), 15,
+                            f"GET / on guest port {self.port} must return HTTP 200 within 15 seconds")
         else:
             path = "/tmp/" + self.cfg["ready_file"]
             data = wait(lambda: read(api, vm, path), 15, f"worker must publish {path} within 15 seconds")
@@ -170,7 +198,7 @@ class Session:
             elapsed = now() - before
         finally:
             self.api(f"/vms/{vm}", "DELETE")
-        emit("snapshot", parent_ready_us=before-start, snapshot_us=elapsed)
+        self.events("snapshot", parent_ready_us=before-start, snapshot_us=elapsed)
 
     def worker(self, cancel):
         deadline = time.monotonic() + 45
@@ -326,6 +354,9 @@ def main():
 if __name__ == "__main__":
     signal.signal(signal.SIGTERM, signal.default_int_handler)
     signal.signal(signal.SIGHUP, signal.default_int_handler)
+    if sys.argv[1:2] == ["--app"]:
+        from simple import main as simple_main
+        sys.exit(simple_main(sys.argv[2:]))
     try:
         main()
     except Busy as exc:
