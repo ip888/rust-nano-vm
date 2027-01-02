@@ -12,7 +12,9 @@ refuses both modes together and refuses startup if verification fails.
 Each line contains version 1, sequence, previous digest, the original event
 and a digest. SHA-256 covers compact JSON encoding of the tuple
 `["nanovm-audit-v1", sequence, previous_digest, event]`. Sequence starts
-at one. The initial previous digest is 64 zeros. Replay verifies every
+at one. Local paths over 4096 bytes are replaced with `[oversized path]`
+and flagged with `path_truncated`. Invalid or oversized events are rejected
+before writing and do not disable subsequent valid appends. The initial previous digest is 64 zeros. Replay verifies every
 canonical line in contiguous numbered files, including terminated newlines,
 with a 64 KiB limit per line and a maximum of 4096 segments. Preserve
 original bytes and file modes. The chain starts at migration. Do not

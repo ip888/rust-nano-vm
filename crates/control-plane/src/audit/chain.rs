@@ -171,6 +171,9 @@ impl Chain {
             }
             None => return Err(io::Error::other("no audit segments")),
         };
+        // An earlier create may have been interrupted before directory sync.
+        file.sync_all()?;
+        lock.sync_all()?;
         Ok(Self {
             _lock: lock,
             file,
@@ -200,6 +203,7 @@ impl Chain {
             !self.failed,
             "audit appends stopped pending verified restart",
         )?;
+        let (next, bytes) = self.head.encode(event)?;
         self.failed = true;
         let meta = self.file.metadata()?;
         validate(&meta, false)?;
@@ -208,7 +212,6 @@ impl Chain {
             meta.len() == self.size && current.dev() == meta.dev() && current.ino() == meta.ino(),
             "active audit segment replaced or resized",
         )?;
-        let (next, bytes) = self.head.encode(event)?;
         self.file.write_all(&bytes)?;
         self.file.sync_data()?;
         self.head = next;
@@ -310,6 +313,19 @@ mod tests {
         fs::remove_file(path).unwrap();
         fs::write(root.join("legacy.jsonl"), b"{}\n").unwrap();
         assert!(Chain::open(root, true).is_err());
+    }
+
+    #[test]
+    fn rejected_input_does_not_disable_valid_appends() {
+        let dir = directory();
+        let mut chain = Chain::open(dir.path(), true).unwrap();
+        assert!(chain
+            .append(&json!({"field":"a".repeat(MAX_LINE)}))
+            .is_err());
+        assert!(chain.append(&json!(false)).is_err());
+        chain.append(&json!({"valid":true})).unwrap();
+        drop(chain);
+        assert_eq!(AuditLog::check_chain(dir.path(), false).unwrap().0, 1);
     }
 
     #[test]

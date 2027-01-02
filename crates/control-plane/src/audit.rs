@@ -192,10 +192,23 @@ impl AuditLog {
             crate::audit_sink::push(sender, record.clone());
         }
         if let Some(chain) = &self.chain {
+            let mut bounded;
+            let record = if record
+                .get("path")
+                .and_then(Value::as_str)
+                .is_some_and(|path| path.len() > 4096)
+            {
+                bounded = record.clone();
+                bounded["path"] = json!("[oversized path]");
+                bounded["path_truncated"] = json!(true);
+                &bounded
+            } else {
+                record
+            };
             match chain.lock() {
                 Ok(mut writer) => {
                     if let Err(err) = writer.append(record) {
-                        tracing::error!(%err, "v1 audit appends stopped, verify history before restart");
+                        tracing::error!(%err, "v1 audit record failed, verify local storage and history");
                     }
                 }
                 Err(_) => tracing::error!("v1 audit lock poisoned, verify history before restart"),
