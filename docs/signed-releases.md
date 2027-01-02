@@ -68,13 +68,11 @@ because they are produced at runtime from a customer's own payload
 and cannot be signed with a GitHub OIDC-issued key. Threat-model
 gap **G10** covers this case.
 
-The snapshot crate ships an opt-in HMAC-SHA256 signing scheme. When
-`NANOVM_SNAPSHOT_SIGNING_KEY` is set in the control-plane environment,
-every call to `SnapshotStore::put` signs the manifest over the
-canonical JSON plus the SHA-256 of the memory image, and every call
-to `SnapshotStore::get` verifies both in constant time. A signed
-snapshot cannot be swapped on disk; an unsigned snapshot cannot be
-loaded under a deployment that has opted in (fail-closed).
+A valid nonempty `NANOVM_SNAPSHOT_SIGNING_KEY` enables HMAC-SHA256.
+The store signs the canonical manifest including the SHA-256 digest of
+the memory image on put. Get verifies both and rejects missing signatures.
+An unset, empty or whitespace-only value disables enforcement. Invalid
+UTF-8, malformed base64 and short keys fail configuration.
 
 ### Generating a key
 
@@ -127,12 +125,15 @@ backing file, so step 2 is sufficient.
 
 ### What the HMAC scheme does and does not protect
 
-* Protects against a host-local attacker who can swap a backing
-  file, modify a manifest field, or truncate the memory image on
-  disk between put and get.
-* Does **not** bind the signer's identity — every replica that
-  holds the key can produce a valid signature. Treat the key like
-  a service credential, not a developer signing identity.
+* Verification detects changes to covered manifest fields or memory
+  bytes between put and get. Every replica with the key can sign.
+* KVM also reads `vm-config.json`, `vcpu0.json`, `machine.json` and,
+  where present, `network.json` and `vsock.json`. The HMAC excludes
+  these files. Keep the full directory private and immutable after
+  capture, including any hard-linked copies used for local restore.
+* Verification alone cannot detect replacement with another valid signed
+  snapshot or changes after verification. Record the intended durable
+  identity separately. Local adoption assigns a new runtime snapshot ID.
 * This check covers runtime data. Use the release checksums and container
   signature verification above for the software you install.
 

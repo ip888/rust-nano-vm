@@ -16,11 +16,9 @@
 //!   deployment that wants enforcement sets the env var once and both
 //!   sides pick it up.
 //! - **HMAC, not asymmetric.** The signing key is a shared secret held
-//!   by every control-plane replica. This stops a host-local-tampering
-//!   attacker without the key; it does not stop an attacker who can
-//!   read the key out of the process's memory or env, nor does it bind
-//!   the signer's identity. A keyless-cosign path is tracked as
-//!   follow-up.
+//!   by every control-plane replica. All key holders can sign. The
+//!   authenticated data excludes VM state sidecars. Protect the entire
+//!   snapshot directory and its parent through restore.
 //! - **Backward compatible.** The signature fields on
 //!   [`Manifest`](crate::Manifest) are `Option<...>` with serde
 //!   defaults, so manifests written by older versions parse unchanged.
@@ -97,7 +95,12 @@ pub struct ManifestSignature {
 pub fn env_key() -> Result<Option<Vec<u8>>, SnapshotError> {
     let raw = match env::var(SIGNING_KEY_ENV) {
         Ok(value) => value,
-        Err(_) => return Ok(None),
+        Err(env::VarError::NotPresent) => return Ok(None),
+        Err(env::VarError::NotUnicode(_)) => {
+            return Err(SnapshotError::Signing {
+                reason: format!("{SIGNING_KEY_ENV} must be UTF-8 base64"),
+            })
+        }
     };
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -461,10 +464,29 @@ mod tests {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn invalid_encoding_never_disables_signing_or_echoes_key_material() {
+        use std::os::unix::ffi::OsStrExt;
+        let _guard = env_lock();
+        let before = env::var_os(SIGNING_KEY_ENV);
+        env::set_var(
+            SIGNING_KEY_ENV,
+            std::ffi::OsStr::from_bytes(b"private-value-\xff"),
+        );
+        let result = env_key();
+        match before {
+            Some(v) => env::set_var(SIGNING_KEY_ENV, v),
+            None => env::remove_var(SIGNING_KEY_ENV),
+        }
+        assert!(matches!(result, Err(SnapshotError::Signing { reason })
+            if reason.contains(SIGNING_KEY_ENV) && !reason.contains("private-value")));
+    }
+
     #[test]
     fn env_key_rejects_short_key() {
         let _guard = env_lock();
-        let before = env::var(SIGNING_KEY_ENV).ok();
+        let before = env::var_os(SIGNING_KEY_ENV);
         env::set_var(SIGNING_KEY_ENV, B64.encode([0u8; 16]));
         let err = env_key().unwrap_err();
         assert!(matches!(err, SnapshotError::Signing { .. }));
@@ -477,7 +499,7 @@ mod tests {
     #[test]
     fn env_key_parses_valid_key() {
         let _guard = env_lock();
-        let before = env::var(SIGNING_KEY_ENV).ok();
+        let before = env::var_os(SIGNING_KEY_ENV);
         env::set_var(SIGNING_KEY_ENV, B64.encode([7u8; 32]));
         let key = env_key().unwrap().unwrap();
         assert_eq!(key, vec![7u8; 32]);
