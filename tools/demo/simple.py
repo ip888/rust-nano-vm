@@ -46,7 +46,7 @@ def parser():
     run = commands.add_parser("run", help="start the sample or an explicitly trusted app", allow_abbrev=False)
     run.add_argument("name", help="sample, or a local app name with --binary or --manifest")
     app = run.add_mutually_exclusive_group()
-    app.add_argument("--binary", type=Path, help="trusted static Linux amd64 HTTP executable")
+    app.add_argument("--binary", type=Path, help="trusted static Linux amd64 HTTP executable (ELF only). For JARs see LOCAL.md")
     app.add_argument("--manifest", type=Path, help="local app JSON. See LOCAL.md for the format")
     run.add_argument("--sha256", help="required digest of your executable")
     run.add_argument("--port", type=int, help="guest HTTP port with --binary (default 8080)")

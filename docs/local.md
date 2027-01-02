@@ -130,6 +130,13 @@ data only. Application correctness requires your own checks.
 
 ## Bring a trusted application
 
+The package accepts Linux amd64 ELF executables. It does not bundle a JVM,
+Python or Node.js. Passing a JAR or script as `--binary` or naming it as the
+manifest executable cannot start those runtimes. Try `./nanovm app run sample`
+after setup to check the host. For a JVM guest, follow the separate
+[Java Quickstart from source](https://github.com/ip888/rust-nano-vm/blob/main/docs/java-cold-start-quickstart.md)
+to build the guest image with its runtime and fork hook.
+
 ```bash
 ./nanovm local run --binary ./my-server --port 8080
 ./nanovm local session --manifest ./app.json

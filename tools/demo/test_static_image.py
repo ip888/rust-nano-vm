@@ -110,7 +110,11 @@ class StaticImage(unittest.TestCase):
                           (elf(machine=183), "ARM"), (elf(tag=3), "interpreter"),
                           (elf(tag=2), "dynamic"), (elf(kind=3), "ET_EXEC"),
                           (elf(entry=0), "entry point"), (elf()[:-1], "truncated"),
-                          (elf()[:70], "program headers"), (b"#!/bin/sh", "ELF")]:
+                          (elf()[:70], "program headers"), (b"#!/bin/sh", "Script.*ELF"),
+                          (b"#!/usr/bin/env python3", "app run sample"),
+                          (b"#!/usr/bin/env node", "static server"),
+                          (b"PK\x03\x04", "JAR.*source Quickstart"),
+                          (b"PK\x05\x06", "ZIP.*ELF")]:
             with self.subTest(hint=hint), self.assertRaisesRegex(ValueError, hint):
                 image.static_elf(bad)
 
