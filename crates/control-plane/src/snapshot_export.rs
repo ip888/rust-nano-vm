@@ -20,22 +20,6 @@ use crate::auth::{require_role, OrgId, Role};
 use crate::error::ApiError;
 use crate::routes::AppState;
 
-struct ImportDirGuard(std::path::PathBuf);
-
-impl Drop for ImportDirGuard {
-    fn drop(&mut self) {
-        if let Err(error) = std::fs::remove_dir_all(&self.0) {
-            if error.kind() != std::io::ErrorKind::NotFound {
-                tracing::warn!(
-                    path = %self.0.display(),
-                    %error,
-                    "could not clean interrupted snapshot import"
-                );
-            }
-        }
-    }
-}
-
 /// Request body for `POST /v1/snapshots/:id/export`. Empty body
 /// (`{}`) is fine — the response carries the URI the snapshot
 /// ended up at, derived from the configured store.
@@ -214,60 +198,30 @@ pub(crate) async fn import_snapshot(
     let store_uri = store.display();
     let display_uri = format!("{store_uri}/snap-{}", req.snapshot_id);
 
-    // Download into a per-request temp directory. We never reuse the
-    // path across calls so concurrent imports of the same store id
-    // don't race on the disk layout.
-    let pid = std::process::id();
-    let nonce = uniq_nonce();
-    let target_dir = std::env::temp_dir().join(format!(
-        "nanovm-snapshot-import-{}-{}-{}",
-        pid, req.snapshot_id, nonce
-    ));
-    let import_guard = ImportDirGuard(target_dir.clone());
-    let store_for_task = store.clone();
-    let target_for_task = target_dir.clone();
+    // The blocking task owns the stage until it finishes, including if
+    // the request is cancelled while a download or adoption is running.
     let src_snap_id = req.snapshot_id;
-    let (download, import_guard) = tokio::task::spawn_blocking(move || {
-        let result = store_for_task.get(src_snap_id, &target_for_task);
-        (result, import_guard)
+    let download = tokio::task::spawn_blocking(move || {
+        crate::snapshot_stage::download(store.as_ref(), src_snap_id)
     })
     .await
     .map_err(|e| ApiError::InternalDyn(format!("import task panicked: {e}")))?;
-    download.map_err(|e| store_err_to_api(e, &display_uri))?;
+    let import_guard = download.map_err(|e| store_err_to_api(e, &display_uri))?;
 
-    let hv = state.hypervisor().clone();
-    let target_dir_for_adopt = target_dir.clone();
-    let (adopted, import_guard) = tokio::task::spawn_blocking(move || {
-        let result = hv.snapshot_adopt(&target_dir_for_adopt);
-        (result, import_guard)
+    let local_id = crate::snapshot_stage::adopt(state, import_guard, move |state, local_id| {
+        state
+            .ownership()
+            .try_record_snapshot(local_id, &org)
+            .map_err(|error| ApiError::InternalDyn(format!("snapshot ownership: {error}")))?;
+        if let Some(recovery) = state.recovery_store() {
+            recovery
+                .record_durable_snapshot(local_id, SnapshotId(src_snap_id), &org)
+                .map_err(|error| ApiError::InternalDyn(error.to_string()))?;
+        }
+        Ok(())
     })
     .await
-    .map_err(|e| ApiError::InternalDyn(format!("adopt task panicked: {e}")))?;
-    let local_id = adopted.map_err(ApiError::from)?;
-
-    // Record ownership so the importing org sees the snapshot in
-    // `/v1/snapshots` lists and can `restore` / `fork` / `delete` it.
-    // Without this the adopted snapshot lands in the default-org
-    // bucket and isn't reachable from a non-operator caller.
-    state.ownership().record_snapshot(local_id, org.clone());
-    if let Some(recovery) = state.recovery_store() {
-        if let Err(error) =
-            recovery.record_durable_snapshot(local_id, SnapshotId(src_snap_id), &org)
-        {
-            return Err(match state.hypervisor().delete_snapshot(local_id) {
-                Ok(()) => {
-                    state.ownership().forget_snapshot(local_id);
-                    ApiError::InternalDyn(error.to_string())
-                }
-                Err(rollback) => ApiError::InternalDyn(format!(
-                    "recovery journal write failed: {error}; imported snapshot cleanup also \
-                     failed: {rollback}"
-                )),
-            });
-        }
-    }
-
-    drop(import_guard);
+    .map_err(|e| ApiError::InternalDyn(format!("adopt task panicked: {e}")))??;
 
     Ok((
         StatusCode::CREATED,
@@ -305,14 +259,4 @@ fn store_err_to_api(err: snapshot::StoreError, uri: &str) -> ApiError {
         // better classification matters.
         other => ApiError::InternalDyn(format!("snapshot store: {other}")),
     }
-}
-
-/// Cheap process-local id source for the import temp-dir name.
-/// Doesn't need to be cryptographically unique — collisions only
-/// matter within a single process, and any in-flight import already
-/// holds its own temp dir for the duration.
-fn uniq_nonce() -> u64 {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static N: AtomicU64 = AtomicU64::new(0);
-    N.fetch_add(1, Ordering::Relaxed)
 }

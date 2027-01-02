@@ -22,6 +22,7 @@ name = "nanovm-audit"
 path = "src/bin/audit.rs"
 
 [dependencies]
+tempfile = "3"
 vm-core = { workspace = true, features = ["serde"] }
 vm-mock.workspace = true
 # Process-fleet Hypervisor backend, gated by NANOVM_BACKEND=fleet
@@ -123,7 +124,6 @@ base64.workspace = true
 http-body-util.workspace = true
 tower = { workspace = true, features = ["util"] }
 reqwest.workspace = true
-tempfile = "3"
 
 [lints]
 workspace = true
