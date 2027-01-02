@@ -789,10 +789,16 @@ fn rpc_oneshot(
         backend.wait_for_event(tick, remaining.min(Duration::from_millis(250)));
     };
 
-    static NEXT_RPC: AtomicU64 = AtomicU64::new(2);
-    let id = NEXT_RPC
-        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
-        .map_err(|_| transport(VmError::Backend("RPC request ID exhausted".into())))?;
+    // Reserve 1 for exec. Allocate across backends without holding this
+    // lock over a send, receive or wait. Keep the workspace's Rust 1.94 floor.
+    static NEXT_RPC: Mutex<u64> = Mutex::new(1);
+    let id = {
+        let mut last = NEXT_RPC.lock().unwrap_or_else(|poison| poison.into_inner());
+        *last = last
+            .checked_add(1)
+            .ok_or_else(|| transport(VmError::Backend("RPC request ID exhausted".into())))?;
+        *last
+    };
     let request = proto::Request {
         version: proto::PROTOCOL_VERSION,
         id: proto::RequestId(id),
