@@ -8,6 +8,9 @@
 //! {"ts":"2026-06-22T00:00:00.123Z","method":"POST","path":"/v1/vms","status":201,"token":"tok-abcd-12"}
 //! ```
 //!
+//! A separate opt-in v1 directory verifies history on restart. The
+//! following format and rotation notes apply to legacy JSONL only.
+//!
 //! Properties:
 //!
 //! - **The raw bearer never appears.** The `token` field carries
@@ -28,6 +31,8 @@
 //!   losing every request after the disk fills.
 //! - **Rotation pattern.** The binary keeps an append handle. Rotate via
 //!   `logrotate` with `copytruncate` so the inode stays stable.
+
+mod chain;
 
 use std::fs::{File, OpenOptions};
 use std::io::Write;
@@ -58,12 +63,39 @@ use crate::time::rfc3339_now;
 #[derive(Clone, Debug, Default)]
 pub struct AuditLog {
     inner: Option<Arc<Mutex<File>>>,
+    chain: Option<Arc<Mutex<chain::Chain>>>,
     path: Option<PathBuf>,
     #[cfg(feature = "audit-sink")]
     sink_tx: Option<tokio::sync::mpsc::Sender<Value>>,
 }
 
 impl AuditLog {
+    /// Verify the complete history before opening an exclusive v1 writer.
+    pub fn open_chain(root: &Path) -> std::io::Result<Self> {
+        let chain = chain::Chain::open(root, true)?;
+        Ok(Self {
+            chain: Some(Arc::new(Mutex::new(chain))),
+            path: Some(root.to_path_buf()),
+            ..Self::default()
+        })
+    }
+
+    /// Offline check or stopped rotation. Returns the verified tip for external retention.
+    pub fn check_chain(root: &Path, rotate: bool) -> std::io::Result<(u64, String)> {
+        chain::Chain::inspect(root, rotate)
+    }
+
+    /// Server entry point. Never fall back to legacy mode on a v1 error.
+    pub fn configured() -> std::io::Result<Self> {
+        let Some(root) = std::env::var_os("NANOVM_AUDIT_CHAIN_DIR") else {
+            return Ok(Self::from_env());
+        };
+        if root.is_empty() || std::env::var_os("NANOVM_AUDIT_LOG").is_some() {
+            return Err(std::io::Error::other("choose exactly one audit log format"));
+        }
+        Self::open_chain(Path::new(&root))
+    }
+
     /// Disabled appender. `append` is a no-op.
     pub fn disabled() -> Self {
         Self::default()
@@ -86,6 +118,7 @@ impl AuditLog {
             .open(&path)?;
         Ok(Self {
             inner: Some(Arc::new(Mutex::new(file))),
+            chain: None,
             path: Some(path),
             #[cfg(feature = "audit-sink")]
             sink_tx: None,
@@ -137,7 +170,7 @@ impl AuditLog {
         if self.sink_tx.is_some() {
             return false;
         }
-        self.inner.is_none()
+        self.inner.is_none() && self.chain.is_none()
     }
 
     /// Filesystem path the appender writes to, if any.
@@ -157,6 +190,16 @@ impl AuditLog {
         #[cfg(feature = "audit-sink")]
         if let Some(sender) = &self.sink_tx {
             crate::audit_sink::push(sender, record.clone());
+        }
+        if let Some(chain) = &self.chain {
+            match chain.lock() {
+                Ok(mut writer) => {
+                    if let Err(err) = writer.append(record) {
+                        tracing::error!(%err, "v1 audit appends stopped, verify history before restart");
+                    }
+                }
+                Err(_) => tracing::error!("v1 audit lock poisoned, verify history before restart"),
+            }
         }
         if let Some(file) = &self.inner {
             let mut line = match serde_json::to_vec(record) {

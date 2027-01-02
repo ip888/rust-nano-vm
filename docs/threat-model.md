@@ -774,10 +774,12 @@ block; "Low" is hygiene.
   limiter for fleet-wide enforcement. Excess requests receive HTTP 429,
   `admin_rate_limited` and a `Retry-After` delay in seconds.
   Rejections still generate audit events. Size the audit sink separately.
-- **G14 — The audit log is append-only to a local file but has no
-  hash-chain.** A local root can rewrite history. Streaming to the
-  configured HTTP sink (already supported) in parallel closes this
-  for the honest-sink-operator case.
+- **G14 — Local history can be rewritten or removed.** The default
+  JSONL log is unchained. [Opt-in v1 segments](audit-chain.md) verify
+  local consistency on restart and sync each record. A trusted external
+  checkpoint is needed to establish continuity. A privileged operator
+  can rewrite local history. Both local recording and remote delivery
+  can fail independently of a successful mutation.
 - **G16 — RBAC floor is implicit.**
   _Status: **RESOLVED** by [PR #351](https://github.com/ip888/rust-nano-vm/pull/351) (merged 2026-12-23)._
   `require_role` is called on the

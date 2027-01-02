@@ -212,7 +212,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         );
     }
 
-    let audit = AuditLog::from_env();
+    let audit = AuditLog::configured()?;
     if let Some(path) = audit.path() {
         info!(path = %path.display(), "audit log appender enabled");
     } else if std::env::var("NANOVM_AUDIT_LOG").is_ok_and(|v| !v.trim().is_empty()) {
