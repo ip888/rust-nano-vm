@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import re
 import secrets
+import select
 import shutil
 import signal
 import socket
@@ -173,6 +174,57 @@ class Resident:
         self.state.update(reserved=self.s.gate.used, count=len(self.live))
         save(self.folder, self.state)
 
+    def resize(self, conn, target, timeout):
+        """Serialize changes, hold each real guest and roll back failed additions."""
+        require(type(target) is int and (target in (1, 2) or 4 <= target <= 65536)
+                and type(timeout) is int and 1 <= timeout <= 300, "Invalid scale request")
+        end = time.monotonic() + timeout
+
+        def check_client():
+            if time.monotonic() >= end or select.select([conn], [], [], 0)[0]:
+                raise TimeoutError("Scale cancelled")
+
+        current = len(self.live)
+        before = self.status()
+        if current == target:
+            return 0, before
+        try:
+            if target > 4:
+                raise Busy(dict(reason="workers", status="BUSY", maximum=4, retryable=False))
+            if target > current:
+                state = self.s.gate.additional("local", target-current)
+                if state["available_slots"] < target-current:
+                    raise Busy(state)
+                session.doctor(self.s.root, self.s.cfg["memory_mib"], target)
+                # Publish a conservative claim even if the CLI disappears
+                # and releases the package command lock during restore.
+                self.state["reserved"] = self.s.gate.used + (target-current)*state["next_mib"]
+                save(self.folder, self.state)
+                while len(self.live) < target:
+                    check_client()
+                    self.add()
+                result = self.status()
+                check_client()
+            else:
+                check_client()
+                while len(self.live) > target:
+                    self.remove()
+                result = self.status()
+            return 0, result
+        except Exception as exc:
+            while len(self.live) > current:
+                self.remove()
+            code, info = failure(exc)
+            actual = self.status()
+            info.update(app=actual["app"], session=actual["session"], requested=target,
+                        admitted=actual["admitted"], ready=actual["ready"], pending=0,
+                        failed=0 if code == 75 else max(0, target-actual["ready"]))
+            info["message"] = (f"{target} requested, {actual['ready']} admitted and ready. "
+                               + info["message"])
+            return code, info
+        finally:
+            self.persist()
+
     def serve(self, first):
         self.s.events = lambda _, **kw: self.timing.update(kw)
         with self.s.reserve(threading.Event()):
@@ -204,9 +256,12 @@ class Resident:
                     req = receive(conn)
                     if req == "stop":
                         return conn
-                    require(req == "status", "Unknown session command")
                     try:
-                        reply = (0, self.status())
+                        if isinstance(req, dict) and set(req) == {"instances", "timeout"}:
+                            reply = self.resize(conn, req["instances"], req["timeout"])
+                        else:
+                            require(req == "status", "Unknown session command")
+                            reply = (0, self.status())
                     except Exception as exc:
                         code, details = failure(exc)
                         details.update(app=self.folder.name, ready=0, failed=len(self.live),
@@ -324,6 +379,7 @@ def one(args, name, transaction, progress):
             if args.action == "run":
                 progress("Preparing a private guest and checking its first result…")
                 return launch(folder, fd, transaction, args)
+            require(args.action != "scale", f"{name} is stopped. Run it before scaling")
             return 0, inactive(name)
         require(state, "App is starting or stopping. Try status again")
         if args.action == "run":
@@ -334,6 +390,9 @@ def one(args, name, transaction, progress):
                         and args.budget_mib == state["budget"]
                         and (args.name == "sample" or args.warm_seed) == state["sample"],
                         "This name already has different inputs. Stop it or choose another name")
+        if args.action == "scale":
+            progress(f"Checking capacity and resizing {name} to {args.instances}…")
+            return talk(folder, dict(instances=args.instances, timeout=args.timeout), args.timeout)
         return talk(folder, "stop" if args.action == "stop" else "status", args.timeout)
 
 

@@ -23,6 +23,7 @@ ROOT = session.ROOT
 EXAMPLES = """From a verified Linux x86-64 package:
   ./nanovm app setup --download
   ./nanovm app run sample
+  ./nanovm app scale sample --instances 2
   ./nanovm app status
   ./nanovm app stop sample
   ./nanovm app run web --manifest web.json --sha256 ELF_SHA256 --allow-loopback --once
@@ -60,7 +61,10 @@ def parser():
     status.add_argument("name", nargs="?")
     stop = commands.add_parser("stop", help="stop one local app and remove its saved state", allow_abbrev=False)
     stop.add_argument("name")
-    for cmd in (install, run, status, stop):
+    scale = commands.add_parser("scale", help="resize a running app using its saved warm state", allow_abbrev=False)
+    scale.add_argument("name")
+    scale.add_argument("--instances", type=int, required=True, help="total desired guests (1, 2 or 4)")
+    for cmd in (install, run, status, stop, scale):
         cmd.add_argument("--timeout", type=int, default=90, help="command deadline in seconds (1 to 300)")
         cmd.add_argument("--json", action="store_true", help="one JSON result on stdout")
         cmd.add_argument("--non-interactive", action="store_true", help="never prompt (default)")
@@ -89,6 +93,9 @@ def verify():
 def validate(args):
     require(re.fullmatch("[a-z][a-z0-9-]{0,31}", args.name),
             "Choose a short name starting with a lowercase letter. Use letters, digits and hyphens")
+    if args.action == "scale":
+        require(args.instances in (1, 2) or 4 <= args.instances <= 65536,
+                "Choose 1, 2 or 4 instances. Use stop to remove all guests")
     if args.action != "run":
         return
     if args.name == "sample":
@@ -179,7 +186,7 @@ def failure(exc):
         reason = s["reason"]
         advice = {"ram": "Free memory", "disk": "Free disk space", "pressure": "Wait for host pressure to settle",
                   "workers": "Choose fewer instances", "budget": "Use fewer instances or a larger memory budget"}
-        return 75, dict(event="capacity", capacity=s, reason=reason,
+        return 75, dict(event="capacity", capacity=s, requested=1, admitted=0, ready=0, reason=reason,
                         message=f"{advice.get(reason, 'Wait for capacity')} and try again.")
     if isinstance(exc, KeyboardInterrupt):
         return 130, dict(event="cancelled", message="Interrupted. Check app status before retrying.")
