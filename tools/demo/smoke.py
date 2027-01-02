@@ -286,7 +286,11 @@ def _run_private(args, memory, kind, exercise, initial_oom, external, templates,
             print(f"{time.monotonic()-start:.3f}s {method} {path} {response.status}", flush=True)
             if "/ports/" in path:
                 require(response.status == 200, "expected HTTP 200")
-            raw = response.read()
+            if raw_http and private:
+                raw = response.read(4097)
+                require(len(raw) <= 4096, "readiness response exceeds 4096 bytes")
+            else:
+                raw = response.read()
             if raw_http:
                 return raw
             return json.loads(raw) if raw else None

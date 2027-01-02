@@ -35,6 +35,12 @@ class SimpleTests(unittest.TestCase):
                 simple.install(args, Path("."))
             setup.assert_not_called()
 
+    def test_no_implicit_download_on_disappearing_tool(self):
+        with tempfile.TemporaryDirectory() as d, patch("local_setup.build_opener") as download:
+            with self.assertRaisesRegex(ValueError, "download"):
+                simple.session.setup(Path(d)/"gone", allow_download=False)
+            download.assert_not_called()
+
     def test_safe_output(self):
         row = {"ready": "private", "http": 200}
         out = simple.proof(row)

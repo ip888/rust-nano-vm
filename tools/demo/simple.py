@@ -50,6 +50,8 @@ def parser():
     run.add_argument("--runtime-dir", type=Path, help="verified local glibc runtime")
     run.add_argument("--oci-layout", type=Path, help="local OCI layout for a manifest")
     run.add_argument("--oci-digest", help="pinned sha256:... OCI manifest digest")
+    run.add_argument("--warm-seed", action="store_true", help="check the exact bundled worker protocol for a trusted file manifest")
+    run.add_argument("--allow-loopback", action="store_true", help="allow a temporary loopback TCP proxy for a trusted HTTP guest")
     run.add_argument("--once", action="store_true", required=True, help="verify one result and stop")
     run.add_argument("--budget-mib", type=int, help="memory budget including worker overhead")
     for cmd in (install, run):
@@ -105,7 +107,7 @@ def install(args, root):
     installed = session.BUSYBOX.exists()
     require(installed or args.package or args.download,
             "Allow the pinned download with setup --download or use setup --package PATH")
-    session.setup(session.BUSYBOX, args.package)
+    session.setup(session.BUSYBOX, args.package, allow_download=args.download)
     return dict(event="setup", installed=not installed, verified=True, cpus=cpus,
                 host=state["host"], message="Ready. Run ./nanovm app run sample --once")
 
@@ -117,6 +119,10 @@ def prepare(args, root):
             "BusyBox checksum mismatch. Extract a fresh package")
     initial = oom_count()
     cfg = session.prepare(args, root)
+    require(not cfg.get("guest_port") or args.allow_loopback,
+            "HTTP needs an ephemeral host port accessible to other local users. Use --allow-loopback on a private host")
+    require(not args.warm_seed or cfg.get("ready_file") == "ready",
+            "--warm-seed requires the WarmSeed file protocol")
     memory = cfg["memory_mib"]
     cpus = session.admission_width(len(os.sched_getaffinity(0)))
     budget = args.budget_mib if args.budget_mib is not None else cpus * (memory+64)
@@ -143,7 +149,7 @@ def once(args, root, progress):
     cfg, initial, gate, config = prepare(args, root)
     result = {}
     def control(api, app, memory):
-        s = session.Session(api, cfg, args.name == "sample", root, initial, gate,
+        s = session.Session(api, cfg, args.name == "sample" or args.warm_seed, root, initial, gate,
                             lambda event, **fields: result.update(fields))
         progress("Starting the app and saving its warm state…")
         cancel = threading.Event()
