@@ -1863,34 +1863,37 @@ impl KvmHypervisor {
                 runtime.entry_point,
             )?;
         }
-        Ok(self.spawn_vcpu_thread(id, vcpu, runtime))
+        self.spawn_vcpu_thread(id, vcpu, runtime)
     }
 
     /// Spawn the vCPU run loop for an already-created-and-configured `vcpu`
     /// (boot-configured or snapshot-restored). Wires up the stop/pause
     /// control channel, the serial sink, the vsock backend, and the MSR
     /// index list the pause path captures.
-    fn spawn_vcpu_thread(&self, id: VmId, vcpu: VcpuFd, runtime: &KvmVmRuntime) -> KvmVcpuThread {
+    fn spawn_vcpu_thread(
+        &self,
+        id: VmId,
+        vcpu: VcpuFd,
+        runtime: &KvmVmRuntime,
+    ) -> VmResult<KvmVcpuThread> {
         let control = Arc::new(VcpuControl::default());
         let control_for_thread = Arc::clone(&control);
         let serial_output = Arc::clone(&runtime.serial_output);
         let vsock = runtime.vsock.clone();
         let net = runtime.net.clone();
         let msr_indices = Arc::clone(&self.msr_indices);
-        let handle = thread::Builder::new()
-            .name(format!("kvm-vcpu-{}", id.0))
-            .spawn(move || {
-                run_vcpu_loop(
-                    vcpu,
-                    serial_output,
-                    control_for_thread,
-                    vsock,
-                    net,
-                    msr_indices,
-                )
-            })
-            .expect("spawn vCPU thread");
-        KvmVcpuThread { control, handle }
+        let handle = spawn_worker(id, move || {
+            run_vcpu_loop(
+                vcpu,
+                serial_output,
+                control_for_thread,
+                vsock,
+                net,
+                msr_indices,
+            )
+        })
+        .map_err(|e| VmError::Backend(format!("spawn vCPU thread for {id}: {e}")))?;
+        Ok(KvmVcpuThread { control, handle })
     }
 
     fn reap_finished_vcpus(inner: &mut Inner) -> VmResult<()> {
@@ -2238,7 +2241,17 @@ impl Hypervisor for KvmHypervisor {
                 })
             }
         }
-        vm.vcpu = Some(self.spawn_vcpu(id, &vm.runtime)?);
+        vm.vcpu = match self.spawn_vcpu(id, &vm.runtime) {
+            Ok(thread) => Some(thread),
+            Err(error) => {
+                // Even a failed launch can have created vCPU 0. Rebuild the
+                // machine on retry and release any bound host ports now.
+                vm.state = VmState::Stopped;
+                Self::release_port_proxies(vm);
+                vm.last_run_error = Some(error.to_string());
+                return Err(error);
+            }
+        };
         vm.state = VmState::Running;
         Ok(())
     }
@@ -2588,7 +2601,7 @@ impl Hypervisor for KvmHypervisor {
         // no running guest. NotifyFork and WaitForForkHookDone share this id.
         let fork_id = runtime.vsock.as_ref().map(|_| new_fork_id()).transpose()?;
         let id = VmId::next();
-        let thread = self.spawn_vcpu_thread(id, vcpu, &runtime);
+        let thread = self.spawn_vcpu_thread(id, vcpu, &runtime)?;
         timing.mark("vcpu_spawned");
         // G4 post-fork entropy and fork-id announcement, after the
         // vCPU thread is spawned so the guest-agent has a chance to
@@ -2705,7 +2718,13 @@ impl Hypervisor for KvmHypervisor {
             }
         }
         let endpoints = Self::runtime_endpoints(&runtime);
-        let mut inner = self.lock_inner()?;
+        let mut inner = match self.lock_inner() {
+            Ok(inner) => inner,
+            Err(error) => {
+                Self::shutdown_runtime(thread, runtime, self.kick_signal);
+                return Err(error);
+            }
+        };
         inner.vms.insert(
             id,
             KvmVm {
@@ -3141,6 +3160,25 @@ fn register_guest_memory(vm_fd: &VmFd, guest_mem: &GuestMemoryMmap) -> VmResult<
     Ok(())
 }
 
+#[cfg(all(test, feature = "kvm"))]
+thread_local! {
+    static FAIL_NEXT_SPAWN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(feature = "kvm")]
+fn spawn_worker(
+    id: VmId,
+    run: impl FnOnce() -> VmResult<()> + Send + 'static,
+) -> std::io::Result<JoinHandle<VmResult<()>>> {
+    #[cfg(test)]
+    if FAIL_NEXT_SPAWN.replace(false) {
+        return Err(std::io::ErrorKind::WouldBlock.into());
+    }
+    thread::Builder::new()
+        .name(format!("kvm-vcpu-{}", id.0))
+        .spawn(run)
+}
+
 #[cfg(feature = "kvm")]
 fn run_vcpu_loop(
     mut vcpu: VcpuFd,
@@ -3519,6 +3557,35 @@ const VSOCK_DEFAULT_BUF_ALLOC: u32 = 64 * 1024;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "kvm")]
+    #[test]
+    #[ignore = "requires /dev/kvm"]
+    fn failed_spawn_allows_retry_and_preserves_sibling() {
+        let hv = KvmHypervisor::new().unwrap();
+        let cfg = VmConfig {
+            vcpus: 1,
+            memory_mib: 4,
+            flat_binary: Some(vec![0xeb, 0xfe]), // jmp to self
+            ..VmConfig::default()
+        };
+        let sibling = hv.create_vm(&cfg).unwrap().id;
+        let id = hv.create_vm(&cfg).unwrap().id;
+        hv.start(sibling).unwrap();
+        FAIL_NEXT_SPAWN.set(true);
+        let error = hv.start(id).unwrap_err();
+        assert!(matches!(&error, VmError::Backend(msg) if msg.contains("spawn vCPU thread")));
+        assert_eq!(hv.state(id).unwrap(), VmState::Stopped);
+        assert_eq!(hv.last_run_error(id).unwrap(), Some(error.to_string()));
+        assert_eq!(hv.state(sibling).unwrap(), VmState::Running);
+        hv.start(id).unwrap();
+        assert_eq!(hv.state(id).unwrap(), VmState::Running);
+        assert_eq!(hv.last_run_error(id).unwrap(), None);
+        hv.destroy(id).unwrap();
+        assert_eq!(hv.state(sibling).unwrap(), VmState::Running);
+        hv.destroy(sibling).unwrap();
+        assert!(hv.lock_inner().unwrap().vms.is_empty());
+    }
 
     #[cfg(feature = "kvm")]
     #[test]
