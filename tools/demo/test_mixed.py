@@ -61,6 +61,40 @@ class MixedWork(unittest.TestCase):
         with patch("mixed.headroom"), patch("mixed.oom_count", return_value=0), patch("mixed.sync_clock"):
             return fleet.invoke(GO, 1, time.monotonic()+2, threading.Event())
 
+    def test_typed_transport_error_after_submit_does_not_replay(self):
+        calls = []
+
+        def api(path, method="GET", body=None, **kwargs):
+            calls.append(path)
+            if path == "/snapshots/8/fork":
+                return {"vm": {"id": 12}}
+            if path == "/vms":
+                return {"vms": [{"id": 12, "state": "running"}]}
+            if path.endswith("/fork_id") or "fork-ack" in path:
+                return {"content": list(b"fresh")}
+            if path.endswith("/files"):
+                return {"bytes": len(body["content"])}
+            if path.endswith("/exec"):
+                return {"exit_code": 0}
+            if method == "DELETE":
+                return
+            self.assertIn("out1", path)
+            self.assertIn("probe_v1=true", path)
+            self.assertLessEqual(kwargs["timeout"], 2)
+            raise HTTPError(path, 502, "guest transport", {}, io.BytesIO(b"{}"))
+
+        fleet = Fleet(api, SimpleNamespace(output=None, workers=1), 0)
+        fleet.snapshots = {"rust": 8}
+        fleet.start = 0
+        with patch("mixed.headroom"), patch("mixed.oom_count", return_value=0), \
+                patch("mixed.sync_clock"), patch("mixed.probe", return_value=dict(ROW, count=0)), \
+                self.assertRaises(HTTPError) as failure:
+            fleet.invoke(dict(GO, template="rust"), 1, time.monotonic()+2, threading.Event())
+        failure.exception.close()
+        self.assertEqual(sum("out1" in path for path in calls), 1)
+        self.assertEqual(calls[-1], "/vms/12")
+        self.assertEqual(fleet.active, 0)
+
     def test_quota_backoff_is_shared_and_cancellable(self):
         fleet = Fleet(None, None, 0)
         fleet.snapshots["go"] = 6

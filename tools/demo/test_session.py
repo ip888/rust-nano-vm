@@ -5,6 +5,8 @@ from pathlib import Path
 import ssl
 import tempfile
 import unittest
+from urllib.error import HTTPError
+from urllib.parse import parse_qs, urlsplit
 from unittest.mock import patch
 
 import local_setup
@@ -91,6 +93,28 @@ class LocalTests(unittest.TestCase):
             session.run(session.parser().parse_args(["run"]), Path("/tmp"))
         self.assertNotIn("server.log", str(caught.exception))
 
+    def test_worker_io_error_stops_before_snapshot(self):
+        calls = []
+
+        def api(path, method="GET", body=None, **kwargs):
+            calls.append(path)
+            if path == "/vms":
+                return {"id": 8}
+            if "/files?" in path:
+                self.assertIn("probe_v1=true", path)
+                if len(calls) > 3:
+                    self.fail("retried a genuine failure")
+                raise HTTPError(path, 500, "I/O failure", {}, io.BytesIO(b"{}"))
+
+        s = session.Session(api, {"memory_mib": 192, "ready_file": "ready"}, False, None, 0)
+        with patch("session.headroom"), patch("session.oom_count", return_value=0), \
+                patch("session.sync_clock"), self.assertRaises(HTTPError) as caught:
+            s.capture()
+        caught.exception.close()
+        self.assertEqual(len(calls), 4)
+        self.assertEqual(calls[-1], "/vms/8")
+        self.assertIsNone(s.snapshot)
+
     def test_automatic_session(self):
         events = []
         deleted = []
@@ -109,9 +133,14 @@ class LocalTests(unittest.TestCase):
             if path.startswith("/vms/5/files?"):
                 contents = {"fork_id": "unique", "fork-ack": "unique", "ready": json.dumps(row),
                             "out1": json.dumps(dict(row, count=1, nonce="c"*32))}
-                return {"content": contents[path.split("/")[-1]].encode()}
+                query = parse_qs(urlsplit(path).query)
+                file = Path(query["path"][0]).name
+                if file != "fork_id":
+                    self.assertEqual(query["probe_v1"], ["true"])
+                    self.assertIsNotNone(kw["cancel"])
+                return {"content": list(contents[file].encode())}
             if path.startswith("/vms/1/files?"):
-                return {"content": json.dumps(row).encode()}
+                return {"content": list(json.dumps(row).encode())}
             if path == "/vms":
                 return {"id": 1} if method == "POST" else {"vms": []}
             if path == "/snapshots":
