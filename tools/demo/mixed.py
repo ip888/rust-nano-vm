@@ -15,7 +15,7 @@ from urllib.error import HTTPError
 from admission import Admission, Busy, Host, worker_peak
 from binary import check_row, now, wait
 from mixed_queue import Retryable, execute, load_jobs
-from recovery import read
+from recovery import read, wait_file
 from smoke import digest, headroom, oom_count, require, run_private, sync_clock
 from static_image import pack
 
@@ -87,10 +87,11 @@ def catalogue(row, lang):
 
 
 def probe(api, vm, lang, deadline, cancel):
+    if lang == "rust":
+        return json.loads(wait_file(api, vm, "/tmp/ready", remaining(deadline, cancel), cancel))
+
     def ready():
         remaining(deadline, cancel)
-        if lang == "rust":
-            return json.loads(read(api, vm, "/tmp/ready"))
         return api(f"/vms/{vm}/ports/8080")
     row = wait(ready, remaining(deadline, cancel))
     if lang in ("python", "node"):
@@ -173,7 +174,7 @@ class Fleet:
                 "program": "/nanovm/busybox", "args": ["mv", "/tmp/input", "/tmp/document1"],
                 "timeout_ms": 3000})
             require(r["exit_code"] == 0, "document submission failed")
-            return json.loads(wait(lambda: read(api, vm, "/tmp/out1"), remaining(deadline, cancel)))
+            return json.loads(wait_file(api, vm, "/tmp/out1", remaining(deadline, cancel), cancel))
         # This GET increments a counter. Do not poll it for a work result.
         return catalogue(api(f"/vms/{vm}/ports/8080"), lang)
 
@@ -247,7 +248,9 @@ class Fleet:
         warm = lang in self.snapshots
 
         def api(*args, **kwargs):
-            return self.api(*args, timeout=remaining(deadline, cancel), **kwargs)
+            budget = remaining(deadline, cancel)
+            timeout = min(kwargs.pop("timeout", budget), budget)
+            return self.api(*args, timeout=timeout, **kwargs)
 
         headroom(self.args.output, MIB[lang])
         require(oom_count() == self.initial, "host OOM")
@@ -274,7 +277,7 @@ class Fleet:
                     self.ids.add(identity)
             sync_clock(api, vm)
             if warm and lang == "rust":
-                ack = wait(lambda: read(api, vm, "/tmp/fork-ack"), remaining(deadline, cancel))
+                ack = wait_file(api, vm, "/tmp/fork-ack", remaining(deadline, cancel), cancel)
                 require(ack.strip() == identity, "wrong fork acknowledgment")
             row = probe(api, vm, lang, deadline, cancel)
             sample["ready_us"] = now()-start
@@ -283,7 +286,7 @@ class Fleet:
             except HTTPError as exc:
                 # A fresh VM replays only this synthetic, side-effect-free job.
                 # A teardown error replaces Retryable and prevents replay.
-                if exc.code in (502, 503, 504):
+                if lang != "rust" and exc.code in (502, 503, 504):
                     exc.close()
                     raise Retryable(job["id"]) from exc
                 raise

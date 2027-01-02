@@ -22,7 +22,7 @@ if __name__ == "__main__":
 from admission import Admission, Busy, Host, worker_peak
 from binary import check_no_ack, check_row, now, verify_app, wait
 from local_setup import setup
-from recovery import read
+from recovery import read, wait_file
 from smoke import headroom, oom_count, require, run_private, sync_clock
 from static_image import pack, pack_binary
 
@@ -149,14 +149,21 @@ class Session:
         self.ids, self.nonces = set(), set()
         self.lock = threading.Lock()
 
-    def ready(self, api, vm):
+    def file(self, vm, path, hint, deadline, cancel):
+        limit = min(15, deadline - time.monotonic()) if deadline is not None else 15
+        try:
+            return wait_file(self.api, vm, path, limit, cancel)
+        except TimeoutError as exc:
+            raise RuntimeError(hint) from exc
+
+    def ready(self, api, vm, deadline=None, cancel=None):
         if self.port:
             with wall_limit(15) if self.private else contextlib.nullcontext():
                 data = wait(lambda: api(f"/vms/{vm}/ports/{self.port}", raw_http=True), 15,
                             f"GET / on guest port {self.port} must return HTTP 200 within 15 seconds")
         else:
             path = "/tmp/" + self.cfg["ready_file"]
-            data = wait(lambda: read(api, vm, path), 15, f"worker must publish {path} within 15 seconds")
+            data = self.file(vm, path, f"worker must publish {path} within 15 seconds", deadline, cancel)
         require(len(data) <= 4096, "readiness response exceeds 4096 bytes")
         try:
             text = data.decode()
@@ -216,15 +223,15 @@ class Session:
                 self.ids.add(identity)
             sync_clock(api, vm)
             if self.cfg["fork_ack"]:
-                ack = wait(lambda: read(api, vm, "/tmp/fork-ack"), 15,
-                           "worker must write the fresh fork ID to /tmp/fork-ack within 15 seconds")
+                ack = self.file(vm, "/tmp/fork-ack", "worker must write a fresh fork ID to /tmp/fork-ack",
+                                deadline, cancel)
                 require(ack.strip() == identity, "wrong fork acknowledgment")
-            data = self.ready(api, vm)
+            data = self.ready(api, vm, deadline, cancel)
             ready = now()
             if self.sample:
                 api(f"/vms/{vm}/files", "POST", {"path": "/tmp/job1", "content": [1], "mode": 0o644})
-                row = json.loads(wait(lambda: read(api, vm, "/tmp/out1"), 15,
-                                      "sample did not publish /tmp/out1. Verify the release checksums"))
+                row = json.loads(self.file(vm, "/tmp/out1", "sample did not publish /tmp/out1. "
+                                           "Verify the release checksums", deadline, cancel))
                 with self.lock:
                     check_row(row, 1, self.seed, self.nonces)
                 output = {"counter": row["count"], "fixture": row["fixture"]}

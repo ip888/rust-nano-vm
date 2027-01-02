@@ -33,7 +33,7 @@ class MixedWork(unittest.TestCase):
         with self.assertRaises(TimeoutError):
             remaining(time.monotonic()-1, threading.Event())
 
-    def attempt(self, fail_delete=False, fail_work=False):
+    def attempt(self, fail_delete=False, fail_work=False, expected_timeout=None):
         def api(path, method="GET", **kwargs):
             if method == "DELETE":
                 self.deleted.append(path)
@@ -48,6 +48,8 @@ class MixedWork(unittest.TestCase):
             elif path.endswith("/8080"):
                 return dict(ROW, count=0, nonce="c"*32)
             elif path.endswith("/quote/25"):
+                if expected_timeout is not None:
+                    self.assertEqual(kwargs["timeout"], expected_timeout)
                 if fail_work:
                     raise HTTPError(path, 503, "unavailable", {}, None)
                 return dict(ROW, total=2750, units=25)
@@ -60,6 +62,40 @@ class MixedWork(unittest.TestCase):
         self.deleted = []
         with patch("mixed.headroom"), patch("mixed.oom_count", return_value=0), patch("mixed.sync_clock"):
             return fleet.invoke(GO, 1, time.monotonic()+2, threading.Event())
+
+    def test_typed_transport_error_after_submit_does_not_replay(self):
+        calls = []
+
+        def api(path, method="GET", body=None, **kwargs):
+            calls.append(path)
+            if path == "/snapshots/8/fork":
+                return {"vm": {"id": 12}}
+            if path == "/vms":
+                return {"vms": [{"id": 12, "state": "running"}]}
+            if path.endswith("/fork_id") or "fork-ack" in path:
+                return {"content": list(b"fresh")}
+            if path.endswith("/files"):
+                return {"bytes": len(body["content"])}
+            if path.endswith("/exec"):
+                return {"exit_code": 0}
+            if method == "DELETE":
+                return
+            self.assertIn("out1", path)
+            self.assertIn("probe_v1=true", path)
+            self.assertLessEqual(kwargs["timeout"], 2)
+            raise HTTPError(path, 502, "guest transport", {}, io.BytesIO(b"{}"))
+
+        fleet = Fleet(api, SimpleNamespace(output=None, workers=1), 0)
+        fleet.snapshots = {"rust": 8}
+        fleet.start = 0
+        with patch("mixed.headroom"), patch("mixed.oom_count", return_value=0), \
+                patch("mixed.sync_clock"), patch("mixed.probe", return_value=dict(ROW, count=0)), \
+                self.assertRaises(HTTPError) as failure:
+            fleet.invoke(dict(GO, template="rust"), 1, time.monotonic()+2, threading.Event())
+        failure.exception.close()
+        self.assertEqual(sum("out1" in path for path in calls), 1)
+        self.assertEqual(calls[-1], "/vms/12")
+        self.assertEqual(fleet.active, 0)
 
     def test_quota_backoff_is_shared_and_cancellable(self):
         fleet = Fleet(None, None, 0)
@@ -127,6 +163,11 @@ class MixedWork(unittest.TestCase):
                                      time.monotonic()+1, threading.Event())
         error.exception.close()
         self.assertEqual(calls, ["/vms/3/ports/8080"])
+
+    def test_http_timeout_still_comes_from_remaining_budget(self):
+        # HTTP calls inherit the helper's policy, with no second independent cap.
+        with patch("mixed.remaining", return_value=40):
+            self.assertEqual(self.attempt(expected_timeout=40)["total"], 2750)
 
     def test_one_fresh_guest(self):
         self.assertEqual(self.attempt()["total"], 2750)
